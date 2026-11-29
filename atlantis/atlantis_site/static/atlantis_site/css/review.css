@@ -1713,6 +1713,62 @@
     color: var(--oc-ink-3);
 }
 
+.root-page .home-review-sprint {
+    box-sizing: border-box;
+    max-width: 640px;
+    margin: 0 0 18px;
+    padding: 16px;
+    border: 1px solid var(--oc-line);
+    border-radius: 12px;
+}
+
+.root-page .home-review-sprint header,
+.root-page .home-sprint-labels {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px 16px;
+    margin: 0;
+}
+
+.root-page .home-review-sprint h2 {
+    margin: 0;
+    font-size: 16px;
+}
+
+.root-page .home-sprint-track {
+    position: relative;
+    margin: 10px 0 8px;
+}
+
+.root-page .home-sprint-track progress {
+    display: block;
+    width: 100%;
+    height: 14px;
+    accent-color: var(--oc-tide);
+}
+
+.root-page .home-sprint-track::after {
+    content: "";
+    position: absolute;
+    inset: 2px auto 2px 50%;
+    width: 2px;
+    background: var(--oc-ink);
+}
+
+.root-page .home-sprint-labels {
+    padding: 0;
+    list-style: none;
+    color: var(--oc-ink-2);
+    font-size: 13px;
+}
+
+.root-page .home-review-sprint p {
+    margin: 8px 0 0;
+    color: var(--oc-ink-3);
+    font-size: 12.5px;
+}
+
 .root-page .home-empty {
     max-width: 60ch;
     color: var(--oc-ink-2);
