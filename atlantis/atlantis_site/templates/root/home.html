@@ -1,5 +1,5 @@
 {% extends "root/_base_root.html" %}
-{% load static review_streak %}
+{% load static review_streak l10n %}
 
 {% block page_id %}admin-dashboard{% endblock %}
 
@@ -25,6 +25,23 @@
                 <span class="home-daily-zone">Your day ends at midnight {{ daily.zone_name }} time.</span>
             </span>
         </p>
+    {% endif %}
+
+    {% if review_sprint %}
+        <section class="home-review-sprint" aria-labelledby="review-sprint-title">
+            <header>
+                <h2 id="review-sprint-title">Review sprint</h2>
+                <strong>{{ review_sprint.hours|floatformat:"0g" }} / {{ review_sprint.goal|floatformat:"0g" }} actioned hours</strong>
+            </header>
+            <div class="home-sprint-track">
+                <progress aria-labelledby="review-sprint-title" value="{{ review_sprint.progress_minutes|unlocalize }}" max="{{ review_sprint.goal_minutes|unlocalize }}"></progress>
+            </div>
+            <ul class="home-sprint-labels">
+                <li>{% if review_sprint.first_reached %}✓ {% endif %}{{ review_sprint.milestone|floatformat:"0g" }} h: Swarit’s ice bucket</li>
+                <li>{% if review_sprint.goal_reached %}✓ {% endif %}{{ review_sprint.goal|floatformat:"0g" }} h: Mihi’s water bucket</li>
+            </ul>
+            <p>Nov 26–30, Eastern · Submitted hours from approvals and rejections count once across review tiers.{% if review_sprint.ended %} · Sprint ended{% endif %}</p>
+        </section>
     {% endif %}
 
     {% if desks %}
