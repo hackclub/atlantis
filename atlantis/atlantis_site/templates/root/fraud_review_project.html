@@ -33,6 +33,20 @@
     <dt><kbd>C</kbd></dt><dd>Copy the Printables link</dd>
 {% endblock %}
 
+{% block banners %}
+    {% if t3_return %}
+        {% comment %}
+        T3 sent this ship back and it hasn't come up again yet. It can still be
+        approved from here as though it never left; returning it again can't.
+        {% endcomment %}
+        <div class="rv-banner rv-banner-warn" data-t3-return-warning>
+            <strong>Not in the T3 queue.</strong> {{ t3_return.reviewer.username }} sent it back to {{ t3_return.decision }}
+            on {{ t3_return.reviewed_at|date:"M j" }}, and it's under {{ ship.status }} review now.
+            Approving finalizes it from there as if it had never been sent back.
+        </div>
+    {% endif %}
+{% endblock %}
+
 {% block evidence %}
     {% include "root/_rv_overview.html" with show_lock=can_lock %}
     {% include "root/_rv_checks.html" %}
@@ -220,13 +234,13 @@
         <button type="submit" name="decision" value="T2" class="rv-verdict rv-verdict-warn"
                 data-mod-key="t"
                 data-confirm="Send this ship back to T2? The T2 reviewer picks it up again from their queue."
-                {% if ship.project.locked %}disabled title="Can't review a locked project."{% endif %}>
+                {% if ship.project.locked %}disabled title="Can't review a locked project."{% elif t3_return %}disabled title="Already sent back; it can only be approved from here."{% endif %}>
             To T2<kbd>&#8984;T</kbd>
         </button>
         <button type="submit" name="decision" value="T1" class="rv-verdict rv-verdict-warn"
                 data-mod-key="e"
                 data-confirm="Send this ship all the way back to T1? Both earlier reviews are redone."
-                {% if ship.project.locked %}disabled title="Can't review a locked project."{% endif %}>
+                {% if ship.project.locked %}disabled title="Can't review a locked project."{% elif t3_return %}disabled title="Already sent back; it can only be approved from here."{% endif %}>
             To T1<kbd>&#8984;E</kbd>
         </button>
     </div>

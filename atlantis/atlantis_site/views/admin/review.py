@@ -939,6 +939,7 @@ def fraud_review_project(request, ship_id):
         "can_flag": has_any_perm(request.user, FLAG_PERMS),
         "flag_reason_max": FLAG_REASON_MAX_LENGTH,
         "t3_checklist": T3_CHECKLIST,
+        "t3_return": t3_return(ship),
         **review_context(request, "t3", ship, claimable=ship.status == Ship.ShipStatus.T3_QUEUE),
     })
 
@@ -987,9 +988,22 @@ def t3_decision(request, ship_id):
     with transaction.atomic():
         ship = get_object_or_404(Ship.objects.select_for_update(), id=ship_id)
 
-        if not ship.status == Ship.ShipStatus.T3_QUEUE:
+        previous_status = ship.status
+        # A ship T3 sent back can still be approved from T3 wherever it is
+        # waiting now, as though it had never been sent; returning it again
+        # from there would mean nothing.
+        returned = t3_return(ship)
+        if ship.status != Ship.ShipStatus.T3_QUEUE and not (returned and decision == T3.Decision.APPROVE):
+            if returned:
+                messages.error(request, "This ship isn't in the T3 queue, so it can only be approved from here.")
+                return redirect("fraud_review_project", ship_id=ship_id)
             messages.error(request, "ship not in T3 queue")
             return redirect("fraud_review_dash")
+        # Ship.save refuses to move a ship out of T1 with lapses nobody has
+        # signed off; say so rather than let it raise.
+        if returned and not ship.timelapse_cleared:
+            messages.error(request, "This ship has lapses that haven't passed timelapse review yet.")
+            return redirect("fraud_review_project", ship_id=ship_id)
 
         payout_layers = 0
         payout_detail = []
@@ -1092,6 +1106,7 @@ def t3_decision(request, ship_id):
         # Which weeks the pearls came out of and at what rate — the only
         # record of how a split payout was arrived at.
         "payout_breakdown": payout_detail,
+        "previous_ship_status": previous_status,
         "new_ship_status": ship.status,
         "checklist": ticked(T3_CHECKLIST, request),
         # Whether HQ was sent something other than what T2 and the timelapse
@@ -1108,6 +1123,19 @@ def t3_decision(request, ship_id):
         messages.info(request, AIRTABLE_QUEUED_MESSAGE)
     record_decision(request, approved=decision == T3.Decision.APPROVE, daily=True)
     return go_to_next(request, "t3", parse_skip(request) + [ship.id])
+
+def t3_return(ship):
+    """The T3 return that put this ship back in T1 or T2, or None.
+
+    Only while the ship is still waiting there: once a later review moves it on
+    (to T3 again, or out to the shipper), there is nothing left to override.
+    """
+    if ship.status not in (Ship.ShipStatus.T1_QUEUE, Ship.ShipStatus.T2_QUEUE):
+        return None
+    latest = ship.t3_reviews.order_by("-reviewed_at", "-id").first()
+    if latest is None or latest.decision == T3.Decision.APPROVE:
+        return None
+    return latest
 
 def can_undo_t3(user):
     return any(user.has_perm(perm) for perm in T3_UNDO_PERMS)

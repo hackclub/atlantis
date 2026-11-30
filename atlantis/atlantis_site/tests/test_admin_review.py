@@ -713,6 +713,76 @@ class T3DecisionTests(BaseTestCase):
 		self.assertEqual(ship.status, Ship.ShipStatus.T2_QUEUE)
 		self.assertIn("ship not in T3 queue", message_texts(response))
 
+	def test_a_ship_t3_sent_back_can_be_approved_where_it_waits(self):
+		for decision, waiting in (
+			(T3.Decision.RETURN_T1, Ship.ShipStatus.T1_QUEUE),
+			(T3.Decision.RETURN_T2, Ship.ShipStatus.T2_QUEUE),
+		):
+			with self.subTest(decision=decision):
+				# A shipper of its own each time, so the week's base-rate
+				# allowance is untouched and the payout is the full 16.
+				author = make_user(f"author-{decision}", layers=10)
+				ship = make_ship(make_project(author, shippable=True), status=Ship.ShipStatus.T3_QUEUE)
+				self._decide(ship=ship, decision=decision)
+				ship.refresh_from_db()
+				self.assertEqual(ship.status, waiting)
+
+				self._decide(ship=ship, payout_time="120")
+				ship.refresh_from_db()
+				self.assertEqual(ship.status, Ship.ShipStatus.FINALIZED)
+				author.hackclub_profile.refresh_from_db()
+				self.assertEqual(author.hackclub_profile.layers, 26)
+				log = AuditLog.objects.filter(action="t3_decision").latest("id")
+				self.assertEqual(log.metadata["previous_ship_status"], waiting)
+
+	def test_a_ship_t3_sent_back_cannot_be_sent_back_again_from_t3(self):
+		self._decide(decision=T3.Decision.RETURN_T2)
+		response = self._decide(decision=T3.Decision.RETURN_T1)
+		self.ship.refresh_from_db()
+		self.assertEqual(self.ship.status, Ship.ShipStatus.T2_QUEUE)
+		self.assertEqual(T3.objects.count(), 1)
+		self.assertIn(
+			"This ship isn't in the T3 queue, so it can only be approved from here.",
+			message_texts(response),
+		)
+
+	def test_the_return_is_overridable_only_while_the_ship_still_waits_on_it(self):
+		# T2 has since sent it to the shipper for changes: the T3 return is no
+		# longer what it waits on, so T3 can't finalize it from there.
+		self._decide(decision=T3.Decision.RETURN_T2)
+		T2.objects.create(
+			ship=self.ship, reviewer=self.reviewer, decision=T2.Decision.CHANGES,
+			feedback="", justification="",
+		)
+		Ship.objects.filter(pk=self.ship.pk).update(status=Ship.ShipStatus.CHANGES_REQUESTED)
+		response = self._decide()
+		self.ship.refresh_from_db()
+		self.assertEqual(self.ship.status, Ship.ShipStatus.CHANGES_REQUESTED)
+		self.assertIn("ship not in T3 queue", message_texts(response))
+
+	def test_a_returned_ship_with_unreviewed_lapses_is_refused_not_raised(self):
+		ship = make_ship(self.project, status=Ship.ShipStatus.T3_QUEUE, journal_minutes=())
+		self._decide(ship=ship, decision=T3.Decision.RETURN_T1)
+		make_journal(self.project, ship=ship, time_spent=60)
+		response = self._decide(ship=ship)
+		ship.refresh_from_db()
+		self.assertEqual(ship.status, Ship.ShipStatus.T1_QUEUE)
+		self.assertIn(
+			"This ship has lapses that haven't passed timelapse review yet.",
+			message_texts(response),
+		)
+
+	def test_the_page_warns_a_returned_ship_is_not_in_t3(self):
+		self._decide(decision=T3.Decision.RETURN_T2)
+		response = self.client.get(reverse("fraud_review_project", args=[self.ship.id]))
+		self.assertContains(response, "data-t3-return-warning")
+		self.assertContains(response, "sent it back to T2")
+		self.assertContains(response, "under T2 review now")
+
+		in_queue = make_ship(self.project, status=Ship.ShipStatus.T3_QUEUE, journal_minutes=())
+		response = self.client.get(reverse("fraud_review_project", args=[in_queue.id]))
+		self.assertNotContains(response, "data-t3-return-warning")
+
 	def test_multiplier_defaults_to_one_when_absent(self):
 		self._decide()
 		self.assertEqual(T3.objects.get().payout_multiplier, Decimal("1.0"))
