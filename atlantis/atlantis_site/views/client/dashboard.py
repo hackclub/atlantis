@@ -27,8 +27,10 @@ def challenge_context(user):
     now = timezone.now()
     unshipped = challenge.unshipped_minutes(user) if state.started else 0
     # The last minute anything can be shipped, as the deck words a deadline.
+    prep_extra = challenge.prep_extension_days(user)
+    closes_at = weeks.shipping_closes_at(state.extension_days, prep_extra)
     shipping_closes = (
-        (weeks.shipping_closes_at(state.extension_days) - timedelta(seconds=1))
+        (closes_at - timedelta(seconds=1))
         .astimezone(weeks.zone()).strftime("%a %b %-d, %-I:%M %p")
     )
 
@@ -43,13 +45,13 @@ def challenge_context(user):
         "program_starts": weeks.starts_at().isoformat(),
         "dropped_reason": challenge.elimination_reason(user),
         # During the prep weeks after the program, when they end.
-        "post_prep_ends": shipping_closes if weeks.is_post_prep(now) else "",
+        "post_prep_ends": shipping_closes if weeks.is_post_prep(now, prep_extra) else "",
         # The shipped panel: the forty hours passing is judged on, and what's
         # logged inside the weeks but not shipped yet, which shipping would add.
         "unshipped_minutes": unshipped,
         "unshipped_display": challenge.format_minutes(unshipped),
         "shipping_closes": shipping_closes,
-        "shipping_open": not weeks.shipping_has_closed(now, state.extension_days),
+        "shipping_open": now < closes_at,
         "week_count": weeks.week_count(),
     }
 

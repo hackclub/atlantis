@@ -2280,3 +2280,99 @@ class FinalWeekExtensionTests(BaseTestCase):
         self.client.force_login(grant_perms(make_user("t1", slack_id="U0T1"), "t1_review"))
         self.client.post(reverse("extend_final_week", args=[self.user.id]), {"days": "3"})
         self.assertFalse(FinalWeekExtension.objects.exists())
+
+
+@override_settings(CHALLENGE_START_DATE="2026-09-21", CHALLENGE_WEEKS=8)
+class PrepWeeksExtensionTests(BaseTestCase):
+    """Extra days on the prep weeks after the program for one person.
+
+    Shipping closes for everyone at midnight starting Mon Nov 30; five more
+    days keeps it open for whoever has them until midnight starting Sat Dec 5.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.organizer = grant_perms(make_user("organizer", slack_id="U0ORG"), "organizer")
+        self.user = make_user("shipper", slack_id="U0SHIP", layers=1000)
+
+    def _extend(self, days):
+        from ..models import PrepWeeksExtension
+        PrepWeeksExtension.objects.update_or_create(
+            user=self.user, defaults={"days": days, "granted_by": self.organizer},
+        )
+
+    def _at(self, text):
+        return patch("django.utils.timezone.now", return_value=et(text))
+
+    def test_the_week_math(self):
+        self.assertEqual(weeks.shipping_closes_at(prep_extra=5), et("2026-12-05 00:00"))
+        self.assertTrue(weeks.is_post_prep(et("2026-12-04 23:59"), 5))
+        self.assertFalse(weeks.is_post_prep(et("2026-12-04 23:59")))
+        # A long week 8 extension still wins when it's later.
+        self.assertEqual(weeks.shipping_closes_at(20, 5), et("2026-12-09 00:00"))
+        self.assertEqual(weeks.shipping_closes_at(3, 5), et("2026-12-05 00:00"))
+
+    def test_it_keeps_shipping_open_for_them_alone(self):
+        self._extend(5)
+        other = make_user("other", slack_id="U0OTHER")
+        with self._at("2026-12-02 12:00"):
+            self.assertEqual(challenge.shipping_blocked_reason(self.user), "")
+            self.assertEqual(challenge.project_creation_blocked_reason(self.user), "")
+            self.assertIn("shipping is closed", challenge.shipping_blocked_reason(other))
+        with self._at("2026-12-05 00:00"):
+            self.assertIn("shipping is closed", challenge.shipping_blocked_reason(self.user))
+
+    def test_the_dashboard_shows_their_close(self):
+        self._extend(5)
+        self.client.force_login(self.user)
+        with self._at("2026-12-02 12:00"):
+            response = self.client.get(reverse("dashboard"))
+            self.assertTrue(response.context["shipping_open"])
+            self.assertEqual(response.context["shipping_closes"], "Fri Dec 4, 11:59 PM")
+            self.assertEqual(response.context["post_prep_ends"], "Fri Dec 4, 11:59 PM")
+
+    def test_an_organizer_sets_changes_and_takes_it_away(self):
+        from ..models import PrepWeeksExtension
+        self.client.force_login(self.organizer)
+        url = reverse("extend_prep_weeks", args=[self.user.id])
+        with self._at("2026-11-30 12:00"), \
+                patch("atlantis_site.views.admin.challenge.send_slack_dm") as dm:
+            response = self.client.post(url, {"days": "5", "note": "flu"}, follow=True)
+            extension = PrepWeeksExtension.objects.get(user=self.user)
+            self.assertEqual((extension.days, extension.note, extension.granted_by), (5, "flu", self.organizer))
+            self.assertTrue(any("Fri Dec 4 at 11:59 PM" in m for m in message_texts(response)))
+            self.assertTrue(AuditLog.objects.filter(action="extend_prep_weeks").exists())
+            dm.assert_called_once()
+            text, slack_id = dm.call_args.args
+            self.assertEqual(slack_id, "U0SHIP")
+            self.assertIn("5 extra days on the Atlantis prep weeks", text)
+            self.assertIn("Fri Dec 4 at 11:59 PM", text)
+            self.assertNotIn("flu", text)
+
+            page = self.client.get(reverse("challenge_user", args=[self.user.id]))
+            self.assertContains(page, "+5 days")
+            self.assertContains(page, "Shipping closes Fri Dec 4 at 11:59 PM")
+            self.assertContains(self.client.get(reverse("challenge_dash")), "prep +5d")
+
+            # Same days, new note: nothing moved, so no DM.
+            self.client.post(url, {"days": "5", "note": "flu, confirmed"})
+            dm.assert_called_once()
+
+            self.client.post(url, {"days": "0"})
+            self.assertFalse(PrepWeeksExtension.objects.exists())
+            self.assertEqual(dm.call_count, 2)
+            self.assertIn("removed", dm.call_args.args[0])
+
+    def test_a_nonsense_extension_is_refused(self):
+        from ..models import PrepWeeksExtension
+        self.client.force_login(self.organizer)
+        for days in ("-1", "two", "40000"):
+            with self.subTest(days=days):
+                self.client.post(reverse("extend_prep_weeks", args=[self.user.id]), {"days": days})
+                self.assertFalse(PrepWeeksExtension.objects.exists())
+
+    def test_only_organizers_can_extend(self):
+        from ..models import PrepWeeksExtension
+        self.client.force_login(grant_perms(make_user("t1", slack_id="U0T1"), "t1_review"))
+        self.client.post(reverse("extend_prep_weeks", args=[self.user.id]), {"days": "3"})
+        self.assertFalse(PrepWeeksExtension.objects.exists())

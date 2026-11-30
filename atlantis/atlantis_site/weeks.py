@@ -55,7 +55,8 @@ EXTENSION_DAYS = {8: 2}
 # at the flat prep rate until the end of this many more Sundays. They're counted
 # from the last week's own Sunday, so an extension eats into them rather than
 # pushing them back — week 8 ending on a Tuesday still leaves them ending on
-# the Sunday two weeks after its original one.
+# the Sunday two weeks after its original one. An organizer can give one
+# person more days on them (models.PrepWeeksExtension): `prep_extra` below.
 POST_PREP_WEEKS = 2
 
 
@@ -134,16 +135,21 @@ def ends_at(extra=0):
     return _local_midnight(_close_date(week_count(), extra))
 
 
-def shipping_closes_at(extra=0):
+def shipping_closes_at(extra=0, prep_extra=0):
     """The instant shipping closes — midnight after the last post-program prep
     week's Sunday. Exclusive, and never before the program itself ends.
+
+    `prep_extra` is days an organizer added to the prep weeks for one person
+    (models.PrepWeeksExtension), counted from everyone's close.
 
     For someone with `extra` days on the last week it's never before the end
     of the day after their last week, either: an organizer can extend it as
     far as they like, and the time recorded in it only counts once shipped,
     so there has to be a day left to ship it in.
     """
-    closes = _local_midnight(start_date() + timedelta(weeks=week_count() + POST_PREP_WEEKS))
+    closes = _local_midnight(
+        start_date() + timedelta(weeks=week_count() + POST_PREP_WEEKS, days=prep_extra)
+    )
     closes = max(closes, ends_at())
     if extra:
         after = _close_date(week_count(), extra) + timedelta(days=1)
@@ -151,7 +157,7 @@ def shipping_closes_at(extra=0):
     return closes
 
 
-def is_post_prep(moment):
+def is_post_prep(moment, prep_extra=0):
     """True between the program ending and shipping closing: the prep weeks
     after the last week, which pay the flat rate like the ones before week 1.
 
@@ -162,11 +168,11 @@ def is_post_prep(moment):
         return False
     if timezone.is_naive(moment):
         moment = timezone.make_aware(moment, timezone.get_default_timezone())
-    return ends_at() <= moment < shipping_closes_at()
+    return ends_at() <= moment < shipping_closes_at(prep_extra=prep_extra)
 
 
-def shipping_has_closed(now=None, extra=0):
-    return (now or timezone.now()) >= shipping_closes_at(extra)
+def shipping_has_closed(now=None, extra=0, prep_extra=0):
+    return (now or timezone.now()) >= shipping_closes_at(extra, prep_extra)
 
 
 def week_bounds(index, extra=0):

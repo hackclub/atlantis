@@ -150,6 +150,34 @@
         <button type="submit">Set</button>
     </form>
 
+    <h3>Prep weeks extension</h3>
+    <p class="muted">
+        Extra days on the prep weeks after week {{ final_week }}, for this person only, counted
+        from everyone else's close ({{ usual_shipping_close }} Eastern). Shipping and new
+        projects stay open for them until then. Time they record in those days is prep time:
+        pearls at the prep rate, and it counts towards no week or printer. Giving it after the
+        prep weeks have ended reopens shipping for them. Set 0 to take it away.
+    </p>
+    {% if prep_extension %}
+        <p>
+            <span class="pill pill-warn">+{{ prep_extension.days }} day{{ prep_extension.days|pluralize }}</span>
+            Set by {{ prep_extension.granted_by.username|default:"someone" }}{% if prep_extension.note %}: {{ prep_extension.note }}{% endif %}
+        </p>
+    {% endif %}
+    <p>Shipping closes {{ shipping_close }} Eastern for them.</p>
+    <form method="post" action="{% url 'extend_prep_weeks' target.id %}" class="inline-form">
+        {% csrf_token %}
+        <label>Days
+            <input type="number" name="days" min="0"
+                   value="{% if prep_extension %}{{ prep_extension.days }}{% else %}1{% endif %}" required>
+        </label>
+        <label>Why
+            <input type="text" name="note" maxlength="200" placeholder="Illness, family emergency, etc."
+                   value="{{ prep_extension.note|default:'' }}">
+        </label>
+        <button type="submit">Set</button>
+    </form>
+
     <h3>Grant saver hours</h3>
     <p class="muted">
         Free hours on a week. Enough on the earliest missed week puts them back in.

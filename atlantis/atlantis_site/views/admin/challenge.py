@@ -4,7 +4,8 @@ Two pages. The roster is every participant against every week, so "who is out
 and why" is one glance rather than a query; it also lists, and exports, who
 the two-hour buffer after each week put back in. The per-user page is where a wrong
 call gets fixed: grant saver hours, take hours off a week, force a week to
-pass or fail outright, or give someone extra days on the last week.
+pass or fail outright, or give someone extra days on the last week or on the
+prep weeks after it.
 
 Every one of those is a thumb on the scale, so all of them are audit-logged
 with the reason the organizer typed.
@@ -21,7 +22,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
 from ... import challenge, weeks
-from ...models import FinalWeekExtension, HourRemoval, SaverCredit, WeekOutcome
+from ...models import FinalWeekExtension, HourRemoval, PrepWeeksExtension, SaverCredit, WeekOutcome
 from ...models import Profile
 from ..helpers import (
     check_perms, display_name, record_audit, run_in_background, send_slack_dm,
@@ -51,6 +52,7 @@ def challenge_dash(request):
     users = list(users)
     states = challenge.standings_for([user.id for user in users])
     rescued = challenge.rescued_by_buffer()
+    prep_extensions = dict(PrepWeeksExtension.objects.values_list("user", "days"))
     rows = []
     for user in users:
         state = states[user.id]
@@ -68,6 +70,7 @@ def challenge_dash(request):
             "standing": state,
             "at_risk": _at_risk(state),
             "buffer_weeks": _buffer_weeks(*rescued[user.id]) if user.id in rescued else [],
+            "prep_extension_days": prep_extensions.get(user.id, 0),
         })
 
     # Out first, then those about to be, then everyone else: the list is read
@@ -172,6 +175,11 @@ def challenge_user(request, user_id):
         # template's |date would put 11:59 PM Eastern on the next day.
         "usual_final_deadline": _eastern(weeks.deadline(weeks.week_count())),
         "final_deadline": _eastern(state.weeks[-1].deadline),
+        "prep_extension": (
+            PrepWeeksExtension.objects.filter(user=target).select_related("granted_by").first()
+        ),
+        "usual_shipping_close": _eastern(weeks.shipping_closes_at() - timedelta(seconds=1)),
+        "shipping_close": _eastern(challenge.shipping_closes_at(target) - timedelta(seconds=1)),
         "recordings": recordings,
         # The user's own sum first, then each thing between it and the panel.
         "shipped_breakdown": [
@@ -395,7 +403,11 @@ def extend_final_week(request, user_id):
     # with a better note is bookkeeping, not news. The note stays internal.
     profile = getattr(target, "hackclub_profile", None)
     if days != before and profile is not None and profile.slack_id:
-        run_in_background(send_slack_dm, _extension_dm(final, days, ends), profile.slack_id)
+        run_in_background(
+            send_slack_dm,
+            _extension_dm(final, days, ends, challenge.prep_extension_days(target)),
+            profile.slack_id,
+        )
 
     if days:
         messages.success(
@@ -408,19 +420,97 @@ def extend_final_week(request, user_id):
     return redirect("challenge_user", user_id=user_id)
 
 
-def _extension_dm(final, days, ends):
+def _extension_dm(final, days, ends, prep_extra=0):
     """What someone is told when their last week's deadline moves."""
     if not days:
         return (
             f"Your extension on week {final} of Atlantis has been removed, so week {final} "
             f"ended {_eastern(ends)} Eastern, the same as everyone else's."
         )
-    ship_by = _eastern(weeks.shipping_closes_at(days) - timedelta(seconds=1))
+    ship_by = _eastern(weeks.shipping_closes_at(days, prep_extra) - timedelta(seconds=1))
     return (
         f"An organizer gave you {days} extra day{'s' if days != 1 else ''} on week {final} "
         f"of Atlantis: it now ends {_eastern(ends)} Eastern for you. Time you record "
         f"until then counts towards week {final}, and towards your 40 printer hours once "
         f"it's shipped. Shipping closes {ship_by} Eastern, so ship it before then. "
+        "https://atlantis.hackclub.com/dashboard/"
+    )
+
+
+@staff_member_required
+@require_POST
+@check_perms(CHALLENGE_PERMS)
+def extend_prep_weeks(request, user_id):
+    """Give one person extra days on the prep weeks after the program, change
+    how many, or take them away with 0.
+
+    Shipping and new projects then stay open for them that many days past
+    everyone else's close (weeks.shipping_closes_at). Time they record in
+    those days is prep time: flat-rate pearls, no week, nothing towards the
+    printer. It can be given after the prep weeks have ended, which reopens
+    shipping for them.
+    """
+    User = get_user_model()
+    target = get_object_or_404(User, id=user_id)
+
+    try:
+        days = int(request.POST.get("days", "").strip())
+    except ValueError:
+        messages.error(request, "Days must be a whole number.")
+        return redirect("challenge_user", user_id=user_id)
+
+    # As with the last week: no cap as policy, only the field's ceiling.
+    if not 0 <= days <= 32767:
+        messages.error(request, "Extend the prep weeks by a positive number of days, or 0 to take it away.")
+        return redirect("challenge_user", user_id=user_id)
+
+    note = request.POST.get("note", "").strip()[:200]
+    before = challenge.prep_extension_days(target)
+    closed_before = challenge.shipping_closes_at(target)
+    if days:
+        PrepWeeksExtension.objects.update_or_create(
+            user=target, defaults={"days": days, "granted_by": request.user, "note": note},
+        )
+    else:
+        PrepWeeksExtension.objects.filter(user=target).delete()
+    closes = challenge.shipping_closes_at(target)
+    ship_by = closes - timedelta(seconds=1)
+
+    record_audit(request, "extend_prep_weeks", target=f"{display_name(target)} prep weeks", metadata={
+        "user_id": target.id,
+        "days": days,
+        "previous_days": before,
+        "shipping_closes": closes.astimezone(weeks.zone()).isoformat(),
+        "note": note,
+    })
+    # Told only when their close actually moved: a week 8 extension can
+    # already hold it later than this one would.
+    profile = getattr(target, "hackclub_profile", None)
+    if closes != closed_before and profile is not None and profile.slack_id:
+        run_in_background(send_slack_dm, _prep_extension_dm(days, ship_by), profile.slack_id)
+
+    if days:
+        messages.success(
+            request,
+            f"Shipping now closes {_eastern(ship_by)} Eastern "
+            f"for {display_name(target)} (prep weeks +{days} day{'s' if days != 1 else ''}).",
+        )
+    else:
+        messages.success(request, f"Took away {display_name(target)}'s prep weeks extension.")
+    return redirect("challenge_user", user_id=user_id)
+
+
+def _prep_extension_dm(days, ship_by):
+    """What someone is told when the prep weeks are extended for them."""
+    if not days:
+        return (
+            "Your extension on the Atlantis prep weeks has been removed, so your "
+            f"shipping deadline is back to {_eastern(ship_by)} Eastern."
+        )
+    return (
+        f"An organizer gave you {days} extra day{'s' if days != 1 else ''} on the Atlantis "
+        f"prep weeks: you can keep shipping until {_eastern(ship_by)} Eastern. Hours you "
+        "log until then earn pearls at the prep rate. "
         "https://atlantis.hackclub.com/dashboard/"
     )
 

@@ -1763,6 +1763,40 @@ class FinalWeekExtension(models.Model):
 		return f"{self.user_id}: last week +{self.days}d"
 
 
+class PrepWeeksExtension(models.Model):
+	"""Extra days an organizer gave one person on the prep weeks after the program.
+
+	Shipping (and starting a project) closes for everyone when the prep weeks
+	after the last week end (weeks.shipping_closes_at). These days push that
+	back for one person, counted from everyone's close. Like
+	FinalWeekExtension, one row per person holding the total: changing it
+	overwrites `days`, taking it away deletes the row, and the audit log keeps
+	the history. Time recorded in those days is prep time, at the flat rate,
+	and counts towards no week. challenge.py looks them up
+	(prep_extension_days).
+	"""
+
+	user = models.OneToOneField(
+		settings.AUTH_USER_MODEL,
+		on_delete=models.CASCADE,
+		related_name="prep_weeks_extension",
+	)
+	days = models.PositiveSmallIntegerField()
+	granted_by = models.ForeignKey(
+		settings.AUTH_USER_MODEL,
+		on_delete=models.SET_NULL,
+		related_name="prep_weeks_extensions_granted",
+		null=True,
+		blank=True,
+	)
+	note = models.CharField(max_length=200, blank=True, default="")
+	created_at = models.DateTimeField(auto_now_add=True)
+	updated_at = models.DateTimeField(auto_now=True)
+
+	def __str__(self):
+		return f"{self.user_id}: prep weeks +{self.days}d"
+
+
 class ShopCategory(models.Model):
 	"""Where a category's shelf sits on the shop page.
 

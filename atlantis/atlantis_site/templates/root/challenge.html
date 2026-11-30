@@ -47,7 +47,7 @@
             <tbody>
                 {% for row in rows %}
                     <tr>
-                        <td><a href="{% url 'challenge_user' row.user.id %}">{{ row.name }}</a>{% if row.standing.extension_days %} <span class="pill pill-warn" title="Extra days on the last week">+{{ row.standing.extension_days }}d</span>{% endif %}</td>
+                        <td><a href="{% url 'challenge_user' row.user.id %}">{{ row.name }}</a>{% if row.standing.extension_days %} <span class="pill pill-warn" title="Extra days on the last week">+{{ row.standing.extension_days }}d</span>{% endif %}{% if row.prep_extension_days %} <span class="pill pill-warn" title="Extra days on the prep weeks after the program">prep +{{ row.prep_extension_days }}d</span>{% endif %}</td>
 
                         {% for week in row.standing.weeks %}
                             {% comment %}

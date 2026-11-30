@@ -45,7 +45,7 @@ from . import weeks
 from .models import (
 	CHALLENGE_BASE_PEARLS_PER_HOUR, CHALLENGE_BONUS_PEARLS_PER_HOUR,
 	PAYOUT_MULTIPLIER_DEFAULT, PEARLS_PER_HOUR, HourRemoval, Item, MakeupDeferral, PearlBracket,
-	FinalWeekExtension, SaverCredit, Ship, Timelapse, TimelapseRemoval, WeekOutcome,
+	FinalWeekExtension, PrepWeeksExtension, SaverCredit, Ship, Timelapse, TimelapseRemoval, WeekOutcome,
 )
 
 
@@ -91,6 +91,18 @@ def extension_days(user):
 	return (
 		FinalWeekExtension.objects.filter(user=user).values_list("days", flat=True).first() or 0
 	)
+
+
+def prep_extension_days(user):
+	"""Days an organizer added to this user's prep weeks after the program, or 0."""
+	return (
+		PrepWeeksExtension.objects.filter(user=user).values_list("days", flat=True).first() or 0
+	)
+
+
+def shipping_closes_at(user):
+	"""When shipping closes for this user, both their extensions counted."""
+	return weeks.shipping_closes_at(extension_days(user), prep_extension_days(user))
 
 
 def extension_days_by_user():
@@ -1247,8 +1259,8 @@ def shipping_blocked_reason(user, now=None, resubmitting=False):
 	"""Why shipping is closed to this user, or "".
 
 	Only the end of the prep weeks after the program closes it
-	(weeks.shipping_closes_at), later for someone whose last week an organizer
-	extended past it. Being out doesn't: shipping is the only way to
+	(weeks.shipping_closes_at), later for someone an organizer gave more prep
+	weeks or whose last week an organizer extended past it. Being out doesn't: shipping is the only way to
 	earn pearls, and savers cost pearls, so blocking it would leave someone
 	with an empty wallet no way back in.
 
@@ -1258,7 +1270,7 @@ def shipping_blocked_reason(user, now=None, resubmitting=False):
 	"""
 	if resubmitting:
 		return ""
-	if weeks.has_started(now) and weeks.shipping_has_closed(now, extension_days(user)):
+	if weeks.has_started(now) and (now or timezone.now()) >= shipping_closes_at(user):
 		return (
 			"The eight weeks and the prep weeks after them are over, so shipping "
 			"is closed. A ship sent back for changes can still be resubmitted."
@@ -1269,7 +1281,7 @@ def shipping_blocked_reason(user, now=None, resubmitting=False):
 def project_creation_blocked_reason(user, now=None):
 	"""Why this user can't start a project now, or "": not once shipping has
 	closed for them, since a new one could never be shipped."""
-	if weeks.has_started(now) and weeks.shipping_has_closed(now, extension_days(user)):
+	if weeks.has_started(now) and (now or timezone.now()) >= shipping_closes_at(user):
 		return "Atlantis is over, so new projects can't be started."
 	return ""
 

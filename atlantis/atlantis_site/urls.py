@@ -112,5 +112,6 @@ urlpatterns = [
     path("root/challenge/<int:user_id>/remove/<int:removal_id>/undo/", undo_hour_removal, name="undo_hour_removal"),
     path("root/challenge/<int:user_id>/override/", override_week, name="override_week"),
     path("root/challenge/<int:user_id>/extend/", extend_final_week, name="extend_final_week"),
+    path("root/challenge/<int:user_id>/extend-prep/", extend_prep_weeks, name="extend_prep_weeks"),
     path("users/<int:user_id>/", user_profile, name="user_profile")
 ]
