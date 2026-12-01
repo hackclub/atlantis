@@ -24,7 +24,7 @@ def _has_any(user, perms):
 
 EASTERN = ZoneInfo("America/New_York")
 REVIEW_SPRINT_START = datetime(2026, 11, 26, tzinfo=EASTERN)
-REVIEW_SPRINT_END = datetime(2026, 12, 1, tzinfo=EASTERN)
+REVIEW_SPRINT_END = datetime(2026, 12, 4, tzinfo=EASTERN)
 REVIEW_SPRINT_MILESTONE = 1000
 REVIEW_SPRINT_GOAL = 2000
 
