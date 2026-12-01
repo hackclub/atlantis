@@ -47,7 +47,7 @@ class ReviewSprintTests(BaseTestCase):
 		self.decision(T1, make_ship(self.project, journal_minutes=(120000,)), REVIEW_SPRINT_START, approved=False)
 		data = review_sprint(REVIEW_SPRINT_END)
 		self.assertEqual(data["hours"], 3000)
-		self.assertEqual(data["progress_minutes"], 120000)
+		self.assertEqual(data["progress_minutes"], 150000)
 		self.assertTrue(data["goal_reached"])
 
 	def test_review_home_renders_but_never_public_queue(self):
@@ -56,5 +56,5 @@ class ReviewSprintTests(BaseTestCase):
 		self.assertContains(response, "actioned hours")
 		self.assertContains(response, "Swarit’s ice bucket")
 		self.assertContains(response, "Mihi’s water bucket")
-		self.assertContains(response, 'value="0" max="120000"')
+		self.assertContains(response, 'value="0" max="150000"')
 		self.assertNotContains(self.client.get(reverse("queue_status")), "Review sprint")
