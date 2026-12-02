@@ -361,8 +361,8 @@ def t1_decision(request, ship_id):
     feedback = request.POST.get("feedback", "").strip()
     internal_notes = request.POST.get("internal_notes", "").strip()
 
-    if len(feedback) > T1_FIELD_MAX_LENGTH or len(internal_notes) > T1_FIELD_MAX_LENGTH:
-        messages.error(request, f"Feedback or internal notes too long (max {T1_FIELD_MAX_LENGTH} char)")
+    if len(internal_notes) > T1_FIELD_MAX_LENGTH:
+        messages.error(request, f"Internal notes too long (max {T1_FIELD_MAX_LENGTH} char)")
         return redirect("review_project", ship_id=ship_id)
 
     approved_raw = request.POST.get("approved", "").strip()
@@ -679,8 +679,8 @@ def t2_decision(request, ship_id):
     feedback = request.POST.get("feedback", "").strip()
     justification = request.POST.get("justification", "").strip()
 
-    if len(feedback) > T2_FIELD_MAX_LENGTH or len(justification) > T2_FIELD_MAX_LENGTH:
-        messages.error(request, f"Feedback or justification length too long (max {T2_FIELD_MAX_LENGTH} char)")
+    if len(justification) > T2_FIELD_MAX_LENGTH:
+        messages.error(request, f"Justification too long (max {T2_FIELD_MAX_LENGTH} char)")
         return back_to_item()
 
     # Only an approval goes on to Airtable, so the other decisions ignore it.

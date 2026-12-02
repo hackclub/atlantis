@@ -468,7 +468,7 @@ class T1(models.Model):
 	)
 
 	reviewed_at = models.DateTimeField(auto_now_add=True)
-	feedback = models.CharField(max_length=1000)
+	feedback = models.TextField()
 	internal_notes = models.CharField(max_length=1000)
 	approved = models.BooleanField()
 	# Only ever set alongside approved=False: the reviewer sent the ship back to
@@ -518,7 +518,7 @@ class T2(models.Model):
 
 	deductions = models.IntegerField(default=0)
 
-	feedback = models.CharField(max_length=1000)
+	feedback = models.TextField()
 	justification = models.CharField(max_length=1000)
 	# The screenshot sent to Airtable in place of the project's own, as a
 	# storage key or an absolute URL like Project.image_url. Blank sends the
