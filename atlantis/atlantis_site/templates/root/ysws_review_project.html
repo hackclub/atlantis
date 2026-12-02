@@ -85,9 +85,9 @@
 
     <label class="rv-field">
         <span class="rv-field-label">Feedback <em>(shown to user)</em><kbd>&#8984;F</kbd></span>
-        <textarea name="feedback" id="rv-feedback" data-mod-focus="f" rows="4" maxlength="1000" required
+        <textarea name="feedback" id="rv-feedback" data-mod-focus="f" rows="4" maxlength="{{ feedback_max }}" required
                   placeholder="What the shipper is told about this decision."></textarea>
-        <span class="rv-counter" data-counter-for="rv-feedback" data-max="1000"></span>
+        <span class="rv-counter" data-counter-for="rv-feedback" data-max="{{ feedback_max }}"></span>
     </label>
 
     {% comment %}

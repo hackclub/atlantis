@@ -455,6 +455,12 @@ class LapsesUnreviewed(Exception):
 		self.ship = ship
 
 
+# T1 and T2 feedback is posted to the review checkpoint channel as plain
+# chat.postMessage text, which Slack truncates at 40,000 characters. The rest
+# of that message (mentions, project link, wording) is at most ~650, so this
+# leaves the whole feedback room with a margin to spare.
+REVIEW_FEEDBACK_MAX_LENGTH = 39000
+
 class T1(models.Model):
 	ship = models.ForeignKey(
 		Ship,
@@ -468,7 +474,7 @@ class T1(models.Model):
 	)
 
 	reviewed_at = models.DateTimeField(auto_now_add=True)
-	feedback = models.CharField(max_length=1000)
+	feedback = models.CharField(max_length=REVIEW_FEEDBACK_MAX_LENGTH)
 	internal_notes = models.CharField(max_length=1000)
 	approved = models.BooleanField()
 	# Only ever set alongside approved=False: the reviewer sent the ship back to
@@ -518,7 +524,7 @@ class T2(models.Model):
 
 	deductions = models.IntegerField(default=0)
 
-	feedback = models.CharField(max_length=1000)
+	feedback = models.CharField(max_length=REVIEW_FEEDBACK_MAX_LENGTH)
 	justification = models.CharField(max_length=1000)
 	# The screenshot sent to Airtable in place of the project's own, as a
 	# storage key or an absolute URL like Project.image_url. Blank sends the

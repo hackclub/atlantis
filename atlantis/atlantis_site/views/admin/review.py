@@ -14,7 +14,7 @@ import json
 from ...models import (
     AirtableSubmission, AuditLog, InternalComment, Profile, Project, Ship, T1, T2, T3,
     PAYOUT_MULTIPLIER_DEFAULT, PAYOUT_MULTIPLIER_MAX, PAYOUT_MULTIPLIER_MIN,
-    PAYOUT_MULTIPLIER_STEP, PEARLS_PER_HOUR, media_url,
+    PAYOUT_MULTIPLIER_STEP, PEARLS_PER_HOUR, REVIEW_FEEDBACK_MAX_LENGTH, media_url,
 )
 from ...checklists import T1_CHECKLIST, T3_CHECKLIST, ticked, unticked, unticked_message
 from ...submissions import build_generated_justification, build_override_justification, submit_ship
@@ -345,6 +345,7 @@ def review_project(request, ship_id):
         "can_lock": has_any_perm(request.user, LOCK_PERMS),
         "can_flag": has_any_perm(request.user, FLAG_PERMS),
         "flag_reason_max": FLAG_REASON_MAX_LENGTH,
+        "feedback_max": REVIEW_FEEDBACK_MAX_LENGTH,
         # A lead who can't decide is only reading, and shouldn't hold a claim
         # that turns the reviewers who can away.
         **review_context(request, "t1", ship, claimable=(
@@ -361,8 +362,12 @@ def t1_decision(request, ship_id):
     feedback = request.POST.get("feedback", "").strip()
     internal_notes = request.POST.get("internal_notes", "").strip()
 
-    if len(feedback) > T1_FIELD_MAX_LENGTH or len(internal_notes) > T1_FIELD_MAX_LENGTH:
-        messages.error(request, f"Feedback or internal notes too long (max {T1_FIELD_MAX_LENGTH} char)")
+    if len(feedback) > REVIEW_FEEDBACK_MAX_LENGTH or len(internal_notes) > T1_FIELD_MAX_LENGTH:
+        messages.error(
+            request,
+            f"Feedback (max {REVIEW_FEEDBACK_MAX_LENGTH} char) or internal notes "
+            f"(max {T1_FIELD_MAX_LENGTH} char) too long",
+        )
         return redirect("review_project", ship_id=ship_id)
 
     approved_raw = request.POST.get("approved", "").strip()
@@ -645,6 +650,7 @@ def ysws_review_project(request, ship_id):
         "can_lock": has_any_perm(request.user, LOCK_PERMS),
         "can_flag": has_any_perm(request.user, FLAG_PERMS),
         "flag_reason_max": FLAG_REASON_MAX_LENGTH,
+        "feedback_max": REVIEW_FEEDBACK_MAX_LENGTH,
         # As on the T1 page: a lead reading it doesn't hold a claim.
         **review_context(request, "t2", ship, claimable=(
             ship.status == Ship.ShipStatus.T2_QUEUE
@@ -679,8 +685,12 @@ def t2_decision(request, ship_id):
     feedback = request.POST.get("feedback", "").strip()
     justification = request.POST.get("justification", "").strip()
 
-    if len(feedback) > T2_FIELD_MAX_LENGTH or len(justification) > T2_FIELD_MAX_LENGTH:
-        messages.error(request, f"Feedback or justification length too long (max {T2_FIELD_MAX_LENGTH} char)")
+    if len(feedback) > REVIEW_FEEDBACK_MAX_LENGTH or len(justification) > T2_FIELD_MAX_LENGTH:
+        messages.error(
+            request,
+            f"Feedback (max {REVIEW_FEEDBACK_MAX_LENGTH} char) or justification "
+            f"(max {T2_FIELD_MAX_LENGTH} char) too long",
+        )
         return back_to_item()
 
     # Only an approval goes on to Airtable, so the other decisions ignore it.
