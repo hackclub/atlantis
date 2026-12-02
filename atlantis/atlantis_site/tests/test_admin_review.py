@@ -224,9 +224,12 @@ class T1DecisionTests(BaseTestCase):
 		self._decide(internal_notes="x" * 1001)
 		self.assertEqual(T1.objects.count(), 0)
 
-	def test_feedback_has_no_length_limit(self):
-		self._decide(feedback="x" * 20000)
-		self.assertEqual(T1.objects.get().feedback, "x" * 20000)
+	def test_feedback_length_limit(self):
+		# Long enough for a thorough write-up, short enough for one Slack message.
+		self._decide(feedback="x" * 39001)
+		self.assertEqual(T1.objects.count(), 0)
+		self._decide(feedback="x" * 39000)
+		self.assertEqual(T1.objects.get().feedback, "x" * 39000)
 
 	def test_ship_must_be_in_t1_queue(self):
 		for status in (Ship.ShipStatus.T2_QUEUE, Ship.ShipStatus.T3_QUEUE,
@@ -469,9 +472,12 @@ class T2DecisionTests(BaseTestCase):
 		self._decide(justification="x" * 1001)
 		self.assertEqual(T2.objects.count(), 0)
 
-	def test_feedback_has_no_length_limit(self):
-		self._decide(feedback="x" * 20000)
-		self.assertEqual(T2.objects.get().feedback, "x" * 20000)
+	def test_feedback_length_limit(self):
+		# Long enough for a thorough write-up, short enough for one Slack message.
+		self._decide(feedback="x" * 39001)
+		self.assertEqual(T2.objects.count(), 0)
+		self._decide(feedback="x" * 39000)
+		self.assertEqual(T2.objects.get().feedback, "x" * 39000)
 
 	def test_ship_must_be_in_t2_queue(self):
 		ship = make_ship(self.project, status=Ship.ShipStatus.T1_QUEUE)
