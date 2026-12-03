@@ -1431,3 +1431,52 @@ def unlock_project(request, project_id):
         run_in_background(send_slack_dm, f"Your project <https://atlantis.hackclub.com/projects/{project_id}|{project.title}> has been unlocked.", owner_slack_id)
 
     return safe_redirect_back(request)
+@staff_member_required
+@require_POST
+@check_perms(LOCK_PERMS)
+def lock_projects(request):
+    project_ids = []
+    for raw_id in request.POST.getlist("project_ids"):
+        try:
+            project_ids.append(int(raw_id))
+        except (ValueError, TypeError):
+            continue
+
+    if not project_ids:
+        messages.error(request, "No projects selected")
+        return safe_redirect_back(request)
+
+    # The popup's "lock without DMing the owners" box.
+    notify = request.POST.get("skip_dm") != "1"
+
+    # Already-locked projects are left alone so their owners aren't told twice.
+    projects = list(
+        Project.objects.filter(id__in=project_ids, deleted=False, locked=False)
+        .select_related("owner", "owner__hackclub_profile")
+    )
+    Project.objects.filter(id__in=[project.id for project in projects]).update(locked=True)
+
+    for project in projects:
+        # Same action as a single lock, so the audit log reads the same either way.
+        record_audit(request, "lock_project", target=f"Project #{project.id} ({project.title})", metadata={
+            "project_id": project.id,
+            "project": project.title,
+            "owner": project.owner.username,
+            "bulk": True,
+            "batch_ids": project_ids,
+            "owner_notified": notify,
+        })
+
+        if not notify:
+            continue
+        owner_profile = getattr(project.owner, "hackclub_profile", None)
+        owner_slack_id = owner_profile.slack_id if owner_profile else ""
+        if owner_slack_id:
+            run_in_background(send_slack_dm, f"Your project <https://atlantis.hackclub.com/projects/{project.id}|{project.title}> has been locked.", owner_slack_id)
+
+    skipped = len(set(project_ids)) - len(projects)
+    if projects:
+        messages.success(request, f"Locked {len(projects)} project(s)" + ("" if notify else " without DMing the owners") + (f", skipped {skipped} already locked or missing" if skipped else ""))
+    else:
+        messages.info(request, "All selected projects were already locked or no longer exist")
+    return safe_redirect_back(request)

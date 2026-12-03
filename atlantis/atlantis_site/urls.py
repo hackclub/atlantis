@@ -100,6 +100,7 @@ urlpatterns = [
     path("root/users/unfinished_hours.csv", unfinished_hours_csv, name="unfinished_hours_csv"),
     path("root/projects/", manage_projects, name="manage_projects"),
     path("root/projects/edit/<int:project_id>/", admin_edit_project, name="admin_edit_project"),
+    path("root/projects/lock/bulk/", lock_projects, name="lock_projects"),
     path("root/projects/delete/bulk/", db_delete_projects, name="db_delete_projects"),
     path("root/projects/delete/<int:project_id>/", db_delete_project, name="db_delete_project"),
     path("root/journals/delete/<int:journal_id>/", db_delete_journal, name="db_delete_journal"),
