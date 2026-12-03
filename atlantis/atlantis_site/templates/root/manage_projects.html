@@ -34,6 +34,7 @@
             Select all shown
         </label>
         <span id="bulkSelectedCount">0 selected</span>
+        <button type="submit" id="bulkLockButton" formaction="{% url 'lock_projects' %}" disabled>lock selected</button>
         <button type="submit" id="bulkDeleteButton" class="danger" disabled>db delete selected</button>
     </form>
 
@@ -73,6 +74,7 @@
                     <td>{{ project.journal_count }}</td>
                     <td>
                         {{ project.status_display }}
+                        {% if project.locked %}<span class="pill pill-bad">locked</span>{% endif %}
                         {% if project.deleted %}<span class="pill pill-bad">deleted</span>{% endif %}
                     </td>
                     <td class="row-actions">
@@ -170,6 +172,7 @@
         const selectAll = document.getElementById('selectAllProjects');
         const count = document.getElementById('bulkSelectedCount');
         const submitBtn = document.getElementById('bulkDeleteButton');
+        const lockBtn = document.getElementById('bulkLockButton');
         if (!bulkForm) return;
 
         const boxes = Array.from(document.querySelectorAll('.select-project'));
@@ -187,6 +190,7 @@
             const selected = checkedBoxes();
             count.textContent = selected.length + ' selected';
             submitBtn.disabled = selected.length === 0;
+            lockBtn.disabled = selected.length === 0;
             selectAll.checked = shown.length > 0 && selected.length === shown.length;
             selectAll.indeterminate = selected.length > 0 && selected.length < shown.length;
         }
@@ -199,7 +203,7 @@
         boxes.forEach((box) => box.addEventListener('change', sync));
 
         // Rows hidden by the search filter drop out of the selection so an admin
-        // can never delete a project they can't see.
+        // can never delete or lock a project they can't see.
         document.addEventListener('projects:filtered', () => {
             boxes.forEach((box) => {
                 if (box.closest('tr').hidden) box.checked = false;
@@ -221,10 +225,16 @@
                 event.preventDefault();
                 const titles = selected.map((box) => box.dataset.title || ('#' + box.value));
                 const submitter = event.submitter;
-                window.Atlantis.confirm(
-                    'Permanently delete ' + selected.length + ' project(s) from the database?\n\n' + titles.join('\n') + '\n\nThis cannot be undone.',
-                    { ok: 'Delete', danger: true }
-                ).then((ok) => {
+                const question = submitter === lockBtn
+                    ? window.Atlantis.confirm(
+                        'Lock ' + selected.length + ' project(s)? Owners will get a Slack DM.\n\n' + titles.join('\n'),
+                        { ok: 'Lock' }
+                    )
+                    : window.Atlantis.confirm(
+                        'Permanently delete ' + selected.length + ' project(s) from the database?\n\n' + titles.join('\n') + '\n\nThis cannot be undone.',
+                        { ok: 'Delete', danger: true }
+                    );
+                question.then((ok) => {
                     if (!ok) return;
                     confirmed = true;
                     bulkForm.requestSubmit(submitter);

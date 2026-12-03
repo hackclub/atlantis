@@ -8,7 +8,7 @@ from django.utils.html import escape
 
 from .. import challenge
 from ..models import (
-	AuditLog, InternalComment, Ship, T1, T2, T3, TimelapseAnnotation,
+	AuditLog, InternalComment, Project, Ship, T1, T2, T3, TimelapseAnnotation,
 )
 from ..checklists import T1_CHECKLIST, T3_CHECKLIST
 from ..views.helpers import payable_minutes_for_ship
@@ -1271,3 +1271,61 @@ class LockUnlockProjectTests(BaseTestCase):
 		self.project.save()
 		response = self.client.post(reverse("lock_project", args=[self.project.id]))
 		self.assertEqual(response.status_code, 404)
+
+
+class BulkLockProjectsTests(BaseTestCase):
+	def setUp(self):
+		super().setUp()
+		self.client.force_login(grant_perms(make_user("organizer"), "organizer"))
+		self.author = make_user("author", slack_id="U0AUTHOR")
+		self.first = make_project(self.author, title="First")
+		self.second = make_project(self.author, title="Second")
+		self.keeper = make_project(self.author, title="Keeper")
+
+	def _bulk_lock(self, ids, **extra):
+		return self.client.post(reverse("lock_projects"), {"project_ids": ids}, **extra)
+
+	def _locked_ids(self):
+		return set(Project.objects.filter(locked=True).values_list("id", flat=True))
+
+	def test_locks_only_selected_projects(self):
+		batch = [self.first.id, self.second.id]
+		response = self._bulk_lock(batch, HTTP_REFERER="/root/projects/?page=2")
+
+		self.assertEqual(response.url, "/root/projects/?page=2")
+		self.assertIn("Locked 2 project(s)", message_texts(response))
+		self.assertEqual(self._locked_ids(), set(batch))
+		logs = AuditLog.objects.filter(action="lock_project").order_by("id")
+		self.assertEqual([log.metadata["project_id"] for log in logs], batch)
+		self.assertTrue(all(log.metadata["batch_ids"] == batch for log in logs))
+		self.assertEqual(self.slack_dm_mocks["review"].call_count, 2)
+
+	def test_already_locked_and_deleted_projects_are_skipped(self):
+		Project.objects.filter(id=self.first.id).update(locked=True)
+		Project.objects.filter(id=self.second.id).update(deleted=True)
+
+		response = self._bulk_lock([self.first.id, self.second.id, self.keeper.id, 99999])
+
+		self.assertIn("Locked 1 project(s), skipped 3 already locked or missing", message_texts(response))
+		self.assertEqual(self._locked_ids(), {self.first.id, self.keeper.id})
+		self.assertEqual(
+			list(AuditLog.objects.filter(action="lock_project").values_list("metadata__project_id", flat=True)),
+			[self.keeper.id],
+		)
+		self.slack_dm_mocks["review"].assert_called_once()
+
+	def test_no_selection_is_rejected(self):
+		response = self._bulk_lock(["nope"])
+		self.assertIn("No projects selected", message_texts(response))
+		self.assertEqual(self._locked_ids(), set())
+
+	def test_t1_reviewer_cannot_bulk_lock(self):
+		self.client.force_login(grant_perms(make_user("t1only"), "t1_review"))
+		self._bulk_lock([self.first.id])
+		self.assertEqual(self._locked_ids(), set())
+
+	def test_projects_page_offers_bulk_lock_and_shows_locked(self):
+		Project.objects.filter(id=self.first.id).update(locked=True)
+		response = self.client.get(reverse("manage_projects"))
+		self.assertContains(response, reverse("lock_projects"))
+		self.assertContains(response, '<span class="pill pill-bad">locked</span>', count=1)
