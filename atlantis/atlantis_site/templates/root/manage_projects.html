@@ -102,6 +102,23 @@
     {% include "root/_pager.html" with page=page noun="projects" %}
     <p id="projectSearchEmpty" hidden>{% if shipped_week and not page.paginator.count %}No projects were first shipped in that week.{% elif page.has_other_pages or search_query %}No projects here match. Press Enter to search every project.{% else %}No projects match that search.{% endif %}</p>
 
+    <dialog id="bulkLockPopup" class="modal" aria-labelledby="bulkLockPopupTitle">
+        <div class="modal-panel">
+            <form method="dialog">
+                <h3 id="bulkLockPopupTitle">Lock projects</h3>
+                <ul id="bulkLockList"></ul>
+                <label class="checkbox-label">
+                    <input type="checkbox" id="bulkLockSilent">
+                    Lock without DMing the owners on Slack
+                </label>
+                <div class="modal-actions">
+                    <button type="submit" value="cancel">Cancel</button>
+                    <button type="submit" value="lock" id="bulkLockConfirm">Lock</button>
+                </div>
+            </form>
+        </div>
+    </dialog>
+
     <dialog id="editProjectPopup">
         <form method="POST" id="editProjectForm" action="">
             {% csrf_token %}
@@ -173,6 +190,11 @@
         const count = document.getElementById('bulkSelectedCount');
         const submitBtn = document.getElementById('bulkDeleteButton');
         const lockBtn = document.getElementById('bulkLockButton');
+        const lockDialog = document.getElementById('bulkLockPopup');
+        const lockTitle = document.getElementById('bulkLockPopupTitle');
+        const lockList = document.getElementById('bulkLockList');
+        const lockSilent = document.getElementById('bulkLockSilent');
+        const lockConfirm = document.getElementById('bulkLockConfirm');
         if (!bulkForm) return;
 
         const boxes = Array.from(document.querySelectorAll('.select-project'));
@@ -211,6 +233,24 @@
             sync();
         });
 
+        // Bulk lock asks in its own popup, which can also skip the owners'
+        // Slack DMs; like Atlantis.confirm, it answers with a promise.
+        function askLock(titles) {
+            lockTitle.textContent = 'Lock ' + titles.length + ' project(s)?';
+            lockList.replaceChildren(...titles.map((text) => {
+                const item = document.createElement('li');
+                item.textContent = text;
+                return item;
+            }));
+            lockSilent.checked = false;
+            lockDialog.returnValue = '';
+            return new Promise((resolve) => {
+                lockDialog.addEventListener('close', () => resolve(lockDialog.returnValue === 'lock'), { once: true });
+                lockDialog.showModal();
+                lockConfirm.focus();
+            });
+        }
+
         // The question names every project, so it's asked here rather than
         // from a data-confirm; a yes sends the form again past this point.
         let confirmed = false;
@@ -226,10 +266,7 @@
                 const titles = selected.map((box) => box.dataset.title || ('#' + box.value));
                 const submitter = event.submitter;
                 const question = submitter === lockBtn
-                    ? window.Atlantis.confirm(
-                        'Lock ' + selected.length + ' project(s)? Owners will get a Slack DM.\n\n' + titles.join('\n'),
-                        { ok: 'Lock' }
-                    )
+                    ? askLock(titles)
                     : window.Atlantis.confirm(
                         'Permanently delete ' + selected.length + ' project(s) from the database?\n\n' + titles.join('\n') + '\n\nThis cannot be undone.',
                         { ok: 'Delete', danger: true }
@@ -243,7 +280,14 @@
             }
             confirmed = false;
 
-            bulkForm.querySelectorAll('input[name="project_ids"]').forEach((input) => input.remove());
+            bulkForm.querySelectorAll('input[name="project_ids"], input[name="skip_dm"]').forEach((input) => input.remove());
+            if (event.submitter === lockBtn && lockSilent.checked) {
+                const skip = document.createElement('input');
+                skip.type = 'hidden';
+                skip.name = 'skip_dm';
+                skip.value = '1';
+                bulkForm.appendChild(skip);
+            }
             selected.forEach((box) => {
                 const hidden = document.createElement('input');
                 hidden.type = 'hidden';

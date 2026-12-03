@@ -1300,6 +1300,17 @@ class BulkLockProjectsTests(BaseTestCase):
 		self.assertTrue(all(log.metadata["batch_ids"] == batch for log in logs))
 		self.assertEqual(self.slack_dm_mocks["review"].call_count, 2)
 
+	def test_skip_dm_locks_without_messaging_owners(self):
+		batch = [self.first.id, self.second.id]
+		response = self.client.post(reverse("lock_projects"), {"project_ids": batch, "skip_dm": "1"})
+
+		self.assertIn("Locked 2 project(s) without DMing the owners", message_texts(response))
+		self.assertEqual(self._locked_ids(), set(batch))
+		self.slack_dm_mocks["review"].assert_not_called()
+		logs = AuditLog.objects.filter(action="lock_project")
+		self.assertEqual(logs.count(), 2)
+		self.assertTrue(all(log.metadata["owner_notified"] is False for log in logs))
+
 	def test_already_locked_and_deleted_projects_are_skipped(self):
 		Project.objects.filter(id=self.first.id).update(locked=True)
 		Project.objects.filter(id=self.second.id).update(deleted=True)
@@ -1328,4 +1339,5 @@ class BulkLockProjectsTests(BaseTestCase):
 		Project.objects.filter(id=self.first.id).update(locked=True)
 		response = self.client.get(reverse("manage_projects"))
 		self.assertContains(response, reverse("lock_projects"))
+		self.assertContains(response, 'id="bulkLockSilent"')
 		self.assertContains(response, '<span class="pill pill-bad">locked</span>', count=1)

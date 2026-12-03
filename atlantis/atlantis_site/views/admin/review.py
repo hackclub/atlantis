@@ -1446,6 +1446,9 @@ def lock_projects(request):
         messages.error(request, "No projects selected")
         return safe_redirect_back(request)
 
+    # The popup's "lock without DMing the owners" box.
+    notify = request.POST.get("skip_dm") != "1"
+
     # Already-locked projects are left alone so their owners aren't told twice.
     projects = list(
         Project.objects.filter(id__in=project_ids, deleted=False, locked=False)
@@ -1461,8 +1464,11 @@ def lock_projects(request):
             "owner": project.owner.username,
             "bulk": True,
             "batch_ids": project_ids,
+            "owner_notified": notify,
         })
 
+        if not notify:
+            continue
         owner_profile = getattr(project.owner, "hackclub_profile", None)
         owner_slack_id = owner_profile.slack_id if owner_profile else ""
         if owner_slack_id:
@@ -1470,7 +1476,7 @@ def lock_projects(request):
 
     skipped = len(set(project_ids)) - len(projects)
     if projects:
-        messages.success(request, f"Locked {len(projects)} project(s)" + (f", skipped {skipped} already locked or missing" if skipped else ""))
+        messages.success(request, f"Locked {len(projects)} project(s)" + ("" if notify else " without DMing the owners") + (f", skipped {skipped} already locked or missing" if skipped else ""))
     else:
         messages.info(request, "All selected projects were already locked or no longer exist")
     return safe_redirect_back(request)
