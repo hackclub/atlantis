@@ -152,6 +152,39 @@ def approved_minutes_by_project(project_ids):
         for project_id in project_ids
     }
 
+def payable_ships_for_ship(ship):
+    """The ships whose journals this ship's payout covers: itself and every
+    ship on its project since the last finalized one. See
+    payable_journals_for_ship."""
+    last_paid_id = (
+        ship.project.ships
+        .filter(status=Ship.ShipStatus.FINALIZED, id__lt=ship.id)
+        .order_by("-id")
+        .values_list("id", flat=True)
+        .first()
+    )
+    ships = Ship.objects.filter(project=ship.project, id__lte=ship.id)
+    if last_paid_id is not None:
+        ships = ships.filter(id__gt=last_paid_id)
+    return ships
+
+def carried_deductions_for_ship(ship):
+    """The minutes the last T2 pass over this payout's work deducted.
+
+    A T2 deduction lives on its review row, and the latest pass's figure is
+    the one T3 and Airtable read. A pass that returned the ship (to T1, or to
+    its owner for changes) still made its call on the hours, so the next pass
+    starts from it rather than from zero — otherwise the time comes back the
+    moment the ship does. Read across the payout's whole scope, so a reship
+    after a rejection keeps what was deducted from the hours it carries.
+    """
+    latest = (
+        T2.objects.filter(ship__in=payable_ships_for_ship(ship))
+        .order_by("-reviewed_at", "-id")
+        .first()
+    )
+    return latest.deductions if latest else 0
+
 def payable_journals_for_ship(ship):
     """Every journal this ship's payout has to cover.
 
@@ -170,19 +203,9 @@ def payable_journals_for_ship(ship):
     Only shipped journals count. Anything logged since the ship went out, even
     once it has passed timelapse review, belongs to the next ship.
     """
-    last_paid_id = (
-        ship.project.ships
-        .filter(status=Ship.ShipStatus.FINALIZED, id__lt=ship.id)
-        .order_by("-id")
-        .values_list("id", flat=True)
-        .first()
-    )
     # Bounded above by this ship, which also leaves out the journals written
     # since it went out: they belong to the next ship, not this payout.
-    journals = Journal.objects.filter(ship__project=ship.project, ship_id__lte=ship.id)
-    if last_paid_id is not None:
-        journals = journals.filter(ship_id__gt=last_paid_id)
-    return journals
+    return Journal.objects.filter(ship__in=payable_ships_for_ship(ship))
 
 def payable_minutes_for_ship(ship):
     return approved_minutes_for_journals(payable_journals_for_ship(ship))
