@@ -30,6 +30,7 @@ from ... import activity, challenge, lapse, lookout
 from ...checklists import SHIP_CHECKLIST, unticked, unticked_message
 from .lapse import account_for
 from ..admin.queue import review_links_for_project
+from ..admin.review import RESHIP_OVERRIDE_PERMS
 from .timelapse import _apply_session_payload
 from ..helpers import (
     is_valid_printables_url, is_valid_editor_model_url, get_model_info, validate_file_size,
@@ -40,6 +41,11 @@ from ..helpers import (
 )
 
 ADDRESS_BLOCK_MESSAGES = (NO_ADDRESS_MESSAGE, ADDRESS_UNAVAILABLE_MESSAGE)
+
+RESHIP_LIMIT_MESSAGE = (
+    f"This project has used all {Project.RESHIPS_ALLOWED} of its reships. "
+    "Ask an organizer or reviewer lead if it needs to ship again."
+)
 
 import os
 
@@ -534,6 +540,7 @@ def project_detail(request, project_id):
     # whole of it, so the requirements are all asked rather than stopping at the
     # first no. Each one carries the slip that clears it where there is one, so
     # the fix is a click away rather than a hunt around the book.
+    reship_limit_reached = project.reship_limit_reached
     can_ship = False
     ship_blockers = []
     if is_owner:
@@ -546,6 +553,7 @@ def project_detail(request, project_id):
             or challenge.shipping_blocked_reason(user, resubmitting=resubmitting)
             or (project.locked and "This project is locked and cannot be shipped.")
             or (ship_pending and "Your most recent ship must be finalized or rejected before you can reship.")
+            or (not resubmitting and reship_limit_reached and RESHIP_LIMIT_MESSAGE)
         )
         if halted:
             ship_blockers.append({"text": halted})
@@ -729,6 +737,11 @@ def project_detail(request, project_id):
         # which keeps the queries off every ordinary visitor's page load.
         "review_links": (
             review_links_for_project(project, user) if user.is_staff and not is_owner else []
+        ),
+        # A project out of reships is in no queue, so the override lives here.
+        "can_grant_reship": (
+            reship_limit_reached and not is_owner and user.is_staff
+            and any(user.has_perm(perm) for perm in RESHIP_OVERRIDE_PERMS)
         ),
     })
 
@@ -1184,6 +1197,10 @@ def ship_project(request, project_id):
         Ship.ShipStatus.FINALIZED, Ship.ShipStatus.REJECTED, Ship.ShipStatus.CHANGES_REQUESTED,
     ):
         messages.error(request, "You cannot reship until your most recent ship has been finalized or rejected.")
+        return redirect("project_detail", project_id=project_id)
+
+    if not resubmitting and project.reship_limit_reached:
+        messages.error(request, RESHIP_LIMIT_MESSAGE)
         return redirect("project_detail", project_id=project_id)
 
     # A rejected ship is finished work a reviewer sent back, and the fix it
