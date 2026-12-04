@@ -174,7 +174,7 @@ def carried_deductions_for_ship(ship):
     A T2 deduction lives on its review row, and the latest pass's figure is
     the one T3 and Airtable read. A pass that returned the ship (to T1, or to
     its owner for changes) still made its call on the hours, so the next pass
-    starts from it rather than from zero — otherwise the time comes back the
+    starts from it rather than from zero. Otherwise the time comes back the
     moment the ship does. Read across the payout's whole scope, so a reship
     after a rejection keeps what was deducted from the hours it carries.
     """

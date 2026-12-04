@@ -987,7 +987,7 @@ class PayoutScopeTests(BaseTestCase):
 
 	def test_a_returned_ships_deduction_carries_to_the_next_t2_pass(self):
 		# The reported bug: 60 minutes deducted, the ship sent back to T1,
-		# and the next T2 pass started from zero — so the time came back.
+		# and the next T2 pass started from zero, so the time came back.
 		ship = make_ship(self.project, status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(180,))
 		self.assertEqual(self._t2_page(ship).context["carried_deductions"], 0)
 		self.client.post(reverse("t2_decision", args=[ship.id]), {
