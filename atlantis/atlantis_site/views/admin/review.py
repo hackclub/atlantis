@@ -18,7 +18,7 @@ from ...models import (
 )
 from ...checklists import T1_CHECKLIST, T3_CHECKLIST, ticked, unticked, unticked_message
 from ...submissions import build_generated_justification, build_override_justification, submit_ship
-from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_mention, record_audit, get_model_info, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
+from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_mention, record_audit, get_model_info, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
 from ...challenge import brackets_for, draw_brackets, drawn_from_breakdown, release_brackets
 from .streak import record_decision
 from .queue import (
@@ -638,6 +638,9 @@ def ysws_review_project(request, ship_id):
         "timeline": timeline,
         "review_history": build_review_history(ship),
         "logged_time": logged_time,
+        # What an earlier T2 pass already took off, prefilled so returning the
+        # ship doesn't hand the time back. See carried_deductions_for_ship.
+        "carried_deductions": carried_deductions_for_ship(ship),
         "base_layers": base_layers,
         "payout_lines": payout_lines,
         "payout_buckets": json.dumps(payout_buckets(ship)),

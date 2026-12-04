@@ -985,6 +985,50 @@ class PayoutScopeTests(BaseTestCase):
 		self.assertEqual(reship.status, Ship.ShipStatus.T3_QUEUE)
 		self.assertEqual(T2.objects.get(ship=reship).deductions, 200)
 
+	def test_a_returned_ships_deduction_carries_to_the_next_t2_pass(self):
+		# The reported bug: 60 minutes deducted, the ship sent back to T1,
+		# and the next T2 pass started from zero, so the time came back.
+		ship = make_ship(self.project, status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(180,))
+		self.assertEqual(self._t2_page(ship).context["carried_deductions"], 0)
+		self.client.post(reverse("t2_decision", args=[ship.id]), {
+			"decision": T2.Decision.RETURN_T1, "deductions": "60",
+			"feedback": "fix it", "justification": "an hour was another project",
+		})
+		Ship.objects.filter(id=ship.id).update(status=Ship.ShipStatus.T2_QUEUE)
+
+		response = self._t2_page(ship)
+		self.assertEqual(response.context["carried_deductions"], 60)
+		self.assertContains(response, 'value="60"')
+
+	def test_the_latest_pass_is_the_one_carried(self):
+		# A later pass that lowered the deduction stands over an earlier one.
+		ship = make_ship(self.project, status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(180,))
+		for deductions in (60, 15):
+			T2.objects.create(
+				ship=ship, reviewer=self.reviewer, decision=T2.Decision.RETURN_T1,
+				deductions=deductions, feedback="", justification="",
+			)
+		self.assertEqual(self._t2_page(ship).context["carried_deductions"], 15)
+
+	def test_a_rejected_ships_deduction_carries_to_the_reship(self):
+		# Its hours carry to the reship (above), so the call on them does too.
+		rejected = make_ship(self.project, status=Ship.ShipStatus.REJECTED, journal_minutes=(180,))
+		T2.objects.create(
+			ship=rejected, reviewer=self.reviewer, decision=T2.Decision.RETURN_T1,
+			deductions=45, feedback="", justification="",
+		)
+		reship = make_ship(self.project, status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(30,))
+		self.assertEqual(self._t2_page(reship).context["carried_deductions"], 45)
+
+	def test_a_paid_ships_deduction_does_not_carry(self):
+		paid = make_ship(self.project, status=Ship.ShipStatus.FINALIZED, journal_minutes=(180,))
+		T2.objects.create(
+			ship=paid, reviewer=self.reviewer, decision=T2.Decision.APPROVE,
+			deductions=45, feedback="", justification="",
+		)
+		update = make_ship(self.project, status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(60,))
+		self.assertEqual(self._t2_page(update).context["carried_deductions"], 0)
+
 
 class ReviewPageEvidenceTests(BaseTestCase):
 	"""What the project review pages put in front of a reviewer."""
