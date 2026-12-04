@@ -377,8 +377,26 @@ class Project(models.Model):
 	)
 	flagged_at = models.DateTimeField(null=True, blank=True)
 
+	# A project gets its first ship and RESHIPS_ALLOWED more; every new ship
+	# after the first counts, a rejected one included, while a resubmission
+	# after changes were requested is the same ship and doesn't. Off for the
+	# projects that had already shipped when the limit came in, so nobody
+	# found themselves out of reships they'd already spent.
+	reship_limited = models.BooleanField(default=True)
+	# Reships an organizer or reviewer lead has granted past the limit.
+	extra_reships = models.PositiveIntegerField(default=0)
+
+	RESHIPS_ALLOWED = 2
+
 	def __str__(self):
 		return f"{self.id}: {self.title}"
+
+	@property
+	def reship_limit_reached(self):
+		"""True once the project can't make another new ship without an override."""
+		if not self.reship_limited:
+			return False
+		return self.ships.count() >= 1 + self.RESHIPS_ALLOWED + self.extra_reships
 
 	@property
 	def editor_name(self):

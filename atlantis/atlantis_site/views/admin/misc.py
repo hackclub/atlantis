@@ -19,6 +19,7 @@ REVIEW_AUDIT_ACTIONS = [
     "internal_comment",
     "lock_project",
     "unlock_project",
+    "grant_reship",
     "timelapse_review",
     "edit_timelapse_review",
 ]

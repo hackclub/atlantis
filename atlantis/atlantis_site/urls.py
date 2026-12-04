@@ -25,6 +25,7 @@ urlpatterns = [
     path("projects/<int:project_id>/image/", update_project_image, name="update_project_image"),
     path("projects/<int:project_id>/lock/", lock_project, name="lock_project"),
     path("projects/<int:project_id>/unlock/", unlock_project, name="unlock_project"),
+    path("projects/<int:project_id>/grant-reship/", grant_reship, name="grant_reship"),
     path("projects/<int:project_id>/flag/", flag_project, name="flag_project"),
     path("projects/<int:project_id>/unflag/", unflag_project, name="unflag_project"),
     path("projects/<int:project_id>/ship/", ship_project, name="ship_project"),

@@ -5,6 +5,7 @@ from django.contrib import messages
 from django.conf import settings
 from django.core.files.storage import default_storage
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
@@ -102,6 +103,9 @@ LOCK_PERMS = [
     "atlantis_site.baller",
     "atlantis_site.t3_review",
 ]
+
+# Who can let a project ship past its reship limit (see Project.reship_limited).
+RESHIP_OVERRIDE_PERMS = ["atlantis_site.organizer", "atlantis_site.reviewer_lead"]
 
 def has_any_perm(user, perms):
     return any(user.has_perm(perm) for perm in perms)
@@ -1434,6 +1438,36 @@ def unlock_project(request, project_id):
         run_in_background(send_slack_dm, f"Your project <https://atlantis.hackclub.com/projects/{project_id}|{project.title}> has been unlocked.", owner_slack_id)
 
     return safe_redirect_back(request)
+
+@staff_member_required
+@require_POST
+@check_perms(RESHIP_OVERRIDE_PERMS)
+def grant_reship(request, project_id):
+    """Let a project that has used up its reships ship once more."""
+    project = get_object_or_404(Project, id=project_id, deleted=False)
+
+    if project.owner_id == request.user.id:
+        messages.error(request, "You can't grant your own project another reship.")
+        return safe_redirect_back(request)
+    # Granted only once the limit is in the way, so a double click or a stale
+    # page can't bank reships for later.
+    if not project.reship_limit_reached:
+        messages.error(request, f"{project.title} can still reship without an override.")
+        return safe_redirect_back(request)
+
+    Project.objects.filter(pk=project.pk).update(extra_reships=F("extra_reships") + 1)
+
+    record_audit(request, "grant_reship", target=f"Project #{project.id} ({project.title})", metadata={
+        "project_id": project.id,
+        "project": project.title,
+        "owner": project.owner.username,
+        "ships": project.ships.count(),
+        "extra_reships": project.extra_reships + 1,
+    })
+
+    messages.success(request, f"{project.title} can now ship once more.")
+    return safe_redirect_back(request)
+
 @staff_member_required
 @require_POST
 @check_perms(LOCK_PERMS)

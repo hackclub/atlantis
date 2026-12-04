@@ -12,7 +12,7 @@ from .. import lookout
 from ..hca import AddressUnavailable, IdentityUnavailable
 from ..models import Journal, Timelapse, Project, Ship
 from ..checklists import SHIP_CHECKLIST
-from ..views.client.projects import EXPLORE_PER_PAGE, EXPLORE_SEED_KEY
+from ..views.client.projects import EXPLORE_PER_PAGE, EXPLORE_SEED_KEY, RESHIP_LIMIT_MESSAGE
 from .base import (
 	VALID_EDITOR_LINK,
 	VALID_PRINTABLES_URL,
@@ -1158,6 +1158,104 @@ class ShipProjectTests(BaseTestCase):
 		self._ship()
 		old_journal.refresh_from_db()
 		self.assertEqual(old_journal.ship, old_ship)
+
+
+class ReshipLimitTests(BaseTestCase):
+	"""A project gets its first ship and two reships, then needs an override."""
+
+	def setUp(self):
+		super().setUp()
+		self.user = make_user("shipper")
+		self.project = make_project(self.user, shippable=True)
+		self.client.force_login(self.user)
+
+	def _ships(self, count, last_status=Ship.ShipStatus.FINALIZED):
+		for index in range(count):
+			status = last_status if index == count - 1 else Ship.ShipStatus.FINALIZED
+			make_ship(self.project, status=status, journal_minutes=(60,))
+
+	def _ship(self):
+		make_journal(self.project, time_spent=200)
+		return self.client.post(reverse("ship_project", args=[self.project.id]), ship_checklist())
+
+	def _grant(self, user):
+		self.client.force_login(user)
+		response = self.client.post(reverse("grant_reship", args=[self.project.id]))
+		self.client.force_login(self.user)
+		return response
+
+	def test_second_reship_is_allowed(self):
+		self._ships(2)
+		self._ship()
+		self.assertEqual(self.project.ships.count(), 3)
+
+	def test_third_reship_is_refused(self):
+		self._ships(3)
+		response = self._ship()
+		self.assertEqual(self.project.ships.count(), 3)
+		self.assertIn(RESHIP_LIMIT_MESSAGE, message_texts(response))
+
+	def test_rejected_ships_count_towards_the_limit(self):
+		self._ships(3, last_status=Ship.ShipStatus.REJECTED)
+		self._ship()
+		self.assertEqual(self.project.ships.count(), 3)
+
+	def test_resubmitting_a_returned_ship_is_not_a_reship(self):
+		self._ships(3, last_status=Ship.ShipStatus.CHANGES_REQUESTED)
+		self._ship()
+		self.assertEqual(self.project.ships.count(), 3)
+		self.assertEqual(self.project.ships.latest("id").status, Ship.ShipStatus.T1_QUEUE)
+
+	def test_projects_shipped_before_the_limit_are_not_limited(self):
+		self.project.reship_limited = False
+		self.project.save()
+		self._ships(5)
+		self._ship()
+		self.assertEqual(self.project.ships.count(), 6)
+
+	def test_book_explains_the_limit(self):
+		self._ships(3)
+		make_journal(self.project, time_spent=200)
+		response = self.client.get(reverse("project_detail", args=[self.project.id]))
+		self.assertFalse(response.context["can_ship"])
+		self.assertEqual(response.context["ship_disabled_reason"], RESHIP_LIMIT_MESSAGE)
+
+	def test_reviewer_lead_grants_exactly_one_more_ship(self):
+		lead = grant_perms(make_user("lead", slack_id="U0LEAD"), "reviewer_lead")
+		self._ships(3)
+		self._grant(lead)
+		self._ship()
+		self.assertEqual(self.project.ships.count(), 4)
+		self.project.ships.filter(status=Ship.ShipStatus.T1_QUEUE).update(status=Ship.ShipStatus.FINALIZED)
+		self._ship()
+		self.assertEqual(self.project.ships.count(), 4)
+
+	def test_organizer_sees_and_uses_the_override(self):
+		organizer = grant_perms(make_user("org", slack_id="U0ORG"), "organizer")
+		self._ships(3)
+		self.client.force_login(organizer)
+		page = self.client.get(reverse("project_detail", args=[self.project.id]))
+		self.assertContains(page, reverse("grant_reship", args=[self.project.id]))
+		self._grant(organizer)
+		self.project.refresh_from_db()
+		self.assertEqual(self.project.extra_reships, 1)
+
+	def test_override_is_not_granted_before_the_limit(self):
+		lead = grant_perms(make_user("lead", slack_id="U0LEAD"), "reviewer_lead")
+		self._ships(2)
+		self._grant(lead)
+		self.project.refresh_from_db()
+		self.assertEqual(self.project.extra_reships, 0)
+
+	def test_other_reviewers_cannot_override(self):
+		reviewer = grant_perms(make_user("t2", slack_id="U0T2"), "t2_review", "t3_review")
+		self._ships(3)
+		self.client.force_login(reviewer)
+		page = self.client.get(reverse("project_detail", args=[self.project.id]))
+		self.assertNotContains(page, reverse("grant_reship", args=[self.project.id]))
+		self._grant(reviewer)
+		self.project.refresh_from_db()
+		self.assertEqual(self.project.extra_reships, 0)
 
 
 class ShipChecklistTests(BaseTestCase):
