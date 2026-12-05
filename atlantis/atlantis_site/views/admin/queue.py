@@ -22,7 +22,7 @@ the thing that's authoritative.
 """
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -143,12 +143,17 @@ def queue_priority(waiting_field):
 # A project sent back to its owner more often than this goes to the bottom of
 # the ship desks, under every priority band.
 SEND_BACK_LIMIT = 2
+# Only ships made from this moment on count towards SEND_BACK_LIMIT: it is
+# when the rule came in, and nobody is sent down the queue for send-backs
+# they got before it existed.
+SEND_BACK_CUTOFF = datetime(2026, 12, 5, 20, 40, tzinfo=dt_timezone.utc)
 
 
 def send_backs(project_path):
     """How many times a reviewer has sent the item's project back to its
-    owner, over all of its ships: every T1 rejection or request for changes,
-    and every T2 request for changes. Returns to an earlier tier stay with the
+    owner, over all of its ships made since SEND_BACK_CUTOFF: every T1
+    rejection or request for changes, and every T2 request for changes.
+    Returns to an earlier tier stay with the
     reviewers and don't count. A rolled-back review has had its row deleted,
     so it doesn't count either.
 
@@ -156,7 +161,11 @@ def send_backs(project_path):
     """
     def count(model, sent_back):
         return Coalesce(Subquery(
-            model.objects.filter(sent_back, ship__project=OuterRef(project_path))
+            model.objects.filter(
+                sent_back,
+                ship__project=OuterRef(project_path),
+                ship__created_at__gte=SEND_BACK_CUTOFF,
+            )
             .order_by().values("ship__project").annotate(n=Count("id")).values("n")
         ), 0)
 
