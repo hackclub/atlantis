@@ -140,6 +140,32 @@ def queue_priority(waiting_field):
     )
 
 
+# A project sent back to its owner more often than this goes to the bottom of
+# the ship desks, under every priority band.
+SEND_BACK_LIMIT = 2
+
+
+def send_backs(project_path):
+    """How many times a reviewer has sent the item's project back to its
+    owner, over all of its ships: every T1 rejection or request for changes,
+    and every T2 request for changes. Returns to an earlier tier stay with the
+    reviewers and don't count. A rolled-back review has had its row deleted,
+    so it doesn't count either.
+
+    `project_path` is the lookup from the queued item to its project.
+    """
+    def count(model, sent_back):
+        return Coalesce(Subquery(
+            model.objects.filter(sent_back, ship__project=OuterRef(project_path))
+            .order_by().values("ship__project").annotate(n=Count("id")).values("n")
+        ), 0)
+
+    return (
+        count(T1, Q(approved=False))
+        + count(T2, Q(decision=T2.Decision.CHANGES))
+    )
+
+
 @dataclass(frozen=True)
 class Queue:
     """One review desk: what's in it, and the URLs for moving through it."""
@@ -179,6 +205,9 @@ class Queue:
         newest-first, unlike the tables this replaces. A queue worked
         newest-first starves its tail, and the tail is exactly the set of
         people who have been waiting longest.
+
+        On the ship desks, a project sent back to its owner more than
+        SEND_BACK_LIMIT times goes below all of that (send_backs).
         """
         if self.key == "lookout":
             # A project, not a lapse. Every lapse on a project is the same
@@ -210,12 +239,18 @@ class Queue:
             # A ship whose lapses haven't been signed off isn't reviewable yet,
             # so it isn't in the queue — same rule review_dash has always used.
             base = timelapse_cleared_ships(base)
+        # A project sent back more than SEND_BACK_LIMIT times waits behind
+        # everything else, debt and long waits included.
         return (
             base
             .annotate(in_debt=owner_in_debt("project__owner"))
             .annotate(priority=queue_priority("created_at"))
+            .annotate(send_backs=send_backs("project"))
+            .annotate(sent_back_often=ExpressionWrapper(
+                Q(send_backs__gt=SEND_BACK_LIMIT), output_field=BooleanField(),
+            ))
             .select_related("project", "project__owner", "project__owner__hackclub_profile")
-            .order_by("priority", "created_at", "id")
+            .order_by("sent_back_often", "priority", "created_at", "id")
         )
 
 

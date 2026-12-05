@@ -90,6 +90,43 @@ class QueueOrderTests(BaseTestCase):
 		rows = self.client.get(reverse("review_dash")).context["ships"]
 		self.assertEqual([ship.id for ship in rows], [oldest.id, newest.id])
 
+	def _sent_back(self, project, t1_rejects=0, t1_changes=0, t2_changes=0, t2_returns=0):
+		"""Give a project earlier ships that reviewers returned to it."""
+		reviewer = make_user(f"rev{project.id}", slack_id=f"U0REV{project.id}")
+		for approved, changes in [(False, False)] * t1_rejects + [(False, True)] * t1_changes:
+			ship = make_ship(project, status=Ship.ShipStatus.REJECTED, journal_minutes=(60,))
+			T1.objects.create(ship=ship, reviewer=reviewer, approved=approved, changes_requested=changes, feedback="no")
+		for decision in [T2.Decision.CHANGES] * t2_changes + [T2.Decision.RETURN_T1] * t2_returns:
+			ship = make_ship(project, status=Ship.ShipStatus.FINALIZED, journal_minutes=(60,))
+			T2.objects.create(ship=ship, reviewer=reviewer, decision=decision, feedback="", justification="")
+
+	def test_projects_sent_back_more_than_twice_go_to_the_bottom(self):
+		three = make_project(make_user("three"), shippable=True)
+		self._sent_back(three, t1_rejects=1, t1_changes=1, t2_changes=1)
+		three_ship = ages(make_ship(three), days=9)
+		two = make_project(make_user("two"), shippable=True)
+		self._sent_back(two, t1_rejects=1, t2_changes=1, t2_returns=3)
+		two_ship = ages(make_ship(two), days=5)
+		newest = make_ship(self.project)
+
+		rows = self.client.get(reverse("review_dash")).context["ships"]
+		# Twice is still in line (returns to T1 don't count); a third time
+		# goes behind even the newest ship.
+		self.assertEqual([ship.id for ship in rows], [two_ship.id, newest.id, three_ship.id])
+		response = self.client.get(reverse("review_next"))
+		self.assertRedirects(
+			response, reverse("review_project", args=[two_ship.id]), fetch_redirect_response=False
+		)
+
+	def test_sent_back_often_goes_below_debt_and_long_waits(self):
+		in_debt = make_project(make_user("borrower", layers=-50), shippable=True)
+		self._sent_back(in_debt, t1_rejects=3)
+		debt_stale = ages(make_ship(in_debt), days=40)
+		newest = make_ship(self.project)
+
+		rows = self.client.get(reverse("review_dash")).context["ships"]
+		self.assertEqual([ship.id for ship in rows], [newest.id, debt_stale.id])
+
 	def test_next_opens_a_ship_in_debt_first(self):
 		ages(make_ship(self.project), days=9)
 		in_debt = make_ship(make_project(make_user("borrower", layers=-1), shippable=True))
