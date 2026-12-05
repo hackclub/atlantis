@@ -10,11 +10,12 @@ from datetime import timedelta
 from django.urls import reverse
 from django.utils import timezone
 
+from django.contrib.auth.models import User
 from django.core.cache import cache
 
 from ..models import Journal, Timelapse, Ship, T1, T2, T3, TimelapseReview
 from ..views.admin.queue import (
-	REVIEW_STAT_KEYS, age_bucket, age_display, all_reviews_page, claim_holder,
+	REVIEW_STAT_KEYS, SEND_BACK_CUTOFF, age_bucket, age_display, all_reviews_page, claim_holder,
 	claim_review, next_item_id, percentile, release_claim, review_stats,
 )
 from ..views.helpers import payable_minutes_by_ship, payable_minutes_for_ship
@@ -89,6 +90,65 @@ class QueueOrderTests(BaseTestCase):
 		newest = make_ship(broke)
 		rows = self.client.get(reverse("review_dash")).context["ships"]
 		self.assertEqual([ship.id for ship in rows], [oldest.id, newest.id])
+
+	def _sent_back(self, project, t1_rejects=0, t1_changes=0, t2_changes=0, t2_returns=0, shipped_at=None):
+		"""Give a project earlier ships that reviewers returned to it, made
+		at `shipped_at` (now by default)."""
+		reviewer, _ = User.objects.get_or_create(username=f"rev{project.id}")
+		ships = []
+		for approved, changes in [(False, False)] * t1_rejects + [(False, True)] * t1_changes:
+			ship = make_ship(project, status=Ship.ShipStatus.REJECTED, journal_minutes=(60,))
+			T1.objects.create(ship=ship, reviewer=reviewer, approved=approved, changes_requested=changes, feedback="no")
+			ships.append(ship.id)
+		for decision in [T2.Decision.CHANGES] * t2_changes + [T2.Decision.RETURN_T1] * t2_returns:
+			ship = make_ship(project, status=Ship.ShipStatus.FINALIZED, journal_minutes=(60,))
+			T2.objects.create(ship=ship, reviewer=reviewer, decision=decision, feedback="", justification="")
+			ships.append(ship.id)
+		if shipped_at is not None:
+			Ship.objects.filter(id__in=ships).update(created_at=shipped_at)
+
+	def test_only_ships_from_the_cutoff_on_count(self):
+		old = make_project(make_user("old"), shippable=True)
+		self._sent_back(old, t1_rejects=3, shipped_at=SEND_BACK_CUTOFF - timedelta(seconds=1))
+		self._sent_back(old, t1_rejects=2)
+		old_ship = ages(make_ship(old), days=9)
+		edge = make_project(make_user("edge"), shippable=True)
+		self._sent_back(edge, t1_rejects=1, shipped_at=SEND_BACK_CUTOFF)
+		self._sent_back(edge, t1_rejects=2)
+		edge_ship = ages(make_ship(edge), days=5)
+		newest = make_ship(self.project)
+
+		rows = self.client.get(reverse("review_dash")).context["ships"]
+		# Send-backs on ships from before the cutoff are forgotten; a ship made
+		# at the cutoff itself counts.
+		self.assertEqual([ship.id for ship in rows], [old_ship.id, newest.id, edge_ship.id])
+
+	def test_projects_sent_back_more_than_twice_go_to_the_bottom(self):
+		three = make_project(make_user("three"), shippable=True)
+		self._sent_back(three, t1_rejects=1, t1_changes=1, t2_changes=1)
+		three_ship = ages(make_ship(three), days=9)
+		two = make_project(make_user("two"), shippable=True)
+		self._sent_back(two, t1_rejects=1, t2_changes=1, t2_returns=3)
+		two_ship = ages(make_ship(two), days=5)
+		newest = make_ship(self.project)
+
+		rows = self.client.get(reverse("review_dash")).context["ships"]
+		# Twice is still in line (returns to T1 don't count); a third time
+		# goes behind even the newest ship.
+		self.assertEqual([ship.id for ship in rows], [two_ship.id, newest.id, three_ship.id])
+		response = self.client.get(reverse("review_next"))
+		self.assertRedirects(
+			response, reverse("review_project", args=[two_ship.id]), fetch_redirect_response=False
+		)
+
+	def test_sent_back_often_goes_below_debt_and_long_waits(self):
+		in_debt = make_project(make_user("borrower", layers=-50), shippable=True)
+		self._sent_back(in_debt, t1_rejects=3)
+		debt_stale = ages(make_ship(in_debt), days=40)
+		newest = make_ship(self.project)
+
+		rows = self.client.get(reverse("review_dash")).context["ships"]
+		self.assertEqual([ship.id for ship in rows], [newest.id, debt_stale.id])
 
 	def test_next_opens_a_ship_in_debt_first(self):
 		ages(make_ship(self.project), days=9)
