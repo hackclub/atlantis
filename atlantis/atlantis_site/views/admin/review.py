@@ -18,7 +18,7 @@ from ...models import (
 )
 from ...checklists import T1_CHECKLIST, T3_CHECKLIST, ticked, unticked, unticked_message
 from ...submissions import build_generated_justification, build_override_justification, submit_ship
-from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_mention, record_audit, get_model_info, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
+from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, slack_mention, record_audit, get_model_info, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
 from ...challenge import brackets_for, draw_brackets, drawn_from_breakdown, release_brackets
 from .streak import record_decision
 from .queue import (
@@ -149,7 +149,19 @@ def feedback_line(feedback):
         return "They didn't leave any feedback."
     return f"Here's what they said about it:\n>>> {feedback}"
 
-def ping_review_checkpoint(ship, reviewer, tier, outcome, feedback):
+def post_checkpoint(content, channel, review_model, review_id):
+    """
+    The background half of a checkpoint ping: post it, then keep a link to
+    the post on the review so the review pages can open it. The review row
+    was committed before this was queued; a rollback that has since deleted
+    it just leaves nothing to update.
+    """
+    ts = send_slack_message(content, channel)
+    permalink = slack_permalink(channel, ts) if ts else ""
+    if permalink:
+        review_model.objects.filter(pk=review_id).update(checkpoint_permalink=permalink)
+
+def ping_review_checkpoint(review, tier, outcome):
     """
     Every T1/T2 decision is posted in the review checkpoint channel with the
     shipper and the reviewer both pinged, so the two can talk it over. This is
@@ -160,16 +172,18 @@ def ping_review_checkpoint(ship, reviewer, tier, outcome, feedback):
     if not settings.REVIEW_CHECKPOINT_ID:
         return False
 
-    project = ship.project
+    project = review.ship.project
     run_in_background(
-        send_slack_message,
+        post_checkpoint,
         f"{slack_mention(project.owner)} your project {project_link(project)} has been "
-        f"{tier} reviewed by {slack_mention(reviewer)} and {outcome}. {feedback_line(feedback)}",
+        f"{tier} reviewed by {slack_mention(review.reviewer)} and {outcome}. {feedback_line(review.feedback)}",
         settings.REVIEW_CHECKPOINT_ID,
+        type(review),
+        review.pk,
     )
     return True
 
-def ping_changes_requested(ship, reviewer, feedback, tier="T1"):
+def ping_changes_requested(review, tier="T1"):
     """
     The checkpoint post for a reviewer asking for changes. Worded apart from
     ping_review_checkpoint's so it doesn't read as a verdict: nothing has been
@@ -179,14 +193,16 @@ def ping_changes_requested(ship, reviewer, feedback, tier="T1"):
     if not settings.REVIEW_CHECKPOINT_ID:
         return False
 
-    project = ship.project
+    project = review.ship.project
     run_in_background(
-        send_slack_message,
-        f"{slack_mention(project.owner)} {slack_mention(reviewer)} has requested changes to your "
+        post_checkpoint,
+        f"{slack_mention(project.owner)} {slack_mention(review.reviewer)} has requested changes to your "
         f"project {project_link(project)} during {tier} review. It hasn't been rejected: make the "
         f"changes, then resubmit it from the project page and it'll go back into the T1 queue. "
-        f"{feedback_line(feedback)}",
+        f"{feedback_line(review.feedback)}",
         settings.REVIEW_CHECKPOINT_ID,
+        type(review),
+        review.pk,
     )
     return True
 
@@ -432,9 +448,9 @@ def t1_decision(request, ship_id):
         )
 
     if changes_requested:
-        ping_changes_requested(ship, reviewer, feedback)
+        ping_changes_requested(t1)
     else:
-        ping_review_checkpoint(ship, reviewer, "T1", t1.verdict, feedback)
+        ping_review_checkpoint(t1, "T1", t1.verdict)
 
     record_audit(request, "t1_decision", target=f"Ship #{ship.id} ({ship.project.title})", metadata={
         "ship_id": ship.id,
@@ -762,9 +778,9 @@ def t2_decision(request, ship_id):
         )
 
     if decision == T2.Decision.CHANGES:
-        ping_changes_requested(ship, reviewer, feedback, tier="T2")
+        ping_changes_requested(t2, tier="T2")
     else:
-        ping_review_checkpoint(ship, reviewer, "T2", message, feedback)
+        ping_review_checkpoint(t2, "T2", message)
 
     record_audit(request, "t2_decision", target=f"Ship #{ship.id} ({ship.project.title})", metadata={
         "ship_id": ship.id,

@@ -480,6 +480,10 @@ class T1(models.Model):
 	# Only ever set alongside approved=False: the reviewer sent the ship back to
 	# the shipper for fixes rather than rejecting it.
 	changes_requested = models.BooleanField(default=False)
+	# The decision's post in the review checkpoint channel, filled in once
+	# Slack has taken it. Blank when there was no post: no channel configured,
+	# Slack refused it, or the review predates this field.
+	checkpoint_permalink = models.URLField(max_length=500, blank=True, default="")
 
 	def save(self, *args, **kwargs):
 		# Whatever the verdict: a ship nobody may review at T1 can't be
@@ -526,6 +530,8 @@ class T2(models.Model):
 
 	feedback = models.CharField(max_length=REVIEW_FEEDBACK_MAX_LENGTH)
 	justification = models.CharField(max_length=1000)
+	# As T1.checkpoint_permalink.
+	checkpoint_permalink = models.URLField(max_length=500, blank=True, default="")
 	# The screenshot sent to Airtable in place of the project's own, as a
 	# storage key or an absolute URL like Project.image_url. Blank sends the
 	# project's. Nothing on the site shows it: the book cover stays the

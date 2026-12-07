@@ -905,16 +905,28 @@ def _fetch_model_info(model_id: str) -> dict:
     return data["data"]["print"]
 
 def send_slack_message(content, channel):
+    """Post to a channel or DM. Returns the post's ts, or "" if Slack refused it.
+
+    The ts is truthy, so callers that only want to know it went out can treat
+    the result as a bool; slack_permalink turns it into a link to the post.
+    """
     if settings.DEBUG:
         content = f"[DEBUG/LOCAL DEV] {content}"
     try:
-        slack_client.chat_postMessage(
+        response = slack_client.chat_postMessage(
             channel=channel,
             text=content
         )
-        return True
+        return response["ts"]
     except SlackApiError:
-        return False
+        return ""
+
+def slack_permalink(channel, ts):
+    """The https link to one Slack message, or "" if Slack won't give one."""
+    try:
+        return slack_client.chat_getPermalink(channel=channel, message_ts=ts)["permalink"]
+    except SlackApiError:
+        return ""
 
 def send_slack_dm(content, user):
     # A DM is the same API call as a channel post, addressed to a Slack ID.
