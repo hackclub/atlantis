@@ -318,6 +318,12 @@ TEST_HCA_ADDRESS = {
 	"primary": True,
 }
 
+TEST_SLACK_TS = "1765123456.000100"
+
+def fake_slack_permalink(channel, ts):
+	"""What the chat.getPermalink stub hands back for a post."""
+	return f"https://hackclub.slack.com/archives/{channel}/p{ts.replace('.', '')}"
+
 
 @override_settings(
 	STORAGES=TEST_STORAGES,
@@ -359,15 +365,25 @@ class BaseTestCase(TestCase):
 
 		self.slack_message_mocks = {}
 		for target in self.SLACK_MESSAGE_TARGETS:
-			patcher = patch(target, return_value=True)
+			# What a posted message comes back as: its ts.
+			patcher = patch(target, return_value=TEST_SLACK_TS)
 			self.slack_message_mocks[target.rsplit(".", 2)[-2]] = patcher.start()
 			self.addCleanup(patcher.stop)
 
 		# The floor under both: commands like close_week import send_slack_dm
 		# from helpers at call time, past every target above, and a dev .env
 		# carries a real token. Nothing a test does may reach Slack.
-		patcher = patch("atlantis_site.views.helpers.slack_client.chat_postMessage", return_value={"ok": True})
+		patcher = patch(
+			"atlantis_site.views.helpers.slack_client.chat_postMessage",
+			return_value={"ok": True, "ts": TEST_SLACK_TS},
+		)
 		patcher.start()
+		self.addCleanup(patcher.stop)
+		patcher = patch(
+			"atlantis_site.views.helpers.slack_client.chat_getPermalink",
+			side_effect=lambda channel, message_ts: {"ok": True, "permalink": fake_slack_permalink(channel, message_ts)},
+		)
+		self.slack_permalink_mock = patcher.start()
 		self.addCleanup(patcher.stop)
 
 		self.model_info_mocks = []

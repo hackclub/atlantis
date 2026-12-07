@@ -14,7 +14,9 @@ from ..checklists import T1_CHECKLIST, T3_CHECKLIST
 from ..views.helpers import payable_minutes_for_ship
 from ..views.admin import review as review_views
 from .base import (
+	TEST_SLACK_TS,
 	BaseTestCase,
+	fake_slack_permalink,
 	approve_timelapse,
 	during_week,
 	grant_perms,
@@ -191,6 +193,7 @@ class T1DecisionTests(BaseTestCase):
 		self.assertIn("requested changes", content)
 		self.assertIn("hasn't been rejected", content)
 		self.assertIn("add a scale reference", content)
+		self.assertEqual(T1.objects.get().checkpoint_permalink, fake_slack_permalink("C0CHECK", TEST_SLACK_TS))
 
 	def test_request_changes_leaves_the_streak_alone(self):
 		with during_week(1):
@@ -280,6 +283,15 @@ class T1DecisionTests(BaseTestCase):
 		self.assertIn(f"<@{self.reviewer.hackclub_profile.slack_id}>", content)
 		self.assertIn("approved", content)
 		self.assertIn("clean prints", content)
+		# So the review pages can open the post.
+		self.assertEqual(T1.objects.get().checkpoint_permalink, fake_slack_permalink("C0CHECK", TEST_SLACK_TS))
+
+	@override_settings(REVIEW_CHECKPOINT_ID="C0CHECK")
+	def test_a_post_slack_refused_leaves_no_link(self):
+		self.slack_message_mocks["review"].return_value = ""
+		self._decide()
+		self.slack_permalink_mock.assert_not_called()
+		self.assertEqual(T1.objects.get().checkpoint_permalink, "")
 
 	@override_settings(REVIEW_CHECKPOINT_ID="")
 	def test_without_checkpoint_channel_nobody_is_notified(self):
@@ -289,6 +301,7 @@ class T1DecisionTests(BaseTestCase):
 				self._decide(ship=ship, approved=approved)
 				self.slack_dm_mocks["review"].assert_not_called()
 				self.slack_message_mocks["review"].assert_not_called()
+				self.assertEqual(T1.objects.get(ship=ship).checkpoint_permalink, "")
 
 	def test_audit_log_recorded(self):
 		self._decide()
@@ -437,6 +450,7 @@ class T2DecisionTests(BaseTestCase):
 		self.assertIn(f"<@{self.reviewer.hackclub_profile.slack_id}>", content)
 		self.assertIn("approved", content)
 		self.assertIn("great fit", content)
+		self.assertEqual(T2.objects.get().checkpoint_permalink, fake_slack_permalink("C0CHECK", TEST_SLACK_TS))
 
 	def test_invalid_decision_rejected(self):
 		self._decide(decision="X")
@@ -1061,6 +1075,18 @@ class ReviewPageEvidenceTests(BaseTestCase):
 		response = self._page()
 		self.assertContains(response, "Modelled the bracket start to finish, no gaps.")
 		self.assertNotContains(response, "No description from Lookout review")
+
+	def test_a_review_links_to_its_checkpoint_post(self):
+		permalink = "https://hackclub.slack.com/archives/C0CHECK/p1765123456000100"
+		T1.objects.create(
+			ship=self.ship, reviewer=self.reviewer, feedback="ok", internal_notes="ok",
+			approved=False, checkpoint_permalink=permalink,
+		)
+		T1.objects.create(ship=self.ship, reviewer=self.reviewer, feedback="", internal_notes="", approved=True)
+		response = self._page()
+		# The one with a post gets the button; the one without gets nothing to click.
+		self.assertContains(response, f'href="{permalink}"', count=1)
+		self.assertContains(response, "Open in Slack", count=1)
 
 	def test_a_recording_nobody_described_says_so(self):
 		self.assertContains(self._page(), "No description from Lookout review")

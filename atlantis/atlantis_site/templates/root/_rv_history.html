@@ -53,6 +53,10 @@
                             {{ event.actor }} &middot; {{ event.at|date:"M j, Y, g:i a" }}
                             {% if event.other_ship %}&middot; {% if event.ship_id %}on ship #{{ event.ship_id }}{% else %}before shipping{% endif %}{% endif %}
                         </span>
+                        {% if event.review.checkpoint_permalink %}
+                            <a class="rv-btn rv-btn-sm" href="{{ event.review.checkpoint_permalink }}" target="_blank" rel="noreferrer noopener"
+                               title="Open this decision's post in the review checkpoint channel">Open in Slack</a>
+                        {% endif %}
                     </div>
                     {% if event.type == "comment" %}
                         <p>{{ event.comment.text|linebreaksbr }}</p>
