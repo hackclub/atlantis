@@ -1038,46 +1038,32 @@ class ReviewTrendTests(BaseTestCase):
 	def _forecasts(self, stats):
 		return {f["label"].split()[0]: f["headline"] for f in stats["queue_forecasts"]}
 
-	def test_the_forecast_runs_each_queue_at_its_recent_review_rate(self):
+	def test_each_queue_clears_at_reviews_a_day_times_its_approval_rate(self):
 		reviewer = make_user("rev", slack_id="U0REV")
-		ships = [self._ship(datetime(2026, 11, 1, 9, tzinfo=EASTERN)) for _ in range(13)]
-		# Seven passes in the last fortnight (Dec 1 noon to Dec 15 noon): half
-		# a ship a day, every one of them on to T2.
-		for day, ship in zip(range(2, 9), ships):
-			self._t1(ship, datetime(2026, 12, day, 10, tzinfo=EASTERN), reviewer, approved=True)
-			Ship.objects.filter(pk=ship.pk).update(status=Ship.ShipStatus.T2_QUEUE)
-		# Older ones don't set the pace.
-		for ship in ships[7:10]:
-			self._t1(ship, datetime(2026, 11, 10, 10, tzinfo=EASTERN), reviewer, approved=False)
-		for ship in ships[7:10]:
-			Ship.objects.filter(pk=ship.pk).update(status=Ship.ShipStatus.REJECTED)
+		for _ in range(3):
+			self._ship(datetime(2026, 11, 1, 9, tzinfo=EASTERN))
+		# Fourteen T1 reviews in the last fortnight (Dec 1 noon to Dec 15
+		# noon): one a day, half of them approvals.
+		for day in range(2, 16):
+			ship = self._ship(datetime(2026, 11, 1, 9, tzinfo=EASTERN))
+			if day == 15:
+				self._t1(ship, datetime(2026, 12, day, 10, tzinfo=EASTERN), reviewer, approved=False, changes_requested=True)
+				status = Ship.ShipStatus.CHANGES_REQUESTED
+			else:
+				self._t1(ship, datetime(2026, 12, day, 10, tzinfo=EASTERN), reviewer, approved=day % 2 == 0)
+				status = Ship.ShipStatus.FINALIZED if day % 2 == 0 else Ship.ShipStatus.REJECTED
+			Ship.objects.filter(pk=ship.pk).update(status=status)
 
 		_, stats = self._queue(datetime(2026, 12, 15, 12, tzinfo=EASTERN))
 
-		# Three waiting at half a day each: 1 left after four days, 0.5 after five.
-		# Nobody reviews T2, so it fills up.
+		# Three waiting (the one sent back for changes isn't counted), cleared
+		# at half a day: 1 left after four days, 0.5 after five. Nobody
+		# reviews T2, so what T1 passes piles up there.
 		self.assertEqual(self._forecasts(stats), {"T1": "Dec 20, 2026", "T2": "not emptying", "T3": "empty"})
-		self.assertIn("0.5 reviewed/day (100% passed, 0% sent back, 0% out)", stats["queue_forecasts"][0]["detail"])
-
-	def test_ships_sent_back_come_back_to_t1(self):
-		reviewer = make_user("rev", slack_id="U0REV")
-		self._ship(datetime(2026, 12, 1, 9, tzinfo=EASTERN))
-		returned = self._ship(datetime(2026, 12, 1, 9, tzinfo=EASTERN))
-		self._t1(returned, datetime(2026, 12, 9, 10, tzinfo=EASTERN), reviewer, approved=False, changes_requested=True)
-		Ship.objects.filter(pk=returned.pk).update(status=Ship.ShipStatus.CHANGES_REQUESTED)
-		passed = self._ship(datetime(2026, 12, 1, 9, tzinfo=EASTERN))
-		self._t1(passed, datetime(2026, 12, 9, 11, tzinfo=EASTERN), reviewer, approved=True)
-		self._t2(passed, datetime(2026, 12, 9, 12, tzinfo=EASTERN), reviewer)
-		self._t3(passed, datetime(2026, 12, 9, 13, tzinfo=EASTERN), reviewer)
-		Ship.objects.filter(pk=passed.pk).update(status=Ship.ShipStatus.FINALIZED)
-
-		_, stats = self._queue(datetime(2026, 12, 10, 12, tzinfo=EASTERN))
-
-		# No resubmissions seen, so the fixed 3 days: the ship sent back on
-		# Dec 9 returns on day 2. T1 reviews 2 in 9.125 days, about 0.22 a day.
-		t1 = next(d for d in stats["queue_history"]["datasets"] if d["label"] == "T1 forecast")
-		self.assertEqual([v for v in t1["data"] if v is not None][:3], [1, 0.8, 1.6])
-		self.assertIn("1 waiting on changes, sent-back ships return after 3d (fixed)", stats["queue_forecasts"][0]["detail"])
+		self.assertEqual(
+			stats["queue_forecasts"][0]["detail"],
+			"3 waiting, 1.0 reviewed/day x 50% approved = 0.5 passed/day",
+		)
 
 	def test_a_t1_backlog_holds_back_the_queues_below_it(self):
 		reviewer = make_user("rev", slack_id="U0REV")
@@ -1138,6 +1124,16 @@ class ReviewTrendTests(BaseTestCase):
 				"t1": {"big (2)": ([2, 0], True), "other (1)": ([0, 1], False)},
 				"t2": {"small (1)": ([0, 1], True)},
 			},
+		)
+		# big's 2 of 4 T1 reviews; small's 1 of 1 T2.
+		self.assertEqual(
+			build_metrics(datetime(2026, 12, 10, 18, tzinfo=EASTERN))["reviews"]["baller_share"],
+			{"days": 14, "t1": 50.0, "t1_week": 50.0, "t2": 100.0, "t2_week": 100.0},
+		)
+		# A week later big's first review has left the 7-day window but not the 14-day one.
+		self.assertEqual(
+			build_metrics(datetime(2026, 12, 16, 18, tzinfo=EASTERN))["reviews"]["baller_share"],
+			{"days": 14, "t1": 50.0, "t1_week": 33.3, "t2": 100.0, "t2_week": 100.0},
 		)
 		# One colour per reviewer across the desks.
 		self.assertNotEqual(charts["t1"]["datasets"][1]["color"], charts["t2"]["datasets"][0]["color"])
