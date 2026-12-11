@@ -1041,21 +1041,43 @@ class ReviewTrendTests(BaseTestCase):
 	def test_the_forecast_runs_each_queue_at_its_recent_review_rate(self):
 		reviewer = make_user("rev", slack_id="U0REV")
 		ships = [self._ship(datetime(2026, 11, 1, 9, tzinfo=EASTERN)) for _ in range(13)]
-		# Seven rejections in the last fortnight (Dec 1 noon to Dec 15 noon):
-		# half a ship a day, every one of them out of the queues.
+		# Seven passes in the last fortnight (Dec 1 noon to Dec 15 noon): half
+		# a ship a day, every one of them on to T2.
 		for day, ship in zip(range(2, 9), ships):
-			self._t1(ship, datetime(2026, 12, day, 10, tzinfo=EASTERN), reviewer, approved=False)
+			self._t1(ship, datetime(2026, 12, day, 10, tzinfo=EASTERN), reviewer, approved=True)
+			Ship.objects.filter(pk=ship.pk).update(status=Ship.ShipStatus.T2_QUEUE)
 		# Older ones don't set the pace.
 		for ship in ships[7:10]:
 			self._t1(ship, datetime(2026, 11, 10, 10, tzinfo=EASTERN), reviewer, approved=False)
-		for ship in ships[:10]:
+		for ship in ships[7:10]:
 			Ship.objects.filter(pk=ship.pk).update(status=Ship.ShipStatus.REJECTED)
 
 		_, stats = self._queue(datetime(2026, 12, 15, 12, tzinfo=EASTERN))
 
 		# Three waiting at half a day each: 1 left after four days, 0.5 after five.
-		self.assertEqual(self._forecasts(stats), {"T1": "Dec 20, 2026", "T2": "empty", "T3": "empty"})
-		self.assertIn("0.5 reviewed/day (0% passed, 0% sent back, 100% out)", stats["queue_forecasts"][0]["detail"])
+		# Nobody reviews T2, so it fills up.
+		self.assertEqual(self._forecasts(stats), {"T1": "Dec 20, 2026", "T2": "not emptying", "T3": "empty"})
+		self.assertIn("0.5 reviewed/day (100% passed, 0% sent back, 0% out)", stats["queue_forecasts"][0]["detail"])
+
+	def test_ships_sent_back_come_back_to_t1(self):
+		reviewer = make_user("rev", slack_id="U0REV")
+		self._ship(datetime(2026, 12, 1, 9, tzinfo=EASTERN))
+		returned = self._ship(datetime(2026, 12, 1, 9, tzinfo=EASTERN))
+		self._t1(returned, datetime(2026, 12, 9, 10, tzinfo=EASTERN), reviewer, approved=False, changes_requested=True)
+		Ship.objects.filter(pk=returned.pk).update(status=Ship.ShipStatus.CHANGES_REQUESTED)
+		passed = self._ship(datetime(2026, 12, 1, 9, tzinfo=EASTERN))
+		self._t1(passed, datetime(2026, 12, 9, 11, tzinfo=EASTERN), reviewer, approved=True)
+		self._t2(passed, datetime(2026, 12, 9, 12, tzinfo=EASTERN), reviewer)
+		self._t3(passed, datetime(2026, 12, 9, 13, tzinfo=EASTERN), reviewer)
+		Ship.objects.filter(pk=passed.pk).update(status=Ship.ShipStatus.FINALIZED)
+
+		_, stats = self._queue(datetime(2026, 12, 10, 12, tzinfo=EASTERN))
+
+		# No resubmissions seen, so the fixed 3 days: the ship sent back on
+		# Dec 9 returns on day 2. T1 reviews 2 in 9.125 days, about 0.22 a day.
+		t1 = next(d for d in stats["queue_history"]["datasets"] if d["label"] == "T1 forecast")
+		self.assertEqual([v for v in t1["data"] if v is not None][:3], [1, 0.8, 1.6])
+		self.assertIn("1 waiting on changes, sent-back ships return after 3d (fixed)", stats["queue_forecasts"][0]["detail"])
 
 	def test_a_t1_backlog_holds_back_the_queues_below_it(self):
 		reviewer = make_user("rev", slack_id="U0REV")
@@ -1089,10 +1111,9 @@ class ReviewTrendTests(BaseTestCase):
 		_, stats = self._queue(datetime(2026, 12, 3, 12, tzinfo=EASTERN))
 
 		self.assertEqual(stats["queue_forecasts"][0]["headline"], "not emptying")
-		# New ships keep coming at the recent rate, so the line keeps climbing.
+		# The program is over: no new ships come in, so the line stays flat.
 		t1 = [v for v in stats["queue_history"]["datasets"][1]["data"] if v is not None]
-		self.assertEqual(t1, sorted(t1))
-		self.assertGreater(t1[-1], 3)
+		self.assertEqual(set(t1), {3})
 
 	def test_reviews_are_charted_desk_by_desk_for_everyone_who_may_review_there(self):
 		big = grant_perms(make_user("big", slack_id="U0BIG"), "baller", "t1_review", "t2_review")
