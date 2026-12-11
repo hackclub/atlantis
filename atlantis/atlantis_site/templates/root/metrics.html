@@ -445,13 +445,13 @@
             </div>
             <div class="stat-card">
                 <div class="stat-value">{{ reviews.baller_share.t1|default:0 }}%</div>
-                <div class="stat-label">T1 reviews by ballers</div>
-                <div class="stat-sub">share of all T1 reviews</div>
+                <div class="stat-label">T1 reviews by ballers (last {{ reviews.baller_share.days|default:14 }} days)</div>
+                <div class="stat-sub">{{ reviews.baller_share.t1_week|default:0 }}% in the last 7 days</div>
             </div>
             <div class="stat-card">
                 <div class="stat-value">{{ reviews.baller_share.t2|default:0 }}%</div>
-                <div class="stat-label">T2 reviews by ballers</div>
-                <div class="stat-sub">share of all T2 reviews</div>
+                <div class="stat-label">T2 reviews by ballers (last {{ reviews.baller_share.days|default:14 }} days)</div>
+                <div class="stat-sub">{{ reviews.baller_share.t2_week|default:0 }}% in the last 7 days</div>
             </div>
             {% for tier in reviews.avg_reviews_to_pass_t3 %}
             <div class="stat-card">

@@ -1268,13 +1268,15 @@ def build_metrics(now):
         for index, (_key, name, _status) in enumerate(QUEUE_TIERS)
     ]
 
-    # What share of each desk's reviews were written by whoever holds the
-    # baller role now (the role has no history of its own).
+    # What share of each desk's reviews over the last TREND_DAYS were written
+    # by whoever holds the baller role now (the role has no history of its own).
     ballers = {uid for uid, codename in _permission_holders() if codename == "baller"}
-    baller_share = {
-        "t1": _pct(T1.objects.filter(reviewer__in=ballers).count(), t1_total),
-        "t2": _pct(T2.objects.filter(reviewer__in=ballers).count(), t2_total),
-    }
+    # The headline covers TREND_DAYS; the "_week" figure covers the last 7.
+    baller_share = {"days": TREND_DAYS}
+    for key, model in (("t1", T1), ("t2", T2)):
+        for suffix, days in (("", TREND_DAYS), ("_week", 7)):
+            recent = model.objects.filter(reviewed_at__gt=now - timedelta(days=days), reviewed_at__lte=now)
+            baller_share[key + suffix] = _pct(recent.filter(reviewer__in=ballers).count(), recent.count())
 
     reviews_stats = {
         "baller_share": baller_share,

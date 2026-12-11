@@ -1128,7 +1128,12 @@ class ReviewTrendTests(BaseTestCase):
 		# big's 2 of 4 T1 reviews; small's 1 of 1 T2.
 		self.assertEqual(
 			build_metrics(datetime(2026, 12, 10, 18, tzinfo=EASTERN))["reviews"]["baller_share"],
-			{"t1": 50.0, "t2": 100.0},
+			{"days": 14, "t1": 50.0, "t1_week": 50.0, "t2": 100.0, "t2_week": 100.0},
+		)
+		# A week later big's first review has left the 7-day window but not the 14-day one.
+		self.assertEqual(
+			build_metrics(datetime(2026, 12, 16, 18, tzinfo=EASTERN))["reviews"]["baller_share"],
+			{"days": 14, "t1": 50.0, "t1_week": 33.3, "t2": 100.0, "t2_week": 100.0},
 		)
 		# One colour per reviewer across the desks.
 		self.assertNotEqual(charts["t1"]["datasets"][1]["color"], charts["t2"]["datasets"][0]["color"])
