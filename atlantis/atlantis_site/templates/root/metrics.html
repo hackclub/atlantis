@@ -480,7 +480,6 @@
         <div class="chart-grid">
             {% include "root/_metric_line_chart.html" with anchor="baller-reviews-t1" title="T1 reviews per day by ballers (stacked)" chart=reviews.baller_reviews.t1 empty="No baller has written a T1 review yet" %}
             {% include "root/_metric_line_chart.html" with anchor="baller-reviews-t2" title="T2 reviews per day by ballers (stacked)" chart=reviews.baller_reviews.t2 empty="No baller has written a T2 review yet" %}
-            {% include "root/_metric_line_chart.html" with anchor="baller-reviews-lapse" title="Timelapse reviews per day by ballers (stacked)" chart=reviews.baller_reviews.lapse empty="No baller has written a timelapse review yet" %}
             {% include "root/_metric_chart.html" with title="Reviewers behind on this week's minimum" rows=reviews.behind_on_quota fill_class="warn" wide=True empty="Every reviewer has hit their minimum this week" %}
         </div>
     </section>
@@ -595,5 +594,74 @@
     document.querySelectorAll('[data-bar]').forEach((el) => {
         el.style.width = el.dataset.bar + '%';
     });
+</script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+<script>
+    // The trend charts: each .line-chart carries its data as JSON from the
+    // view (labels, datasets of plain numbers, None for "no point here").
+    (function () {
+        if (!window.Chart) return;
+        // The admin theme sets these on the page, not on :root.
+        const css = getComputedStyle(document.querySelector('.metrics-page') || document.documentElement);
+        const muted = css.getPropertyValue('--mviz-muted').trim();
+        const grid = css.getPropertyValue('--mviz-track').trim();
+        Chart.defaults.color = muted;
+        Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
+
+        document.querySelectorAll('.line-chart').forEach((box) => {
+            const source = box.querySelector('script[type="application/json"]');
+            const canvas = box.querySelector('canvas');
+            if (!source || !canvas) return;
+            const data = JSON.parse(source.textContent);
+            const stacked = Boolean(data.stacked);
+            new Chart(canvas, {
+                type: 'line',
+                data: {
+                    labels: data.labels,
+                    datasets: data.datasets.map((d, i) => ({
+                        label: d.label,
+                        data: d.data,
+                        borderColor: d.color,
+                        backgroundColor: d.color + (stacked ? '55' : ''),
+                        borderDash: d.dashed ? [6, 5] : [],
+                        borderWidth: 2,
+                        // Each band fills down to the one under it.
+                        fill: stacked ? (i ? '-1' : 'origin') : false,
+                        pointRadius: 0,
+                        pointHoverRadius: 4,
+                        tension: 0,
+                        dashed: Boolean(d.dashed),
+                    })),
+                },
+                options: {
+                    maintainAspectRatio: false,
+                    interaction: { mode: 'index', intersect: false },
+                    scales: {
+                        x: { grid: { display: false }, ticks: { maxRotation: 0, autoSkipPadding: 24 } },
+                        y: { stacked, beginAtZero: true, grid: { color: grid }, ticks: { precision: 0 } },
+                    },
+                    plugins: {
+                        legend: {
+                            position: 'bottom',
+                            labels: {
+                                boxWidth: 10, boxHeight: 10,
+                                // A forecast is named in the lines above the chart.
+                                filter: (item, chart) => !chart.datasets[item.datasetIndex].dashed,
+                            },
+                        },
+                        tooltip: {
+                            // No forecast before today, and no one with nothing that day.
+                            filter: (item) => item.raw !== null && !(stacked && item.raw === 0),
+                            callbacks: {
+                                footer: (items) => stacked
+                                    ? 'Total: ' + items.reduce((sum, i) => sum + i.raw, 0)
+                                    : '',
+                            },
+                        },
+                    },
+                },
+            });
+        });
+    })();
 </script>
 {% endblock %}

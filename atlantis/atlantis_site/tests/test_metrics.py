@@ -989,7 +989,11 @@ class ReviewTrendTests(BaseTestCase):
 
 	def _queue(self, now):
 		ships = build_metrics(now)["ships"]
-		sizes = {line["label"]: line["values"] for line in ships["queue_history"]["lines"] if "values" in line}
+		# The days so far: forecast days past today carry no queue size.
+		sizes = {
+			d["label"].split()[0]: [v for v in d["data"] if v is not None]
+			for d in ships["queue_history"]["datasets"] if not d.get("dashed")
+		}
 		return sizes, ships
 
 	def test_queue_history_is_rebuilt_tier_by_tier_from_the_reviews(self):
@@ -1040,7 +1044,10 @@ class ReviewTrendTests(BaseTestCase):
 		self.assertEqual(sizes["T1"], [4, 3, 2, 1])
 		forecasts = {f["label"]: f["headline"] for f in stats["queue_forecasts"]}
 		self.assertEqual(forecasts, {"T1 queue empty by": "Dec 5, 2026", "T2 queue": "empty", "T3 queue": "empty"})
-		self.assertEqual([line["label"] for line in stats["queue_history"]["lines"] if line.get("dashed")], ["T1 forecast"])
+		forecast = next(d for d in stats["queue_history"]["datasets"] if d.get("dashed"))
+		self.assertEqual(forecast["label"], "T1 forecast")
+		# From today's 1 down to 0 tomorrow, nothing drawn before today.
+		self.assertEqual(forecast["data"], [None, None, None, 1, 0])
 
 	def test_a_growing_queue_gives_no_date(self):
 		for day in (1, 2, 3):
@@ -1049,7 +1056,7 @@ class ReviewTrendTests(BaseTestCase):
 		_, stats = self._queue(datetime(2026, 12, 3, 12, tzinfo=EASTERN))
 
 		self.assertEqual(stats["queue_forecasts"][0]["headline"], "not shrinking")
-		self.assertFalse(any(line.get("dashed") for line in stats["queue_history"]["lines"]))
+		self.assertFalse(any(d.get("dashed") for d in stats["queue_history"]["datasets"]))
 
 	def test_baller_reviews_are_charted_desk_by_desk(self):
 		big = grant_perms(make_user("big", slack_id="U0BIG"), "baller", "t1_review", "t2_review", "timelapse_review")
@@ -1061,16 +1068,17 @@ class ReviewTrendTests(BaseTestCase):
 		self._t1(ship, datetime(2026, 12, 9, 23, 30, tzinfo=EASTERN), big, approved=True)
 		self._t1(ship, datetime(2026, 12, 10, 10, tzinfo=EASTERN), other, approved=True)
 		self._t2(ship, datetime(2026, 12, 10, 11, tzinfo=EASTERN), small)
+		# Timelapse reviews aren't charted.
 		lapse = approve_timelapse(make_journal(make_project(self.builder)), reviewer=big)
-		TimelapseReview.objects.filter(pk=lapse.pk).update(reviewed_at=datetime(2026, 12, 10, 12, tzinfo=EASTERN))
+		TimelapseReview.objects.filter(pk=lapse.pk).update(reviewed_at=datetime(2026, 12, 8, 12, tzinfo=EASTERN))
 
 		charts = build_metrics(datetime(2026, 12, 10, 18, tzinfo=EASTERN))["reviews"]["baller_reviews"]
 
-		self.assertEqual({desk: [item["label"] for item in chart["legend"]] for desk, chart in charts.items()}, {
-			"t1": ["big (2)"], "t2": ["small (1)"], "lapse": ["big (1)"],
-		})
-		self.assertEqual([hit["title"] for hit in charts["t1"]["hits"]], ["Dec 9: 2 reviews (big 2)", "Dec 10: 0 reviews"])
-		self.assertEqual([hit["title"] for hit in charts["t2"]["hits"]], ["Dec 9: 0 reviews", "Dec 10: 1 review (small 1)"])
+		self.assertEqual(set(charts), {"t1", "t2"})
+		self.assertEqual(charts["t1"]["labels"], ["Dec 9", "Dec 10"])
+		self.assertEqual(
+			{desk: {d["label"]: d["data"] for d in chart["datasets"]} for desk, chart in charts.items()},
+			{"t1": {"big (2)": [2, 0]}, "t2": {"small (1)": [0, 1]}},
+		)
 		# One colour per baller across the desks.
-		self.assertEqual(charts["t1"]["legend"][0]["color"], charts["lapse"]["legend"][0]["color"])
-		self.assertNotEqual(charts["t1"]["legend"][0]["color"], charts["t2"]["legend"][0]["color"])
+		self.assertNotEqual(charts["t1"]["datasets"][0]["color"], charts["t2"]["datasets"][0]["color"])

@@ -31,7 +31,6 @@ from ...models import (
     Order,
     SaverCredit,
     Timelapse,
-    TimelapseReview,
     PAYOUT_MULTIPLIER_DEFAULT,
     detect_editor,
 )
@@ -104,11 +103,8 @@ QUEUE_TREND_DAYS = 14
 # than this is still given, just not drawn, so it can't squash the history.
 QUEUE_PROJECTION_DAYS = 21
 
-# The line charts' drawing, in SVG units: the viewBox is width x height and
-# the margins hold the axis labels.
-LINE_CHART = {"width": 720, "height": 240, "left": 44, "right": 16, "top": 12, "bottom": 28}
-
-# One colour per baller in the stacked chart, reused past the eighth.
+# One colour per line on the trend charts (queue tier or baller), reused past
+# the eighth.
 SERIES_COLORS = [
     "#2a78d6", "#0ca30c", "#d98b00", "#d03b3b",
     "#7b4bd6", "#0f9c9c", "#c2459a", "#6b6a65",
@@ -420,55 +416,6 @@ def build_streak_stats(now):
     return stats
 
 
-def _nice_ceiling(value):
-    """The smallest 1, 1.5, 2, 3 or 5 x 10^n at or above `value`, so a y axis
-    tops out on a round number without leaving half the chart empty."""
-    value = max(value, 1)
-    magnitude = 10 ** math.floor(math.log10(value))
-    return next(step * magnitude for step in (1, 1.5, 2, 3, 5, 10) if step * magnitude >= value)
-
-
-def _points(xs, ys):
-    return " ".join(f"{x},{y}" for x, y in zip(xs, ys))
-
-
-def _line_frame(labels, top_value):
-    """The axes of a line chart with one point per label, and its x and y scales.
-
-    Everything comes back as plain numbers and strings, so the drawing goes
-    into a snapshot's JSON like the rest of the page.
-    """
-    c = LINE_CHART
-    n = len(labels)
-    plot_w = c["width"] - c["left"] - c["right"]
-    plot_h = c["height"] - c["top"] - c["bottom"]
-    y_max = _nice_ceiling(top_value)
-
-    def x(i):
-        return round(c["left"] + i / max(n - 1, 1) * plot_w, 1)
-
-    def y(v):
-        return round(c["top"] + (1 - v / y_max) * plot_h, 1)
-
-    step = max(1, math.ceil(n / 7))
-    frame = {
-        **c,
-        "plot_right": c["width"] - c["right"],
-        "plot_bottom": c["height"] - c["bottom"],
-        "plot_height": plot_h,
-        "y_ticks": [{"y": y(v), "label": f"{v:g}"} for v in (0, y_max / 2, y_max)],
-        "x_ticks": [{"x": x(i), "label": labels[i]} for i in range(0, n, step)],
-        "column": round(plot_w / max(n - 1, 1), 1),
-    }
-    return frame, x, y
-
-
-def _hits(frame, x, titles):
-    """One invisible column per day carrying its tooltip."""
-    half = frame["column"] / 2
-    return [{"x": round(x(i) - half, 1), "title": title} for i, title in enumerate(titles)]
-
-
 def _resubmitted_at(sent_back, before, lapse_times):
     """When a ship sent back for changes came back to the queue.
 
@@ -596,8 +543,12 @@ def _forecast(name, values, today):
 
 def _queue_history(now, today):
     """Each review queue's size at the end of every day since the first ship,
-    today's at `now`, as one line per tier, each with a forecast of the day it
-    empties.
+    today's at `now`, as one series per tier, each with a forecast of the day
+    it empties.
+
+    Returned as chart data the page draws with Chart.js: labels and plain
+    lists of numbers, so it goes into a snapshot's JSON like the rest of the
+    page. A forecast is its own dashed series, empty (None) until today.
     """
     spans = _queue_spans(now)
     if not spans:
@@ -616,49 +567,37 @@ def _queue_history(now, today):
 
     reach = max((d for *_rest, d in series if d), default=0)
     span_days = days + [today + timedelta(days=n) for n in range(1, reach + 1)]
-    frame, x, y = _line_frame(
-        [f"{d:%b} {d.day}" for d in span_days], max(max(values) for _n, values, *_r in series),
-    )
-    xs = [x(i) for i in range(len(days))]
-    lines, legend = [], []
-    for (name, values, forecast, days_to_zero) in series:
-        color = forecast["color"]
-        lines.append({"label": name, "values": values, "points": _points(xs, [y(v) for v in values]), "color": color})
-        legend.append({"label": f"{name} queue ({values[-1]} now)", "color": color})
+    future = [None] * reach
+    datasets = []
+    for name, values, forecast, days_to_zero in series:
+        datasets.append({"label": f"{name} queue", "data": values + future, "color": forecast["color"]})
         if days_to_zero:
-            lines.append({
+            current = values[-1]
+            projected = [round(current * (1 - n / days_to_zero), 1) for n in range(days_to_zero + 1)]
+            datasets.append({
                 "label": f"{name} forecast",
-                "points": _points([xs[-1], x(len(days) - 1 + days_to_zero)], [y(values[-1]), y(0)]),
-                "color": color,
+                "data": [None] * (len(days) - 1) + projected + [None] * (reach - days_to_zero),
+                "color": forecast["color"],
                 "dashed": True,
             })
-    if any(line.get("dashed") for line in lines):
-        legend.append({"label": "Forecast", "color": SERIES_COLORS[-1], "dashed": True})
     chart = {
-        "frame": frame,
-        "areas": [],
-        "lines": lines,
-        "hits": _hits(frame, x, [
-            f"{d:%b} {d.day}" + (" (now)" if d == today else "") + ": "
-            + ", ".join(f"{name} {values[i]}" for name, values, *_r in series)
-            for i, d in enumerate(days)
-        ]),
-        "legend": legend,
+        "labels": [f"{d:%b} {d.day}" + (" (today)" if d == today else "") for d in span_days],
+        "datasets": datasets,
     }
     return chart, [forecast for _n, _v, forecast, _d in series]
 
 
 # The desks a baller sits at, each charted on its own.
-BALLER_DESKS = [("t1", T1), ("t2", T2), ("lapse", TimelapseReview)]
+BALLER_DESKS = [("t1", T1), ("t2", T2)]
 
 
 def _baller_reviews(now, today):
-    """Reviews written each day by everyone who holds the baller role, one
-    stacked line chart per desk (T1, T2, timelapse) with a band per baller.
+    """T1 and T2 reviews written each day by everyone who holds the baller
+    role, one stacked chart per desk with a band per baller.
 
-    Each baller keeps one colour across the three charts, and the busiest
-    overall sits at the bottom of each. Whoever holds the role now is counted
-    for every review they ever wrote, since the role has no history of its own.
+    Each baller keeps one colour across both charts, and the busiest overall
+    sits at the bottom of each. Whoever holds the role now is counted for
+    every review they ever wrote, since the role has no history of its own.
     """
     ballers = {user_id for user_id, codename in _permission_holders() if codename == "baller"}
     counts = {key: defaultdict(Counter) for key, _model in BALLER_DESKS}  # desk -> user id -> {day: reviews}
@@ -684,38 +623,24 @@ def _baller_reviews(now, today):
     colors = {uid: SERIES_COLORS[i % len(SERIES_COLORS)] for i, uid in enumerate(order)}
     first_day = min(day for by_user in counts.values() for by_day in by_user.values() for day in by_day)
     days = [first_day + timedelta(days=n) for n in range((today - first_day).days + 1)]
+    labels = [f"{d:%b} {d.day}" for d in days]
 
     charts = {}
     for key, _model in BALLER_DESKS:
         by_user = counts[key]
         desk_order = [uid for uid in order if by_user.get(uid)]
-        if not desk_order:
-            charts[key] = None
-            continue
-        day_totals = [sum(by_user[uid][day] for uid in desk_order) for day in days]
-        frame, x, y = _line_frame([f"{d:%b} {d.day}" for d in days], max(day_totals))
-        xs = [x(i) for i in range(len(days))]
-        floor = [0] * len(days)
-        areas, lines, legend = [], [], []
-        for uid in desk_order:
-            top = [base + by_user[uid][day] for base, day in zip(floor, days)]
-            upper = _points(xs, [y(v) for v in top])
-            lower = _points(reversed(xs), [y(v) for v in reversed(floor)])
-            areas.append({"points": f"{upper} {lower}", "color": colors[uid]})
-            lines.append({"points": upper, "color": colors[uid]})
-            legend.append({"label": f"{names[uid]} ({sum(by_user[uid].values())})", "color": colors[uid]})
-            floor = top
-        titles = []
-        for day, total in zip(days, day_totals):
-            who = ", ".join(f"{names[uid]} {by_user[uid][day]}" for uid in desk_order if by_user[uid][day])
-            titles.append(f"{day:%b} {day.day}: {total} review{'' if total == 1 else 's'}" + (f" ({who})" if who else ""))
         charts[key] = {
-            "frame": frame,
-            "areas": areas,
-            "lines": lines,
-            "hits": _hits(frame, x, titles),
-            "legend": legend,
-        }
+            "labels": labels,
+            "stacked": True,
+            "datasets": [
+                {
+                    "label": f"{names[uid]} ({sum(by_user[uid].values())})",
+                    "data": [by_user[uid][day] for day in days],
+                    "color": colors[uid],
+                }
+                for uid in desk_order
+            ],
+        } if desk_order else None
     return charts
 
 
