@@ -1056,13 +1056,13 @@ class ReviewTrendTests(BaseTestCase):
 
 		_, stats = self._queue(datetime(2026, 12, 15, 12, tzinfo=EASTERN))
 
-		# Three waiting plus the one sent back for changes, cleared at half a
-		# day: 1 left after six days, 0.5 after seven. Nobody reviews T2, so
-		# what T1 passes piles up there.
-		self.assertEqual(self._forecasts(stats), {"T1": "Dec 22, 2026", "T2": "not emptying", "T3": "empty"})
+		# Three waiting (the one sent back for changes isn't counted), cleared
+		# at half a day: 1 left after four days, 0.5 after five. Nobody
+		# reviews T2, so what T1 passes piles up there.
+		self.assertEqual(self._forecasts(stats), {"T1": "Dec 20, 2026", "T2": "not emptying", "T3": "empty"})
 		self.assertEqual(
 			stats["queue_forecasts"][0]["detail"],
-			"4 waiting, incl. 1 waiting on changes, 1.0 reviewed/day x 50% approved = 0.5 passed/day",
+			"3 waiting, 1.0 reviewed/day x 50% approved = 0.5 passed/day",
 		)
 
 	def test_a_t1_backlog_holds_back_the_queues_below_it(self):
