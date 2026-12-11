@@ -209,3 +209,33 @@
 .meter-legend .swatch.good { background: var(--mviz-good); }
 .meter-legend .swatch.bad  { background: var(--mviz-bad); }
 .meter-legend .swatch.warn { background: var(--mviz-warn); }
+
+.line-canvas {
+    position: relative;
+    height: 280px;
+}
+
+.line-forecast {
+    margin: -6px 0 8px;
+    font-size: 14px;
+    color: var(--mviz-ink);
+}
+
+.line-forecast-label,
+.line-forecast-detail {
+    color: var(--mviz-muted);
+    font-size: 13px;
+}
+
+.line-forecast .swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    margin-right: 6px;
+    background: var(--swatch);
+}
+
+.reviewer-filter {
+    margin: -4px 0 10px;
+}

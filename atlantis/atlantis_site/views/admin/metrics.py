@@ -1,5 +1,5 @@
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, time, timedelta
 
 from django.core.serializers.json import DjangoJSONEncoder
@@ -34,6 +34,7 @@ from ...models import (
     detect_editor,
 )
 from ... import challenge, weeks
+from .review import T1_DECIDE_PERMS, T2_DECIDE_PERMS
 from ..helpers import (
     add_bars,
     approved_minutes_for_journals,
@@ -93,6 +94,25 @@ TREND_DAYS = 14
 # How many calendar weeks (Mon-Sun, this one included) the weekly builders
 # chart goes back — enough to see a drop-off across the challenge.
 TREND_WEEKS = 8
+
+# The days the review queues' rates (new ships, reviews, and where reviews
+# send ships) are measured over to forecast when each empties: recent enough
+# to follow a change of pace, long enough to ride out a weekend.
+QUEUE_TREND_DAYS = 14
+
+# How far past today the queue chart draws its forecast. A date further out
+# than this is still given, just not drawn, so it can't squash the history.
+QUEUE_PROJECTION_DAYS = 45
+
+# How far ahead the queue forecast runs before calling a queue "not emptying".
+QUEUE_FORECAST_HORIZON_DAYS = 365
+
+# One colour per line on the trend charts (queue tier or baller), reused past
+# the eighth.
+SERIES_COLORS = [
+    "#2a78d6", "#0ca30c", "#d98b00", "#d03b3b",
+    "#7b4bd6", "#0f9c9c", "#c2459a", "#6b6a65",
+]
 
 
 def _pct(part, whole):
@@ -398,6 +418,334 @@ def build_streak_stats(now):
             "grace_secured_rate": _pct(secured, len(still_in)),
         })
     return stats
+
+
+def _resubmitted_at(sent_back, before, lapse_times):
+    """When a ship sent back for changes came back to the queue.
+
+    Nothing records the resubmission itself. Its newest lapse is the best
+    evidence: resubmitting sweeps the owner's new lapses onto the ship, so it
+    went back no earlier than the last of them. With no lapse logged after the
+    change request, it is counted back from the request.
+    """
+    return max([sent_back] + [t for t in lapse_times if sent_back < t <= before])
+
+
+# The review queues, in the order the queue chart lists them, with the ship
+# status each one is.
+QUEUE_TIERS = [
+    ("t1", "T1", Ship.ShipStatus.T1_QUEUE),
+    ("t2", "T2", Ship.ShipStatus.T2_QUEUE),
+    ("t3", "T3", Ship.ShipStatus.T3_QUEUE),
+]
+
+# Where each tier's review decision sends a ship: the queue it moves to, or
+# None when it leaves the queues (rejected, sent back for changes, or finalized).
+REVIEW_MOVES = {
+    "t1": lambda approved: "t2" if approved else None,
+    "t2": {T2.Decision.APPROVE: "t3", T2.Decision.RETURN_T1: "t1", T2.Decision.CHANGES: None}.get,
+    "t3": {T3.Decision.APPROVE: None, T3.Decision.RETURN_T1: "t1", T3.Decision.RETURN_T2: "t2"}.get,
+}
+
+
+def _queue_spans(now):
+    """Each ship's path through the T1, T2 and T3 queues, rebuilt from the
+    review rows, as (spans, reviews, arrivals):
+
+    - spans [(tier, entered, left or None)]: each stretch a ship spent waiting
+      in one queue;
+    - reviews [(when, tier reviewed, tier it moved to or None)]: every review
+      decision, None meaning it took the ship out of the queues;
+    - arrivals [when]: every time a ship joined T1 from outside the queues,
+      as a new ship or a resubmission.
+
+    A ship joins T1 when it is made. Each review then moves it the way its
+    decision moved the ship: on to the next tier, back to an earlier one, or
+    out of the queues altogether (a T1 rejection or request for changes, a T2
+    request for changes, a T3 approval). A ship sent back for changes rejoins
+    T1 when it is resubmitted. A rolled-back review deletes its row, so it
+    drops out of the history as it dropped out of the queue. Where the rows run
+    out, the ship's status has the last word.
+    """
+    events = defaultdict(list)  # ship id -> [(when, tier reviewed, tier it moves to)]
+    for tier, model, field in (("t1", T1, "approved"), ("t2", T2, "decision"), ("t3", T3, "decision")):
+        for ship_id, at, decision in model.objects.filter(reviewed_at__lte=now).values_list("ship_id", "reviewed_at", field):
+            events[ship_id].append((at, tier, REVIEW_MOVES[tier](decision)))
+    lapses = defaultdict(list)
+    for ship_id, at in Journal.objects.filter(ship__isnull=False).values_list("ship_id", "created_at"):
+        lapses[ship_id].append(at)
+    tier_for_status = {status: key for key, _label, status in QUEUE_TIERS}
+
+    spans, arrivals = [], []
+    for ship_id, created_at, status in Ship.objects.filter(created_at__lte=now).values_list("id", "created_at", "status"):
+        tier, entered, left, last = "t1", created_at, None, created_at
+        arrivals.append(created_at)
+        for at, _reviewed, moves_to in sorted(events[ship_id]):
+            if tier is None:
+                tier, entered = "t1", _resubmitted_at(left, at, lapses[ship_id])
+                arrivals.append(entered)
+            spans.append((tier, entered, at))
+            tier, entered, left, last = moves_to, at, at, at
+        expected = tier_for_status.get(status)
+        if expected is None:
+            if tier is not None:
+                # Left the queues some way no review recorded: as of its last one.
+                spans.append((tier, entered, last))
+        elif tier is None:
+            entered = _resubmitted_at(left, now, lapses[ship_id])
+            arrivals.append(entered)
+            spans.append((expected, entered, None))
+        elif tier == expected:
+            spans.append((tier, entered, None))
+        else:
+            spans.append((tier, entered, last))
+            spans.append((expected, last, None))
+    reviews = [event for ship_events in events.values() for event in ship_events]
+    return spans, reviews, arrivals
+
+
+def _end_of_day_counts(spans, days, now):
+    """How many of `spans` [(entered, left or None)] were open at the end of
+    each of `days`, today's at `now`."""
+    changes = sorted(
+        [(entered, 1) for entered, _ in spans]
+        + [(left, -1) for _, left in spans if left is not None]
+    )
+    zone = timezone.get_current_timezone()
+    values, size, i = [], 0, 0
+    for day in days:
+        cutoff = min(datetime.combine(day + timedelta(days=1), time.min, tzinfo=zone), now)
+        # A ship counts at the cutoff if it entered before it and hadn't left.
+        while i < len(changes) and changes[i][0] < cutoff:
+            size += changes[i][1]
+            i += 1
+        values.append(size)
+    return values
+
+
+def _queue_rates(reviews, arrivals, now, since):
+    """Each queue's recent pace: new ships into T1 a day, reviews a day at
+    each tier, and where those reviews sent their ships, as shares.
+
+    Taken over the QUEUE_TREND_DAYS before `now`, or since `since` (the first
+    ship) when the queues are younger than that.
+    """
+    start = max(now - timedelta(days=QUEUE_TREND_DAYS), since)
+    days = max((now - start) / timedelta(days=1), 1)
+    outcomes = {key: Counter() for key, _name, _status in QUEUE_TIERS}
+    for at, tier, moves_to in reviews:
+        if start < at <= now:
+            outcomes[tier][moves_to] += 1
+    return {
+        "days": days,
+        "new": sum(1 for at in arrivals if start < at <= now) / days,
+        "reviewed": {tier: sum(c.values()) / days for tier, c in outcomes.items()},
+        "outcomes": {
+            tier: {dest: n / sum(c.values()) for dest, n in c.items()} for tier, c in outcomes.items()
+        },
+    }
+
+
+def _simulate_queues(current, rates):
+    """The queues day by day from `current` ({tier: size}), at `rates`.
+
+    Each day T1 takes in its new ships, then T1, T2 and T3 in turn each review
+    as many as their pace allows. A pass lands in the next queue in time to be
+    reviewed the same day; a return to an earlier queue waits for the next.
+    So a T1 backlog keeps feeding T2, and T2 can't empty until T1 has.
+    Returns [{tier: size}], one per day from tomorrow.
+    """
+    order = [key for key, _name, _status in QUEUE_TIERS]
+    queue = dict(current)
+    days = []
+    for _ in range(QUEUE_FORECAST_HORIZON_DAYS):
+        queue["t1"] += rates["new"]
+        returned = Counter()
+        for index, tier in enumerate(order):
+            done = min(queue[tier], rates["reviewed"][tier])
+            queue[tier] -= done
+            for dest, share in rates["outcomes"][tier].items():
+                if dest is None:
+                    continue
+                if order.index(dest) > index:
+                    queue[dest] += done * share
+                else:
+                    returned[dest] += done * share
+        for tier, n in returned.items():
+            queue[tier] += n
+        days.append(dict(queue))
+    return days
+
+
+def _forecast(index, name, current, projected, rates, today):
+    """The forecast line under the chart for one queue, and how many days off
+    it empties (None if not within the horizon).
+
+    "Empty" is fewer than one ship waiting at the end of the day, for good:
+    a queue that dips under one and fills back up from upstream isn't empty.
+    """
+    key = QUEUE_TIERS[index][0]
+    sizes = [current] + [day[key] for day in projected]
+    still_waiting = [d for d, size in enumerate(sizes) if round(size, 6) >= 1]
+    shares = rates["outcomes"][key]
+    order = [tier for tier, _name, _status in QUEUE_TIERS]
+    # A T3 pass is a finalized ship; everywhere else it's the next queue.
+    passed = shares.get(None, 0) if key == "t3" else sum(
+        share for dest, share in shares.items() if dest and order.index(dest) > index
+    )
+    returned = sum(share for dest, share in shares.items() if dest and order.index(dest) <= index)
+    detail = f"{current} waiting"
+    if key == "t1":
+        detail += f", {rates['new']:.1f} new/day"
+    detail += f", {rates['reviewed'][key]:.1f} reviewed/day"
+    if shares:
+        detail += f" ({passed:.0%} passed, {returned:.0%} sent back"
+        if key != "t3":
+            detail += f", {1 - passed - returned:.0%} out"
+        detail += ")"
+    if not still_waiting:
+        return {"label": f"{name} queue", "headline": "empty", "detail": detail}, None
+    last = still_waiting[-1]
+    if last == len(sizes) - 1:
+        return {
+            "label": f"{name} queue",
+            "headline": "not emptying",
+            "detail": f"{detail}; still waiting after {QUEUE_FORECAST_HORIZON_DAYS} days at this pace",
+        }, None
+    days_to_zero = last + 1
+    zero_day = today + timedelta(days=days_to_zero)
+    return {
+        "label": f"{name} queue empty by",
+        "headline": f"{zero_day:%b} {zero_day.day}, {zero_day.year}",
+        "detail": detail,
+    }, days_to_zero
+
+
+def _queue_history(now, today):
+    """Each review queue's size at the end of every day since the first ship,
+    today's at `now`, as one series per tier, with a forecast of each.
+
+    The forecast runs the queues forward at their recent rates (see
+    _queue_rates and _simulate_queues) rather than extending each line on
+    its own, so a backlog upstream holds back the queues below it.
+
+    Returned as chart data the page draws with Chart.js: labels and plain
+    lists of numbers, so it goes into a snapshot's JSON like the rest of the
+    page. A forecast is its own dashed series, empty (None) until today.
+    """
+    spans, reviews, arrivals = _queue_spans(now)
+    if not spans:
+        return None, None
+
+    first = min(entered for _tier, entered, _left in spans)
+    first_day = timezone.localdate(first)
+    days = [first_day + timedelta(days=n) for n in range((today - first_day).days + 1)]
+    history = {
+        key: _end_of_day_counts([(entered, left) for tier, entered, left in spans if tier == key], days, now)
+        for key, _name, _status in QUEUE_TIERS
+    }
+    rates = _queue_rates(reviews, arrivals, now, first)
+    projected = _simulate_queues({key: values[-1] for key, values in history.items()}, rates)
+    forecasts, ends = [], []
+    for index, (key, name, _status) in enumerate(QUEUE_TIERS):
+        forecast, days_to_zero = _forecast(index, name, history[key][-1], projected, rates, today)
+        forecast["color"] = SERIES_COLORS[index]
+        if days_to_zero and days_to_zero > QUEUE_PROJECTION_DAYS:
+            forecast["detail"] += "; past the end of the chart"
+        forecasts.append(forecast)
+        ends.append(days_to_zero)
+
+    # Draw far enough to see every queue empty, up to the chart's limit; a
+    # queue that isn't emptying is drawn to the limit too, so the climb shows.
+    waiting = any(history[key][-1] for key, _name, _status in QUEUE_TIERS)
+    needed = [QUEUE_PROJECTION_DAYS if end is None and history[key][-1] else (end or 0)
+              for end, (key, _name, _status) in zip(ends, QUEUE_TIERS)]
+    reach = min(max(needed), QUEUE_PROJECTION_DAYS) if waiting else 0
+    span_days = days + [today + timedelta(days=n) for n in range(1, reach + 1)]
+    datasets = []
+    for forecast, (key, name, _status) in zip(forecasts, QUEUE_TIERS):
+        datasets.append({"label": f"{name} queue", "data": history[key] + [None] * reach, "color": forecast["color"]})
+        if reach:
+            datasets.append({
+                "label": f"{name} forecast",
+                "data": [None] * (len(days) - 1) + [history[key][-1]]
+                + [round(day[key], 1) for day in projected[:reach]],
+                "color": forecast["color"],
+                "dashed": True,
+            })
+    chart = {
+        "labels": [f"{d:%b} {d.day}" + (" (today)" if d == today else "") for d in span_days],
+        "datasets": datasets,
+    }
+    return chart, forecasts
+
+
+# The review desks charted reviewer by reviewer, with the permissions that let
+# someone review at each (the same lists the desks themselves check).
+REVIEW_DESKS = [("t1", T1, T1_DECIDE_PERMS), ("t2", T2, T2_DECIDE_PERMS)]
+
+
+def _desk_reviews(now, today):
+    """T1 and T2 reviews written each day, one stacked chart per desk with a
+    band per reviewer who may review at that desk and has written one there.
+
+    Each band says whether its reviewer holds the baller role, so the page can
+    show everyone, ballers only, or everyone else. Each reviewer keeps one
+    colour across both charts, and the busiest overall sits at the bottom of
+    each. Who may review, and who is a baller, is read as it stands now: the
+    roles have no history of their own.
+    """
+    codenames_by_user = defaultdict(set)
+    for user_id, codename in _permission_holders():
+        codenames_by_user[user_id].add(codename)
+    ballers = {uid for uid, codenames in codenames_by_user.items() if "baller" in codenames}
+
+    counts = {}  # desk -> user id -> {day: reviews}
+    for key, model, perms in REVIEW_DESKS:
+        allowed = {perm.split(".", 1)[1] for perm in perms}
+        reviewers = [uid for uid, codenames in codenames_by_user.items() if codenames & allowed]
+        counts[key] = defaultdict(Counter)
+        for row in (
+            model.objects.filter(reviewer__in=reviewers, reviewed_at__lte=now)
+            .annotate(day=TruncDate("reviewed_at"))
+            .values("reviewer", "day").annotate(n=Count("id"))
+        ):
+            counts[key][row["reviewer"]][row["day"]] += row["n"]
+    totals = Counter()
+    for by_user in counts.values():
+        for uid, by_day in by_user.items():
+            totals[uid] += sum(by_day.values())
+    if not totals:
+        return {}
+
+    names = {
+        user.pk: display_name(user)
+        for user in get_user_model().objects.filter(pk__in=totals).select_related("hackclub_profile")
+    }
+    order = sorted(totals, key=lambda uid: (-totals[uid], names[uid].lower()))
+    colors = {uid: SERIES_COLORS[i % len(SERIES_COLORS)] for i, uid in enumerate(order)}
+    first_day = min(day for by_user in counts.values() for by_day in by_user.values() for day in by_day)
+    days = [first_day + timedelta(days=n) for n in range((today - first_day).days + 1)]
+    labels = [f"{d:%b} {d.day}" for d in days]
+
+    charts = {}
+    for key, _model, _perms in REVIEW_DESKS:
+        by_user = counts[key]
+        desk_order = [uid for uid in order if by_user.get(uid)]
+        charts[key] = {
+            "labels": labels,
+            "stacked": True,
+            "datasets": [
+                {
+                    "label": f"{names[uid]} ({sum(by_user[uid].values())})",
+                    "data": [by_user[uid][day] for day in days],
+                    "color": colors[uid],
+                    "baller": uid in ballers,
+                }
+                for uid in desk_order
+            ],
+        } if desk_order else None
+    return charts
 
 
 @timezone.override(settings.CHALLENGE_TIMEZONE)
@@ -731,6 +1079,12 @@ def build_metrics(now):
         Ship.ShipStatus.T1_QUEUE, Ship.ShipStatus.T2_QUEUE, Ship.ShipStatus.T3_QUEUE,
     ])
     queued_minutes = tracked_minutes_for_journals(queued_journals)
+    # The same hours tier by tier, so a pile-up at one desk isn't hidden in
+    # the total.
+    queued_hours_by_tier = [
+        {"label": name, "hours": _hours(tracked_minutes_for_journals(queued_journals.filter(ship__status=status)))}
+        for _key, name, status in QUEUE_TIERS
+    ]
     # The same queues read as what Airtable would be told rather than as
     # footage: timelapse removals and T2 deductions come off, which is where
     # the T3 form's prefill starts. Only an estimate until T3 signs off — the
@@ -801,6 +1155,8 @@ def build_metrics(now):
         minutes for ship_id, minutes in submitted_minutes.items() if ship_id in pushed_ship_ids
     ))
 
+    queue_history, queue_forecasts = _queue_history(now, today)
+
     ships_stats = {
         "total": total_ships,
         "airtable_hours": airtable_hours,
@@ -835,6 +1191,8 @@ def build_metrics(now):
         "finalized": finalized_ships,
         "rejected": rejected_ships,
         "backlog_total": backlog_total,
+        "backlog": backlog,
+        "queued_hours_by_tier": queued_hours_by_tier,
         "queued_hours": _hours(queued_minutes),
         "queued_devlogs": queued_journals.count(),
         "queued_airtable_hours": _hours(queued_airtable_minutes),
@@ -845,6 +1203,8 @@ def build_metrics(now):
             _hours(queued_airtable_minutes) + finalized_hours - airtable_hours, 1
         ),
         "pipeline": pipeline,
+        "queue_history": queue_history,
+        "queue_forecasts": queue_forecasts,
     }
 
     t1_total = T1.objects.count()
@@ -900,10 +1260,10 @@ def build_metrics(now):
             else layers_for_minutes(minutes, multiplier)
         )
 
-    # Average number of reviews a project goes through before passing T3.
-    # We count every T1, T2, and T3 review across all of a project's ships,
-    # then average that total across all projects that have at least one
-    # finalized ship (i.e. passed T3 approval).
+    # Average number of reviews a project goes through before passing T3, per
+    # tier: every T1, T2 and T3 review across all of a project's ships,
+    # averaged across the projects with at least one finalized ship (i.e.
+    # passed T3 approval).
     finalized_project_ids = (
         Ship.objects.filter(status=Ship.ShipStatus.FINALIZED)
         .values_list("project_id", flat=True)
@@ -918,13 +1278,17 @@ def build_metrics(now):
         )
         .values_list("t1_count", "t2_count", "t3_count")
     )
-    if reviews_per_finalized_project:
-        total_review_counts = [t1 + t2 + t3 for t1, t2, t3 in reviews_per_finalized_project]
-        avg_reviews_to_pass_t3 = round(sum(total_review_counts) / len(total_review_counts), 1)
-        avg_reviews_to_pass_t3_projects = len(total_review_counts)
-    else:
-        avg_reviews_to_pass_t3 = None
-        avg_reviews_to_pass_t3_projects = 0
+    # Averaged tier by tier rather than summed: a project that needs three
+    # T1 passes and one T2 is a different problem from the other way round.
+    avg_reviews_to_pass_t3_projects = len(reviews_per_finalized_project)
+    avg_reviews_to_pass_t3 = [
+        {
+            "label": name,
+            "value": _avg(sum(counts[index] for counts in reviews_per_finalized_project), avg_reviews_to_pass_t3_projects)
+            if avg_reviews_to_pass_t3_projects else None,
+        }
+        for index, (_key, name, _status) in enumerate(QUEUE_TIERS)
+    ]
 
     reviews_stats = {
         "t1_total": t1_total,
@@ -952,6 +1316,7 @@ def build_metrics(now):
         "top_t2": reviewer_leaderboard("t2_reviews"),
         "top_t3": reviewer_leaderboard("t3_reviews"),
         "behind_on_quota": _behind_on_quota(now),
+        "desk_reviews": _desk_reviews(now, today),
         "avg_reviews_to_pass_t3": avg_reviews_to_pass_t3,
         "avg_reviews_to_pass_t3_projects": avg_reviews_to_pass_t3_projects,
     }

@@ -17,7 +17,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from .. import challenge, weeks
-from ..models import ActiveDay, AirtableSubmission, Journal, Ship, T1, T2, T3, MetricsSnapshot, Profile, SaverCredit
+from ..models import ActiveDay, AirtableSubmission, Journal, Ship, T1, T2, T3, MetricsSnapshot, Profile, SaverCredit, TimelapseReview
 from ..presence import WRITE_EVERY, record_seen
 from ..views.admin.metrics import build_metrics, build_streak_stats
 from .base import (
@@ -377,6 +377,10 @@ class MetricsHoursTests(BaseTestCase):
 
 		self.assertEqual(ships["queued_hours"], 3.5)
 		self.assertEqual(ships["queued_devlogs"], 4)
+		self.assertEqual(
+			[(t["label"], t["hours"]) for t in ships["queued_hours_by_tier"]],
+			[("T1", 1.0), ("T2", 1.0), ("T3", 1.5)],
+		)
 
 	def test_queued_airtable_hours_are_what_the_queues_would_send(self):
 		reviewer = make_user("t2", slack_id="U-t2")
@@ -962,3 +966,157 @@ class ReviewQuotaTests(BaseTestCase):
 		with patch.dict(os.environ, DEFAULT_PFP_ENV):
 			response = self.client.get(reverse("metrics"))
 		self.assertContains(response, "grouped · T1")
+
+
+@override_settings(CHALLENGE_TIMEZONE="America/New_York")
+class ReviewTrendTests(BaseTestCase):
+	def setUp(self):
+		super().setUp()
+		self.builder = make_user("builder", slack_id="U0BUILD")
+
+	def _ship(self, created):
+		ship = make_ship(make_project(self.builder), journal_minutes=(60,))
+		Ship.objects.filter(pk=ship.pk).update(created_at=created)
+		return ship
+
+	def _t1(self, ship, at, reviewer, **decision):
+		review = T1.objects.create(ship=ship, reviewer=reviewer, feedback="", internal_notes="", **decision)
+		T1.objects.filter(pk=review.pk).update(reviewed_at=at)
+
+	def _t2(self, ship, at, reviewer, **decision):
+		review = T2.objects.create(ship=ship, reviewer=reviewer, feedback="", justification="", **decision)
+		T2.objects.filter(pk=review.pk).update(reviewed_at=at)
+
+	def _queue(self, now):
+		ships = build_metrics(now)["ships"]
+		# The days so far: forecast days past today carry no queue size.
+		sizes = {
+			d["label"].split()[0]: [v for v in d["data"] if v is not None]
+			for d in ships["queue_history"]["datasets"] if not d.get("dashed")
+		}
+		return sizes, ships
+
+	def test_queue_history_is_rebuilt_tier_by_tier_from_the_reviews(self):
+		reviewer = make_user("rev", slack_id="U0REV")
+		# T1 on Dec 1, T2 then back to T1 then T2 again on Dec 2, T3 on Dec 3,
+		# out on Dec 4 when T3 approves it.
+		passed = self._ship(datetime(2026, 12, 1, 10, tzinfo=EASTERN))
+		self._t1(passed, datetime(2026, 12, 2, 10, tzinfo=EASTERN), reviewer, approved=True)
+		self._t2(passed, datetime(2026, 12, 2, 12, tzinfo=EASTERN), reviewer, decision=T2.Decision.RETURN_T1)
+		self._t1(passed, datetime(2026, 12, 2, 14, tzinfo=EASTERN), reviewer, approved=True)
+		self._t2(passed, datetime(2026, 12, 3, 10, tzinfo=EASTERN), reviewer)
+		T3.objects.create(ship=passed, reviewer=reviewer, payout_time=60, airtable_time=60)
+		T3.objects.filter(ship=passed).update(reviewed_at=datetime(2026, 12, 4, 10, tzinfo=EASTERN))
+		Ship.objects.filter(pk=passed.pk).update(status=Ship.ShipStatus.FINALIZED)
+		# Sent back for changes on Dec 3, resubmitted to T1 with a lapse logged Dec 6.
+		returned = self._ship(datetime(2026, 12, 2, 10, tzinfo=EASTERN))
+		self._t1(returned, datetime(2026, 12, 3, 10, tzinfo=EASTERN), reviewer, approved=False, changes_requested=True)
+		Journal.objects.filter(pk=make_journal(returned.project, ship=returned).pk).update(
+			created_at=datetime(2026, 12, 6, 9, tzinfo=EASTERN)
+		)
+		# In and out of the queue inside one day: never there at midnight.
+		rejected = self._ship(datetime(2026, 12, 3, 9, tzinfo=EASTERN))
+		self._t1(rejected, datetime(2026, 12, 3, 15, tzinfo=EASTERN), reviewer, approved=False)
+		Ship.objects.filter(pk=rejected.pk).update(status=Ship.ShipStatus.REJECTED)
+
+		sizes, ships = self._queue(datetime(2026, 12, 8, 12, tzinfo=EASTERN))
+
+		# Dec 1 through Dec 8.
+		self.assertEqual(sizes, {
+			"T1": [1, 1, 0, 0, 0, 1, 1, 1],
+			"T2": [0, 1, 0, 0, 0, 0, 0, 0],
+			"T3": [0, 0, 1, 0, 0, 0, 0, 0],
+		})
+		self.assertEqual({tier: values[-1] for tier, values in sizes.items()}, {
+			"T1": ships["backlog"]["t1"], "T2": ships["backlog"]["t2"], "T3": ships["backlog"]["t3"],
+		})
+
+	def _t3(self, ship, at, reviewer):
+		review = T3.objects.create(ship=ship, reviewer=reviewer, payout_time=60, airtable_time=60)
+		T3.objects.filter(pk=review.pk).update(reviewed_at=at)
+
+	def _forecasts(self, stats):
+		return {f["label"].split()[0]: f["headline"] for f in stats["queue_forecasts"]}
+
+	def test_the_forecast_runs_each_queue_at_its_recent_review_rate(self):
+		reviewer = make_user("rev", slack_id="U0REV")
+		ships = [self._ship(datetime(2026, 11, 1, 9, tzinfo=EASTERN)) for _ in range(13)]
+		# Seven rejections in the last fortnight (Dec 1 noon to Dec 15 noon):
+		# half a ship a day, every one of them out of the queues.
+		for day, ship in zip(range(2, 9), ships):
+			self._t1(ship, datetime(2026, 12, day, 10, tzinfo=EASTERN), reviewer, approved=False)
+		# Older ones don't set the pace.
+		for ship in ships[7:10]:
+			self._t1(ship, datetime(2026, 11, 10, 10, tzinfo=EASTERN), reviewer, approved=False)
+		for ship in ships[:10]:
+			Ship.objects.filter(pk=ship.pk).update(status=Ship.ShipStatus.REJECTED)
+
+		_, stats = self._queue(datetime(2026, 12, 15, 12, tzinfo=EASTERN))
+
+		# Three waiting at half a day each: 1 left after four days, 0.5 after five.
+		self.assertEqual(self._forecasts(stats), {"T1": "Dec 20, 2026", "T2": "empty", "T3": "empty"})
+		self.assertIn("0.5 reviewed/day (0% passed, 0% sent back, 100% out)", stats["queue_forecasts"][0]["detail"])
+
+	def test_a_t1_backlog_holds_back_the_queues_below_it(self):
+		reviewer = make_user("rev", slack_id="U0REV")
+		backlog = [self._ship(datetime(2026, 11, 1, 9, tzinfo=EASTERN)) for _ in range(4)]
+		passed = [self._ship(datetime(2026, 11, 1, 9, tzinfo=EASTERN)) for _ in range(14)]
+		# T1 passes one a day on to T2; T2 and T3 each get through half a day.
+		for day, ship in enumerate(passed, start=1):
+			self._t1(ship, datetime(2026, 12, day, 13, tzinfo=EASTERN), reviewer, approved=True)
+			if day <= 7:
+				self._t2(ship, datetime(2026, 12, day, 14, tzinfo=EASTERN), reviewer)
+				self._t3(ship, datetime(2026, 12, day, 15, tzinfo=EASTERN), reviewer)
+				status = Ship.ShipStatus.FINALIZED
+			else:
+				status = Ship.ShipStatus.T2_QUEUE
+			Ship.objects.filter(pk=ship.pk).update(status=status)
+
+		sizes, stats = self._queue(datetime(2026, 12, 15, 12, tzinfo=EASTERN))
+
+		self.assertEqual([values[-1] for values in sizes.values()], [len(backlog), 7, 0])
+		# T1's four are gone in four days. Meanwhile T2 takes in one a day and
+		# clears half, so it climbs to 9 before falling half a day: under one
+		# on day 21, not day 13 as its own pace alone would say.
+		self.assertEqual(self._forecasts(stats), {"T1": "Dec 19, 2026", "T2": "Jan 5, 2027", "T3": "empty"})
+		t2 = next(d for d in stats["queue_history"]["datasets"] if d["label"] == "T2 forecast")
+		self.assertEqual([v for v in t2["data"] if v is not None][:6], [7, 7.5, 8, 8.5, 9, 8.5])
+
+	def test_a_queue_nobody_reviews_is_not_emptying(self):
+		for day in (1, 2, 3):
+			self._ship(datetime(2026, 12, day, 9, tzinfo=EASTERN))
+
+		_, stats = self._queue(datetime(2026, 12, 3, 12, tzinfo=EASTERN))
+
+		self.assertEqual(stats["queue_forecasts"][0]["headline"], "not emptying")
+		# New ships keep coming at the recent rate, so the line keeps climbing.
+		t1 = [v for v in stats["queue_history"]["datasets"][1]["data"] if v is not None]
+		self.assertEqual(t1, sorted(t1))
+		self.assertGreater(t1[-1], 3)
+
+	def test_reviews_are_charted_desk_by_desk_for_everyone_who_may_review_there(self):
+		big = grant_perms(make_user("big", slack_id="U0BIG"), "baller", "t1_review", "t2_review")
+		small = grant_perms(make_user("small", slack_id="U0SMALL"), "baller")
+		other = grant_perms(make_user("other", slack_id="U0OTHER"), "t1_review")
+		# No review permission any more: not charted.
+		gone = make_user("gone", slack_id="U0GONE")
+		ship = self._ship(datetime(2026, 12, 8, 9, tzinfo=EASTERN))
+		self._t1(ship, datetime(2026, 12, 9, 10, tzinfo=EASTERN), big, approved=True)
+		# Late evening Eastern is already the next day in UTC.
+		self._t1(ship, datetime(2026, 12, 9, 23, 30, tzinfo=EASTERN), big, approved=True)
+		self._t1(ship, datetime(2026, 12, 10, 10, tzinfo=EASTERN), other, approved=True)
+		self._t1(ship, datetime(2026, 12, 10, 11, tzinfo=EASTERN), gone, approved=True)
+		self._t2(ship, datetime(2026, 12, 10, 11, tzinfo=EASTERN), small)
+
+		charts = build_metrics(datetime(2026, 12, 10, 18, tzinfo=EASTERN))["reviews"]["desk_reviews"]
+
+		self.assertEqual(charts["t1"]["labels"], ["Dec 9", "Dec 10"])
+		self.assertEqual(
+			{desk: {d["label"]: (d["data"], d["baller"]) for d in chart["datasets"]} for desk, chart in charts.items()},
+			{
+				"t1": {"big (2)": ([2, 0], True), "other (1)": ([0, 1], False)},
+				"t2": {"small (1)": ([0, 1], True)},
+			},
+		)
+		# One colour per reviewer across the desks.
+		self.assertNotEqual(charts["t1"]["datasets"][1]["color"], charts["t2"]["datasets"][0]["color"])
