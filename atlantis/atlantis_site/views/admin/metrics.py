@@ -1,5 +1,4 @@
 import json
-import math
 from collections import Counter, defaultdict
 from datetime import datetime, time, timedelta
 
@@ -104,12 +103,6 @@ QUEUE_TREND_DAYS = 14
 # How far past today the queue chart draws its forecast. A date further out
 # than this is still given, just not drawn, so it can't squash the history.
 QUEUE_PROJECTION_DAYS = 45
-
-# When the data has fewer resubmissions than this in the trend window, the
-# forecast assumes a returned ship comes back after RESUBMIT_DELAY_DAYS
-# instead of the median delay it saw.
-RESUBMIT_DELAY_MIN_SAMPLES = 3
-RESUBMIT_DELAY_DAYS = 3
 
 # How far ahead the queue forecast runs before calling a queue "not emptying".
 QUEUE_FORECAST_HORIZON_DAYS = 365
@@ -457,14 +450,12 @@ REVIEW_MOVES = {
 
 def _queue_spans(now):
     """Each ship's path through the T1, T2 and T3 queues, rebuilt from the
-    review rows, as (spans, reviews, resubmits, waiting):
+    review rows, as (spans, reviews, waiting):
 
     - spans [(tier, entered, left or None)]: each stretch a ship spent waiting
       in one queue;
     - reviews [(when, tier reviewed, tier it moved to or None)]: every review
       decision, None meaning it took the ship out of the queues;
-    - resubmits [(sent back, resubmitted)]: every resubmission of a ship sent
-      back for changes;
     - waiting [sent back]: every ship sent back for changes and not yet
       resubmitted.
 
@@ -485,13 +476,12 @@ def _queue_spans(now):
         lapses[ship_id].append(at)
     tier_for_status = {status: key for key, _label, status in QUEUE_TIERS}
 
-    spans, resubmits, waiting = [], [], []
+    spans, waiting = [], []
     for ship_id, created_at, status in Ship.objects.filter(created_at__lte=now).values_list("id", "created_at", "status"):
         tier, entered, left, last = "t1", created_at, None, created_at
         for at, _reviewed, moves_to in sorted(events[ship_id]):
             if tier is None:
                 tier, entered = "t1", _resubmitted_at(left, at, lapses[ship_id])
-                resubmits.append((left, entered))
             spans.append((tier, entered, at))
             tier, entered, left, last = moves_to, at, at, at
         expected = tier_for_status.get(status)
@@ -503,7 +493,6 @@ def _queue_spans(now):
                 spans.append((tier, entered, last))
         elif tier is None:
             entered = _resubmitted_at(left, now, lapses[ship_id])
-            resubmits.append((left, entered))
             spans.append((expected, entered, None))
         elif tier == expected:
             spans.append((tier, entered, None))
@@ -511,7 +500,7 @@ def _queue_spans(now):
             spans.append((tier, entered, last))
             spans.append((expected, last, None))
     reviews = [event for ship_events in events.values() for event in ship_events]
-    return spans, reviews, resubmits, waiting
+    return spans, reviews, waiting
 
 
 def _end_of_day_counts(spans, days, now):
@@ -533,103 +522,66 @@ def _end_of_day_counts(spans, days, now):
     return values
 
 
-def _queue_rates(reviews, resubmits, now, since):
-    """Each queue's recent pace: reviews a day at each tier, where those
-    reviews sent their ships, as shares, and how many days a ship sent back
-    takes to be resubmitted (the median over the window, or a fixed
-    RESUBMIT_DELAY_DAYS with too few to go on).
+def _queue_rates(reviews, now, since):
+    """Each tier's recent pace: reviews a day and the share of them that
+    approved the ship on, over the QUEUE_TREND_DAYS before `now` (or since
+    `since`, the first ship, when the queues are younger than that).
 
-    Taken over the QUEUE_TREND_DAYS before `now`, or since `since` (the first
-    ship) when the queues are younger than that.
+    Every ship is assumed to be reviewed until it passes, so it takes
+    1 / approval rate reviews, and the tier clears reviewed x approval ships
+    a day.
     """
     start = max(now - timedelta(days=QUEUE_TREND_DAYS), since)
     days = max((now - start) / timedelta(days=1), 1)
-    outcomes = {key: Counter() for key, _name, _status in QUEUE_TIERS}
+    order = [key for key, _name, _status in QUEUE_TIERS]
+    reviewed, approved = Counter(), Counter()
     for at, tier, moves_to in reviews:
         if start < at <= now:
-            outcomes[tier][moves_to] += 1
-    delays = sorted((back - sent) / timedelta(days=1) for sent, back in resubmits if start < back <= now)
-    delay = RESUBMIT_DELAY_DAYS
-    if len(delays) >= RESUBMIT_DELAY_MIN_SAMPLES:
-        delay = max(1, round(delays[len(delays) // 2]))
+            reviewed[tier] += 1
+            # A pass: on to the next queue, or out of T3 finalized.
+            if (moves_to is None) if tier == "t3" else (moves_to and order.index(moves_to) > order.index(tier)):
+                approved[tier] += 1
     return {
-        "days": days,
-        "delay": delay,
-        "delay_fixed": len(delays) < RESUBMIT_DELAY_MIN_SAMPLES,
-        "reviewed": {tier: sum(c.values()) / days for tier, c in outcomes.items()},
-        "outcomes": {
-            tier: {dest: n / sum(c.values()) for dest, n in c.items()} for tier, c in outcomes.items()
-        },
+        tier: {
+            "reviewed": reviewed[tier] / days,
+            "approval": approved[tier] / reviewed[tier] if reviewed[tier] else 0.0,
+            "cleared": approved[tier] / days,
+        }
+        for tier in order
     }
 
 
-def _simulate_queues(current, rates, returning):
-    """The queues day by day from `current` ({tier: size}), at `rates`.
+def _simulate_queues(current, rates):
+    """The queues day by day from `current` ({tier: size}), with no new ships.
 
-    No new ships come in: the program is over. Every ship sent back for
-    changes or rejected, now (`returning`: the day number each comes back on)
-    or by the simulation, is resubmitted to T1 rates["delay"] days later.
-    Each day T1 takes in what comes back, then T1, T2 and T3 in turn each review
-    as many as their pace allows. A pass lands in the next queue in time to be
-    reviewed the same day; a return to an earlier queue waits for the next.
-    So a T1 backlog keeps feeding T2, and T2 can't empty until T1 has.
-    Returns [{tier: size}], one per day from tomorrow.
+    Each day T1 passes on up to its cleared rate into T2, then T2 into T3,
+    then T3 finalizes up to its rate. Returns [{tier: size}], one per day
+    from tomorrow.
     """
     order = [key for key, _name, _status in QUEUE_TIERS]
     queue = dict(current)
-    back = Counter(returning)
     days = []
-    for day in range(1, QUEUE_FORECAST_HORIZON_DAYS + 1):
-        queue["t1"] += back.pop(day, 0)
-        returned = Counter()
+    for _ in range(QUEUE_FORECAST_HORIZON_DAYS):
         for index, tier in enumerate(order):
-            done = min(queue[tier], rates["reviewed"][tier])
+            done = min(queue[tier], rates[tier]["cleared"])
             queue[tier] -= done
-            for dest, share in rates["outcomes"][tier].items():
-                if dest is None:
-                    # Out of the queues: back again later, unless finalized.
-                    if tier != "t3":
-                        back[day + rates["delay"]] += done * share
-                    continue
-                if order.index(dest) > index:
-                    queue[dest] += done * share
-                else:
-                    returned[dest] += done * share
-        for tier, n in returned.items():
-            queue[tier] += n
+            if index + 1 < len(order):
+                queue[order[index + 1]] += done
         days.append(dict(queue))
     return days
 
 
-def _forecast(index, name, current, projected, rates, today):
+def _forecast(index, name, current, projected, rates, today, extra=""):
     """The forecast line under the chart for one queue, and how many days off
-    it empties (None if not within the horizon).
-
-    "Empty" is fewer than one ship waiting at the end of the day, for good:
-    a queue that dips under one and fills back up from upstream isn't empty.
-    """
+    it empties (None if not within the horizon). "Empty" is under one ship."""
     key = QUEUE_TIERS[index][0]
     sizes = [current] + [day[key] for day in projected]
     still_waiting = [d for d, size in enumerate(sizes) if round(size, 6) >= 1]
-    shares = rates["outcomes"][key]
-    order = [tier for tier, _name, _status in QUEUE_TIERS]
-    # A T3 pass is a finalized ship; everywhere else it's the next queue.
-    passed = shares.get(None, 0) if key == "t3" else sum(
-        share for dest, share in shares.items() if dest and order.index(dest) > index
+    rate = rates[key]
+    detail = (
+        f"{current} waiting{extra}, {rate['reviewed']:.1f} reviewed/day x "
+        f"{rate['approval']:.0%} approved = {rate['cleared']:.1f} passed/day"
     )
-    returned = sum(share for dest, share in shares.items() if dest and order.index(dest) <= index)
-    detail = f"{current} waiting"
-    if key == "t1":
-        detail += (
-            f", {rates['waiting']} waiting on changes, sent-back ships return after"
-            f" {rates['delay']}d ({'fixed' if rates['delay_fixed'] else 'recent median'})"
-        )
-    detail += f", {rates['reviewed'][key]:.1f} reviewed/day"
-    if shares:
-        detail += f" ({passed:.0%} passed, {returned:.0%} sent back"
-        if key != "t3":
-            detail += f", {1 - passed - returned:.0%} out"
-        detail += ")"
     if not still_waiting:
         return {"label": f"{name} queue", "headline": "empty", "detail": detail}, None
     last = still_waiting[-1]
@@ -660,7 +612,7 @@ def _queue_history(now, today):
     lists of numbers, so it goes into a snapshot's JSON like the rest of the
     page. A forecast is its own dashed series, empty (None) until today.
     """
-    spans, reviews, resubmits, waiting = _queue_spans(now)
+    spans, reviews, waiting = _queue_spans(now)
     if not spans:
         return None, None
 
@@ -671,16 +623,16 @@ def _queue_history(now, today):
         key: _end_of_day_counts([(entered, left) for tier, entered, left in spans if tier == key], days, now)
         for key, _name, _status in QUEUE_TIERS
     }
-    rates = _queue_rates(reviews, resubmits, now, first)
-    rates["waiting"] = len(waiting)
-    returning = [
-        max(1, math.ceil((sent + timedelta(days=rates["delay"]) - now) / timedelta(days=1)))
-        for sent in waiting
-    ]
-    projected = _simulate_queues({key: values[-1] for key, values in history.items()}, rates, returning)
+    rates = _queue_rates(reviews, now, first)
+    # Ships waiting on changes are counted into T1: each is assumed to come
+    # back and pass in time.
+    start = {key: values[-1] for key, values in history.items()}
+    start["t1"] += len(waiting)
+    projected = _simulate_queues(start, rates)
     forecasts, ends = [], []
     for index, (key, name, _status) in enumerate(QUEUE_TIERS):
-        forecast, days_to_zero = _forecast(index, name, history[key][-1], projected, rates, today)
+        extra = f", incl. {len(waiting)} waiting on changes" if key == "t1" and waiting else ""
+        forecast, days_to_zero = _forecast(index, name, start[key], projected, rates, today, extra)
         forecast["color"] = SERIES_COLORS[index]
         if days_to_zero and days_to_zero > QUEUE_PROJECTION_DAYS:
             forecast["detail"] += "; past the end of the chart"
@@ -689,10 +641,10 @@ def _queue_history(now, today):
 
     # Draw far enough to see every queue empty, up to the chart's limit; a
     # queue that isn't emptying is drawn to the limit too, so the climb shows.
-    waiting = any(history[key][-1] for key, _name, _status in QUEUE_TIERS)
-    needed = [QUEUE_PROJECTION_DAYS if end is None and history[key][-1] else (end or 0)
+    queued = any(start.values())
+    needed = [QUEUE_PROJECTION_DAYS if end is None and start[key] else (end or 0)
               for end, (key, _name, _status) in zip(ends, QUEUE_TIERS)]
-    reach = min(max(needed), QUEUE_PROJECTION_DAYS) if waiting else 0
+    reach = min(max(needed), QUEUE_PROJECTION_DAYS) if queued else 0
     span_days = days + [today + timedelta(days=n) for n in range(1, reach + 1)]
     datasets = []
     for forecast, (key, name, _status) in zip(forecasts, QUEUE_TIERS):
@@ -700,7 +652,7 @@ def _queue_history(now, today):
         if reach:
             datasets.append({
                 "label": f"{name} forecast",
-                "data": [None] * (len(days) - 1) + [history[key][-1]]
+                "data": [None] * (len(days) - 1) + [round(start[key], 1)]
                 + [round(day[key], 1) for day in projected[:reach]],
                 "color": forecast["color"],
                 "dashed": True,
