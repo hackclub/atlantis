@@ -651,7 +651,9 @@
                         },
                         tooltip: {
                             // No forecast before today, and no one with nothing that day.
-                            filter: (item) => item.raw !== null && !(stacked && item.raw === 0),
+                            // Today, where a forecast starts, the queue's own value says it already.
+                            filter: (item, _i, items) => item.raw !== null && !(stacked && item.raw === 0)
+                                && !(item.dataset.dashed && items.some((o) => !o.dataset.dashed && o.raw !== null)),
                             callbacks: {
                                 footer: (items) => stacked
                                     ? 'Total: ' + items.reduce((sum, i) => sum + i.raw, 0)
