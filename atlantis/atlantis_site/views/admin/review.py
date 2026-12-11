@@ -1,3 +1,4 @@
+from django.http import Http404
 from django.shortcuts import render, redirect, get_object_or_404
 from django.urls import reverse
 from django.views.decorators.http import require_POST
@@ -7,6 +8,7 @@ from django.core.files.storage import default_storage
 from django.db import transaction
 from django.utils import timezone
 
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 
 import json
@@ -18,7 +20,7 @@ from ...models import (
 )
 from ...checklists import T1_CHECKLIST, T3_CHECKLIST, ticked, unticked, unticked_message
 from ...submissions import build_generated_justification, build_override_justification, submit_ship
-from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, slack_mention, record_audit, get_model_info, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
+from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, find_slack_message, slack_mention, record_audit, get_model_info, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
 from ...challenge import brackets_for, draw_brackets, drawn_from_breakdown, release_brackets
 from .streak import record_decision
 from .queue import (
@@ -205,6 +207,52 @@ def ping_changes_requested(review, tier="T1"):
         review.pk,
     )
     return True
+
+# How far either side of a review's time its checkpoint post is looked for.
+# The post goes out in the background as soon as the review is saved.
+CHECKPOINT_SEARCH_WINDOW = timedelta(minutes=1)
+
+def is_checkpoint_post(text, review, tier):
+    """Whether this checkpoint channel message is the one posted for review.
+
+    Matches the project link and the tier as ping_review_checkpoint and
+    ping_changes_requested word them, which leaves out the rollback notices
+    that name the same project.
+    """
+    return f"/projects/{review.ship.project_id}|" in text and (
+        f"{tier} reviewed by" in text or f"during {tier} review" in text
+    )
+
+@staff_member_required
+@check_perms(T1_VIEW_PERMS)
+def review_checkpoint_post(request, tier, review_id):
+    """Open a T1 or T2 review's post in the checkpoint channel.
+
+    Reviews from before checkpoint_permalink existed have no link stored, so
+    the post is found in the channel here, when the button is clicked rather
+    than while the review page renders, and its link kept for next time.
+    """
+    model = {"t1": T1, "t2": T2}.get(tier)
+    if model is None:
+        raise Http404
+    review = get_object_or_404(model.objects.select_related("ship"), pk=review_id)
+    label = tier.upper()
+
+    permalink = review.checkpoint_permalink
+    channel = settings.REVIEW_CHECKPOINT_ID
+    if not permalink and channel:
+        ts = find_slack_message(
+            channel, review.reviewed_at, CHECKPOINT_SEARCH_WINDOW,
+            lambda text: is_checkpoint_post(text, review, label),
+        )
+        permalink = slack_permalink(channel, ts) if ts else ""
+        if permalink:
+            model.objects.filter(pk=review.pk).update(checkpoint_permalink=permalink)
+
+    if not permalink:
+        messages.error(request, f"Couldn't find this {label} review's post in the checkpoint channel.")
+        return safe_redirect_back(request)
+    return redirect(permalink)
 
 # What a T3 reviewer is told on approving. The Airtable record goes out after
 # they've moved on to the next ship, so this can only say where its outcome

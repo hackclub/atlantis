@@ -56,6 +56,9 @@
                         {% if event.review.checkpoint_permalink %}
                             <a class="rv-btn rv-btn-sm" href="{{ event.review.checkpoint_permalink }}" target="_blank" rel="noreferrer noopener"
                                title="Open this decision's post in the review checkpoint channel">Open in Slack</a>
+                        {% elif event.find_in_slack %}
+                            <a class="rv-btn rv-btn-sm" href="{% url 'review_checkpoint_post' event.type event.review.id %}" target="_blank" rel="noopener"
+                               title="Find this decision's post in the review checkpoint channel">Open in Slack</a>
                         {% endif %}
                     </div>
                     {% if event.type == "comment" %}

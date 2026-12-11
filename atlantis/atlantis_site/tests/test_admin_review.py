@@ -1088,6 +1088,49 @@ class ReviewPageEvidenceTests(BaseTestCase):
 		self.assertContains(response, f'href="{permalink}"', count=1)
 		self.assertContains(response, "Open in Slack", count=1)
 
+	@override_settings(REVIEW_CHECKPOINT_ID="C0CHECK")
+	def test_a_review_without_a_stored_link_finds_its_post_when_clicked(self):
+		t1 = T1.objects.create(ship=self.ship, reviewer=self.reviewer, feedback="", internal_notes="", approved=False)
+		at = t1.reviewed_at.timestamp()
+		link = f"<https://atlantis.hackclub.com/projects/{self.project.id}|{self.project.title}>"
+		other = f"<https://atlantis.hackclub.com/projects/{self.project.id}0|Other>"
+		self.slack_history_mock.return_value = {"ok": True, "messages": [
+			# Closer in time than the real post, but each one wrong in its own way.
+			{"ts": f"{at + 1:.6f}", "text": f"<@U1> the T1 rejection of your project {link} has been rolled back by <@U2>."},
+			{"ts": f"{at + 2:.6f}", "text": f"<@U1> your project {other} has been T1 reviewed by <@U2> and rejected."},
+			{"ts": f"{at - 3:.6f}", "text": f"<@U1> your project {link} has been T2 reviewed by <@U2> and approved."},
+			{"ts": f"{at + 5:.6f}", "text": f"<@U1> your project {link} has been T1 reviewed by <@U2> and rejected."},
+			{"ts": f"{at + 40:.6f}", "text": f"<@U1> your project {link} has been T1 reviewed by <@U2> and approved."},
+		]}
+
+		# Rendering the page leaves Slack alone; only the click looks.
+		url = reverse("review_checkpoint_post", args=["t1", t1.id])
+		self.assertContains(self._page(), f'href="{url}"', count=1)
+		self.slack_history_mock.assert_not_called()
+
+		expected = fake_slack_permalink("C0CHECK", f"{at + 5:.6f}")
+		self.assertRedirects(self.client.get(url), expected, fetch_redirect_response=False)
+		kwargs = self.slack_history_mock.call_args.kwargs
+		self.assertAlmostEqual(float(kwargs["oldest"]), at - 60, places=5)
+		self.assertAlmostEqual(float(kwargs["latest"]), at + 60, places=5)
+		self.assertEqual(T1.objects.get().checkpoint_permalink, expected)
+
+		# Kept: the next click and the next page go straight to it.
+		self.assertRedirects(self.client.get(url), expected, fetch_redirect_response=False)
+		self.assertEqual(self.slack_history_mock.call_count, 1)
+		self.assertContains(self._page(), f'href="{expected}"', count=1)
+
+	@override_settings(REVIEW_CHECKPOINT_ID="C0CHECK")
+	def test_a_post_that_cant_be_found_stores_nothing(self):
+		t1 = T1.objects.create(ship=self.ship, reviewer=self.reviewer, feedback="", internal_notes="", approved=True)
+		page = f"http://testserver{reverse('review_project', args=[self.ship.id])}"
+		response = self.client.get(
+			reverse("review_checkpoint_post", args=["t1", t1.id]), HTTP_REFERER=page, follow=True,
+		)
+		self.assertRedirects(response, page)
+		self.assertIn("Couldn't find this T1 review's post in the checkpoint channel.", message_texts(response))
+		self.assertEqual(T1.objects.get().checkpoint_permalink, "")
+
 	def test_a_recording_nobody_described_says_so(self):
 		self.assertContains(self._page(), "No description from Lookout review")
 
