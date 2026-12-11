@@ -102,7 +102,7 @@ QUEUE_TREND_DAYS = 14
 
 # How far past today the queue chart draws its forecast. A date further out
 # than this is still given, just not drawn, so it can't squash the history.
-QUEUE_PROJECTION_DAYS = 21
+QUEUE_PROJECTION_DAYS = 45
 
 # How far ahead the queue forecast runs before calling a queue "not emptying".
 QUEUE_FORECAST_HORIZON_DAYS = 365
