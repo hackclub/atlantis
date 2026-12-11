@@ -450,14 +450,12 @@ REVIEW_MOVES = {
 
 def _queue_spans(now):
     """Each ship's path through the T1, T2 and T3 queues, rebuilt from the
-    review rows, as (spans, reviews, waiting):
+    review rows, as (spans, reviews):
 
     - spans [(tier, entered, left or None)]: each stretch a ship spent waiting
       in one queue;
     - reviews [(when, tier reviewed, tier it moved to or None)]: every review
       decision, None meaning it took the ship out of the queues;
-    - waiting [sent back]: every ship sent back for changes and not yet
-      resubmitted.
 
     A ship joins T1 when it is made. Each review then moves it the way its
     decision moved the ship: on to the next tier, back to an earlier one, or
@@ -476,7 +474,7 @@ def _queue_spans(now):
         lapses[ship_id].append(at)
     tier_for_status = {status: key for key, _label, status in QUEUE_TIERS}
 
-    spans, waiting = [], []
+    spans = []
     for ship_id, created_at, status in Ship.objects.filter(created_at__lte=now).values_list("id", "created_at", "status"):
         tier, entered, left, last = "t1", created_at, None, created_at
         for at, _reviewed, moves_to in sorted(events[ship_id]):
@@ -485,8 +483,6 @@ def _queue_spans(now):
             spans.append((tier, entered, at))
             tier, entered, left, last = moves_to, at, at, at
         expected = tier_for_status.get(status)
-        if status == Ship.ShipStatus.CHANGES_REQUESTED and tier is None:
-            waiting.append(left)
         if expected is None:
             if tier is not None:
                 # Left the queues some way no review recorded: as of its last one.
@@ -500,7 +496,7 @@ def _queue_spans(now):
             spans.append((tier, entered, last))
             spans.append((expected, last, None))
     reviews = [event for ship_events in events.values() for event in ship_events]
-    return spans, reviews, waiting
+    return spans, reviews
 
 
 def _end_of_day_counts(spans, days, now):
@@ -571,7 +567,7 @@ def _simulate_queues(current, rates):
     return days
 
 
-def _forecast(index, name, current, projected, rates, today, extra=""):
+def _forecast(index, name, current, projected, rates, today):
     """The forecast line under the chart for one queue, and how many days off
     it empties (None if not within the horizon). "Empty" is under one ship."""
     key = QUEUE_TIERS[index][0]
@@ -579,7 +575,7 @@ def _forecast(index, name, current, projected, rates, today, extra=""):
     still_waiting = [d for d, size in enumerate(sizes) if round(size, 6) >= 1]
     rate = rates[key]
     detail = (
-        f"{current} waiting{extra}, {rate['reviewed']:.1f} reviewed/day x "
+        f"{current} waiting, {rate['reviewed']:.1f} reviewed/day x "
         f"{rate['approval']:.0%} approved = {rate['cleared']:.1f} passed/day"
     )
     if not still_waiting:
@@ -612,7 +608,7 @@ def _queue_history(now, today):
     lists of numbers, so it goes into a snapshot's JSON like the rest of the
     page. A forecast is its own dashed series, empty (None) until today.
     """
-    spans, reviews, waiting = _queue_spans(now)
+    spans, reviews = _queue_spans(now)
     if not spans:
         return None, None
 
@@ -624,15 +620,13 @@ def _queue_history(now, today):
         for key, _name, _status in QUEUE_TIERS
     }
     rates = _queue_rates(reviews, now, first)
-    # Ships waiting on changes are counted into T1: each is assumed to come
-    # back and pass in time.
+    # Each queue starts from today's count; ships waiting on changes aren't
+    # counted.
     start = {key: values[-1] for key, values in history.items()}
-    start["t1"] += len(waiting)
     projected = _simulate_queues(start, rates)
     forecasts, ends = [], []
     for index, (key, name, _status) in enumerate(QUEUE_TIERS):
-        extra = f", incl. {len(waiting)} waiting on changes" if key == "t1" and waiting else ""
-        forecast, days_to_zero = _forecast(index, name, start[key], projected, rates, today, extra)
+        forecast, days_to_zero = _forecast(index, name, start[key], projected, rates, today)
         forecast["color"] = SERIES_COLORS[index]
         if days_to_zero and days_to_zero > QUEUE_PROJECTION_DAYS:
             forecast["detail"] += "; past the end of the chart"
