@@ -470,6 +470,9 @@ def build_review_history(ship):
             "type": "t1",
             "label": "T1 Review",
             "review": t1,
+            # Older reviews have no link stored; the button looks the post up
+            # when it is clicked, so the page never waits on Slack.
+            "find_in_slack": not t1.checkpoint_permalink and bool(settings.REVIEW_CHECKPOINT_ID),
             "actor": display_name(t1.reviewer),
             "other_ship": t1.ship_id != ship.id,
             "ship_id": t1.ship_id,
@@ -482,6 +485,7 @@ def build_review_history(ship):
             "type": "t2",
             "label": "T2 Review",
             "review": t2,
+            "find_in_slack": not t2.checkpoint_permalink and bool(settings.REVIEW_CHECKPOINT_ID),
             "actor": display_name(t2.reviewer),
             "other_ship": t2.ship_id != ship.id,
             "ship_id": t2.ship_id,
@@ -927,6 +931,25 @@ def slack_permalink(channel, ts):
         return slack_client.chat_getPermalink(channel=channel, message_ts=ts)["permalink"]
     except SlackApiError:
         return ""
+
+def find_slack_message(channel, around, window, matches):
+    """The ts of the message in channel posted closest to `around`, at most
+    `window` either side of it, whose text passes matches(text).
+
+    "" when there is none, or Slack won't let the bot read the channel.
+    """
+    try:
+        response = slack_client.conversations_history(
+            channel=channel,
+            oldest=f"{(around - window).timestamp():.6f}",
+            latest=f"{(around + window).timestamp():.6f}",
+            inclusive=True,
+            limit=200,
+        )
+    except SlackApiError:
+        return ""
+    found = [message["ts"] for message in response["messages"] if matches(message.get("text", ""))]
+    return min(found, key=lambda ts: abs(float(ts) - around.timestamp()), default="")
 
 def send_slack_dm(content, user):
     # A DM is the same API call as a channel post, addressed to a Slack ID.

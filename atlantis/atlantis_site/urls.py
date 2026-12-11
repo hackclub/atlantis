@@ -71,6 +71,7 @@ urlpatterns = [
     path("root/review/<int:ship_id>", review_project, name="review_project"),
     path("root/review/<int:ship_id>/decision", t1_decision, name="t1_decision"),
     path("root/review/t1/<int:t1_id>/rollback", t1_rollback, name="t1_rollback"),
+    path("root/review/<slug:tier>/<int:review_id>/slack", review_checkpoint_post, name="review_checkpoint_post"),
     path("root/review/audit/", review_audit, name="review_audit"),
     path("root/review/audit/lapse/<int:review_id>/", lapse_review_edit, name="lapse_review_edit"),
     path("root/review/audit/lapse/<int:review_id>/save", lapse_review_save, name="lapse_review_save"),

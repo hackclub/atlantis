@@ -385,6 +385,12 @@ class BaseTestCase(TestCase):
 		)
 		self.slack_permalink_mock = patcher.start()
 		self.addCleanup(patcher.stop)
+		patcher = patch(
+			"atlantis_site.views.helpers.slack_client.conversations_history",
+			return_value={"ok": True, "messages": []},
+		)
+		self.slack_history_mock = patcher.start()
+		self.addCleanup(patcher.stop)
 
 		self.model_info_mocks = []
 		for target in self.MODEL_INFO_TARGETS:
