@@ -340,11 +340,12 @@
             <div class="stat-card warn">
                 <div class="stat-value">{{ ships.backlog_total }}</div>
                 <div class="stat-label">In queue right now</div>
+                {% if ships.backlog %}<div class="stat-sub">T1 {{ ships.backlog.t1 }} &middot; T2 {{ ships.backlog.t2 }} &middot; T3 {{ ships.backlog.t3 }}</div>{% endif %}
             </div>
             <div class="stat-card warn">
                 <div class="stat-value">{{ ships.queued_hours|default:0 }}h</div>
                 <div class="stat-label">Hours in review queues</div>
-                <div class="stat-sub">{{ ships.queued_devlogs|default:0 }} lapse{{ ships.queued_devlogs|pluralize }} across T1, T2 &amp; T3</div>
+                <div class="stat-sub">{{ ships.queued_devlogs|default:0 }} lapse{{ ships.queued_devlogs|pluralize }}{% for t in ships.queued_hours_by_tier %} &middot; {{ t.label }} {{ t.hours }}h{% endfor %}</div>
             </div>
             <div class="stat-card warn">
                 <div class="stat-value">{{ ships.queued_airtable_hours|default:0 }}h</div>
@@ -403,6 +404,10 @@
         </div>
 
         <div class="chart-grid">
+            {% include "root/_metric_line_chart.html" with anchor="queue-history" title="Review queues over time, T1, T2 &amp; T3 (end of each day, Eastern)" chart=ships.queue_history forecasts=ships.queue_forecasts empty="Nothing has shipped yet" %}
+        </div>
+
+        <div class="chart-grid">
             {% include "root/_metric_chart.html" with title="Live pipeline (waiting now)" rows=ships.pipeline fill_class="lagoon" empty="Nothing in the pipeline" %}
             {% include "root/_metric_chart.html" with title="All ships by status" rows=ships.by_status %}
             {% include "root/_metric_chart.html" with title="Shipped hours by status" rows=ships.hours_by_status fill_class="warn" empty="Nothing shipped yet" %}
@@ -438,15 +443,13 @@
                 <div class="stat-label">Avg T3 pearl multiplier</div>
                 <div class="stat-sub">across {{ reviews.t3_approved }} approval{{ reviews.t3_approved|pluralize }}</div>
             </div>
+            {% for tier in reviews.avg_reviews_to_pass_t3 %}
             <div class="stat-card">
-                {% if reviews.avg_reviews_to_pass_t3 is not None %}
-                <div class="stat-value">{{ reviews.avg_reviews_to_pass_t3 }}</div>
-                {% else %}
-                <div class="stat-value">—</div>
-                {% endif %}
-                <div class="stat-label">Avg reviews to pass T3</div>
+                <div class="stat-value">{{ tier.value|default_if_none:"—" }}</div>
+                <div class="stat-label">Avg {{ tier.label }} reviews to pass T3</div>
                 <div class="stat-sub">across {{ reviews.avg_reviews_to_pass_t3_projects }} finalized project{{ reviews.avg_reviews_to_pass_t3_projects|pluralize }}</div>
             </div>
+            {% endfor %}
         </div>
 
         <div class="chart-grid">
@@ -475,6 +478,9 @@
         </div>
 
         <div class="chart-grid">
+            {% include "root/_metric_line_chart.html" with anchor="baller-reviews-t1" title="T1 reviews per day by ballers (stacked)" chart=reviews.baller_reviews.t1 empty="No baller has written a T1 review yet" %}
+            {% include "root/_metric_line_chart.html" with anchor="baller-reviews-t2" title="T2 reviews per day by ballers (stacked)" chart=reviews.baller_reviews.t2 empty="No baller has written a T2 review yet" %}
+            {% include "root/_metric_line_chart.html" with anchor="baller-reviews-lapse" title="Timelapse reviews per day by ballers (stacked)" chart=reviews.baller_reviews.lapse empty="No baller has written a timelapse review yet" %}
             {% include "root/_metric_chart.html" with title="Reviewers behind on this week's minimum" rows=reviews.behind_on_quota fill_class="warn" wide=True empty="Every reviewer has hit their minimum this week" %}
         </div>
     </section>

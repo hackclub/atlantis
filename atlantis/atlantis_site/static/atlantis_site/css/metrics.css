@@ -209,3 +209,58 @@
 .meter-legend .swatch.good { background: var(--mviz-good); }
 .meter-legend .swatch.bad  { background: var(--mviz-bad); }
 .meter-legend .swatch.warn { background: var(--mviz-warn); }
+
+.line-chart svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    margin-bottom: 10px;
+}
+
+.line-grid {
+    stroke: var(--mviz-track);
+    stroke-width: 1;
+}
+
+.line-axis {
+    font-size: 11px;
+    fill: var(--mviz-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.line-hit {
+    fill: transparent;
+}
+
+.line-hit:hover {
+    fill: var(--mviz-muted);
+    fill-opacity: 0.12;
+}
+
+.line-forecast {
+    margin: -6px 0 8px;
+    font-size: 14px;
+    color: var(--mviz-ink);
+}
+
+.line-forecast-label,
+.line-forecast-detail {
+    color: var(--mviz-muted);
+    font-size: 13px;
+}
+
+.meter-legend .swatch[style] { background: var(--swatch); }
+.meter-legend .swatch.dashed {
+    height: 0;
+    border-top: 2px dashed var(--swatch);
+    background: none;
+}
+
+.line-forecast .swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    margin-right: 6px;
+    background: var(--swatch);
+}

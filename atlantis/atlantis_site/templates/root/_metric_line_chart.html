@@ -1,0 +1,36 @@
+{# line chart drawn server-side. expects: title, anchor, chart (frame/areas/lines/hits/legend, or None), empty; optional forecasts (label/headline/detail/color) #}
+<div class="chart wide line-chart" id="{{ anchor }}">
+    <h4>{{ title }}</h4>
+    {% for f in forecasts %}
+    <p class="line-forecast"><span class="swatch" style="--swatch: {{ f.color }}"></span><span class="line-forecast-label">{{ f.label }}</span> <strong>{{ f.headline }}</strong> <span class="line-forecast-detail">{{ f.detail }}</span></p>
+    {% endfor %}
+    {% if chart %}
+    {% with f=chart.frame %}
+    <svg viewBox="0 0 {{ f.width }} {{ f.height }}" role="img" aria-label="{{ title }}">
+        {% for t in f.y_ticks %}
+        <line class="line-grid" x1="{{ f.left }}" x2="{{ f.plot_right }}" y1="{{ t.y }}" y2="{{ t.y }}"></line>
+        <text class="line-axis" x="{{ f.left|add:-6 }}" y="{{ t.y }}" text-anchor="end" dominant-baseline="middle">{{ t.label }}</text>
+        {% endfor %}
+        {% for t in f.x_ticks %}
+        <text class="line-axis" x="{{ t.x }}" y="{{ f.height|add:-8 }}" text-anchor="middle">{{ t.label }}</text>
+        {% endfor %}
+        {% for a in chart.areas %}
+        <polygon points="{{ a.points }}" fill="{{ a.color }}" fill-opacity="0.22"></polygon>
+        {% endfor %}
+        {% for l in chart.lines %}
+        <polyline points="{{ l.points }}" fill="none" stroke="{{ l.color }}" stroke-width="2" stroke-linejoin="round"{% if l.dashed %} stroke-dasharray="6 5"{% endif %}></polyline>
+        {% endfor %}
+        {% for h in chart.hits %}
+        <rect class="line-hit" x="{{ h.x }}" y="{{ f.top }}" width="{{ f.column }}" height="{{ f.plot_height }}"><title>{{ h.title }}</title></rect>
+        {% endfor %}
+    </svg>
+    {% endwith %}
+    <div class="meter-legend">
+        {% for item in chart.legend %}
+        <span><span class="swatch{% if item.dashed %} dashed{% endif %}" style="--swatch: {{ item.color }}"></span>{{ item.label }}</span>
+        {% endfor %}
+    </div>
+    {% else %}
+    <p class="chart-empty">{{ empty|default:"No data yet." }}</p>
+    {% endif %}
+</div>
