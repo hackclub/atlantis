@@ -478,8 +478,8 @@
         </div>
 
         <div class="chart-grid">
-            {% include "root/_metric_line_chart.html" with anchor="baller-reviews-t1" title="T1 reviews per day by ballers (stacked)" chart=reviews.baller_reviews.t1 empty="No baller has written a T1 review yet" %}
-            {% include "root/_metric_line_chart.html" with anchor="baller-reviews-t2" title="T2 reviews per day by ballers (stacked)" chart=reviews.baller_reviews.t2 empty="No baller has written a T2 review yet" %}
+            {% include "root/_metric_line_chart.html" with anchor="reviewer-reviews-t1" title="T1 reviews per day by reviewer (stacked)" chart=reviews.desk_reviews.t1 reviewer_filter=True empty="Nobody has written a T1 review yet" %}
+            {% include "root/_metric_line_chart.html" with anchor="reviewer-reviews-t2" title="T2 reviews per day by reviewer (stacked)" chart=reviews.desk_reviews.t2 reviewer_filter=True empty="Nobody has written a T2 review yet" %}
             {% include "root/_metric_chart.html" with title="Reviewers behind on this week's minimum" rows=reviews.behind_on_quota fill_class="warn" wide=True empty="Every reviewer has hit their minimum this week" %}
         </div>
     </section>
@@ -614,7 +614,7 @@
             if (!source || !canvas) return;
             const data = JSON.parse(source.textContent);
             const stacked = Boolean(data.stacked);
-            new Chart(canvas, {
+            const chart = new Chart(canvas, {
                 type: 'line',
                 data: {
                     labels: data.labels,
@@ -631,6 +631,7 @@
                         pointHoverRadius: 4,
                         tension: 0,
                         dashed: Boolean(d.dashed),
+                        baller: Boolean(d.baller),
                     })),
                 },
                 options: {
@@ -662,6 +663,14 @@
                         },
                     },
                 },
+            });
+            // All reviewers, ballers only, or everyone else.
+            const filter = box.querySelector('.reviewer-filter');
+            if (filter) filter.addEventListener('change', () => {
+                chart.data.datasets.forEach((d, i) => chart.setDatasetVisibility(
+                    i, filter.value === 'all' || (filter.value === 'ballers') === d.baller,
+                ));
+                chart.update();
             });
         });
     })();

@@ -235,3 +235,7 @@
     margin-right: 6px;
     background: var(--swatch);
 }
+
+.reviewer-filter {
+    margin: -4px 0 10px;
+}

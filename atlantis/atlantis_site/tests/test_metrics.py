@@ -1094,27 +1094,29 @@ class ReviewTrendTests(BaseTestCase):
 		self.assertEqual(t1, sorted(t1))
 		self.assertGreater(t1[-1], 3)
 
-	def test_baller_reviews_are_charted_desk_by_desk(self):
-		big = grant_perms(make_user("big", slack_id="U0BIG"), "baller", "t1_review", "t2_review", "timelapse_review")
-		small = grant_perms(make_user("small", slack_id="U0SMALL"), "baller", "t2_review")
+	def test_reviews_are_charted_desk_by_desk_for_everyone_who_may_review_there(self):
+		big = grant_perms(make_user("big", slack_id="U0BIG"), "baller", "t1_review", "t2_review")
+		small = grant_perms(make_user("small", slack_id="U0SMALL"), "baller")
 		other = grant_perms(make_user("other", slack_id="U0OTHER"), "t1_review")
+		# No review permission any more: not charted.
+		gone = make_user("gone", slack_id="U0GONE")
 		ship = self._ship(datetime(2026, 12, 8, 9, tzinfo=EASTERN))
 		self._t1(ship, datetime(2026, 12, 9, 10, tzinfo=EASTERN), big, approved=True)
 		# Late evening Eastern is already the next day in UTC.
 		self._t1(ship, datetime(2026, 12, 9, 23, 30, tzinfo=EASTERN), big, approved=True)
 		self._t1(ship, datetime(2026, 12, 10, 10, tzinfo=EASTERN), other, approved=True)
+		self._t1(ship, datetime(2026, 12, 10, 11, tzinfo=EASTERN), gone, approved=True)
 		self._t2(ship, datetime(2026, 12, 10, 11, tzinfo=EASTERN), small)
-		# Timelapse reviews aren't charted.
-		lapse = approve_timelapse(make_journal(make_project(self.builder)), reviewer=big)
-		TimelapseReview.objects.filter(pk=lapse.pk).update(reviewed_at=datetime(2026, 12, 8, 12, tzinfo=EASTERN))
 
-		charts = build_metrics(datetime(2026, 12, 10, 18, tzinfo=EASTERN))["reviews"]["baller_reviews"]
+		charts = build_metrics(datetime(2026, 12, 10, 18, tzinfo=EASTERN))["reviews"]["desk_reviews"]
 
-		self.assertEqual(set(charts), {"t1", "t2"})
 		self.assertEqual(charts["t1"]["labels"], ["Dec 9", "Dec 10"])
 		self.assertEqual(
-			{desk: {d["label"]: d["data"] for d in chart["datasets"]} for desk, chart in charts.items()},
-			{"t1": {"big (2)": [2, 0]}, "t2": {"small (1)": [0, 1]}},
+			{desk: {d["label"]: (d["data"], d["baller"]) for d in chart["datasets"]} for desk, chart in charts.items()},
+			{
+				"t1": {"big (2)": ([2, 0], True), "other (1)": ([0, 1], False)},
+				"t2": {"small (1)": ([0, 1], True)},
+			},
 		)
-		# One colour per baller across the desks.
-		self.assertNotEqual(charts["t1"]["datasets"][0]["color"], charts["t2"]["datasets"][0]["color"])
+		# One colour per reviewer across the desks.
+		self.assertNotEqual(charts["t1"]["datasets"][1]["color"], charts["t2"]["datasets"][0]["color"])

@@ -1,10 +1,17 @@
-{# line chart drawn by Chart.js (see metrics.html). expects: title, anchor, chart (labels/datasets, optional stacked; or None), empty; optional forecasts (label/headline/detail/color) #}
+{# line chart drawn by Chart.js (see metrics.html). expects: title, anchor, chart (labels/datasets, optional stacked; or None), empty; optional forecasts (label/headline/detail/color), reviewer_filter #}
 <div class="chart wide line-chart" id="{{ anchor }}">
     <h4>{{ title }}</h4>
     {% for f in forecasts %}
     <p class="line-forecast"><span class="swatch" style="--swatch: {{ f.color }}"></span><span class="line-forecast-label">{{ f.label }}</span> <strong>{{ f.headline }}</strong> <span class="line-forecast-detail">{{ f.detail }}</span></p>
     {% endfor %}
     {% if chart %}
+    {% if reviewer_filter %}
+    <select class="reviewer-filter" aria-label="Which reviewers">
+        <option value="all">All reviewers</option>
+        <option value="ballers">Ballers only</option>
+        <option value="others">Non-ballers only</option>
+    </select>
+    {% endif %}
     <div class="line-canvas"><canvas role="img" aria-label="{{ title }}"></canvas></div>
     {{ chart|json_script }}
     {% else %}

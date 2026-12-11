@@ -34,6 +34,7 @@ from ...models import (
     detect_editor,
 )
 from ... import challenge, weeks
+from .review import T1_DECIDE_PERMS, T2_DECIDE_PERMS
 from ..helpers import (
     add_bars,
     approved_minutes_for_journals,
@@ -679,23 +680,33 @@ def _queue_history(now, today):
     return chart, forecasts
 
 
-# The desks a baller sits at, each charted on its own.
-BALLER_DESKS = [("t1", T1), ("t2", T2)]
+# The review desks charted reviewer by reviewer, with the permissions that let
+# someone review at each (the same lists the desks themselves check).
+REVIEW_DESKS = [("t1", T1, T1_DECIDE_PERMS), ("t2", T2, T2_DECIDE_PERMS)]
 
 
-def _baller_reviews(now, today):
-    """T1 and T2 reviews written each day by everyone who holds the baller
-    role, one stacked chart per desk with a band per baller.
+def _desk_reviews(now, today):
+    """T1 and T2 reviews written each day, one stacked chart per desk with a
+    band per reviewer who may review at that desk and has written one there.
 
-    Each baller keeps one colour across both charts, and the busiest overall
-    sits at the bottom of each. Whoever holds the role now is counted for
-    every review they ever wrote, since the role has no history of its own.
+    Each band says whether its reviewer holds the baller role, so the page can
+    show everyone, ballers only, or everyone else. Each reviewer keeps one
+    colour across both charts, and the busiest overall sits at the bottom of
+    each. Who may review, and who is a baller, is read as it stands now: the
+    roles have no history of their own.
     """
-    ballers = {user_id for user_id, codename in _permission_holders() if codename == "baller"}
-    counts = {key: defaultdict(Counter) for key, _model in BALLER_DESKS}  # desk -> user id -> {day: reviews}
-    for key, model in BALLER_DESKS:
+    codenames_by_user = defaultdict(set)
+    for user_id, codename in _permission_holders():
+        codenames_by_user[user_id].add(codename)
+    ballers = {uid for uid, codenames in codenames_by_user.items() if "baller" in codenames}
+
+    counts = {}  # desk -> user id -> {day: reviews}
+    for key, model, perms in REVIEW_DESKS:
+        allowed = {perm.split(".", 1)[1] for perm in perms}
+        reviewers = [uid for uid, codenames in codenames_by_user.items() if codenames & allowed]
+        counts[key] = defaultdict(Counter)
         for row in (
-            model.objects.filter(reviewer__in=ballers, reviewed_at__lte=now)
+            model.objects.filter(reviewer__in=reviewers, reviewed_at__lte=now)
             .annotate(day=TruncDate("reviewed_at"))
             .values("reviewer", "day").annotate(n=Count("id"))
         ):
@@ -718,7 +729,7 @@ def _baller_reviews(now, today):
     labels = [f"{d:%b} {d.day}" for d in days]
 
     charts = {}
-    for key, _model in BALLER_DESKS:
+    for key, _model, _perms in REVIEW_DESKS:
         by_user = counts[key]
         desk_order = [uid for uid in order if by_user.get(uid)]
         charts[key] = {
@@ -729,6 +740,7 @@ def _baller_reviews(now, today):
                     "label": f"{names[uid]} ({sum(by_user[uid].values())})",
                     "data": [by_user[uid][day] for day in days],
                     "color": colors[uid],
+                    "baller": uid in ballers,
                 }
                 for uid in desk_order
             ],
@@ -1304,7 +1316,7 @@ def build_metrics(now):
         "top_t2": reviewer_leaderboard("t2_reviews"),
         "top_t3": reviewer_leaderboard("t3_reviews"),
         "behind_on_quota": _behind_on_quota(now),
-        "baller_reviews": _baller_reviews(now, today),
+        "desk_reviews": _desk_reviews(now, today),
         "avg_reviews_to_pass_t3": avg_reviews_to_pass_t3,
         "avg_reviews_to_pass_t3_projects": avg_reviews_to_pass_t3_projects,
     }
