@@ -444,9 +444,14 @@
                 <div class="stat-sub">across {{ reviews.t3_approved }} approval{{ reviews.t3_approved|pluralize }}</div>
             </div>
             <div class="stat-card">
-                <div class="stat-value">{{ reviews.baller_share.t1|default:0 }}% / {{ reviews.baller_share.t2|default:0 }}%</div>
-                <div class="stat-label">T1 / T2 reviews by ballers</div>
-                <div class="stat-sub">share of all reviews at each desk</div>
+                <div class="stat-value">{{ reviews.baller_share.t1|default:0 }}%</div>
+                <div class="stat-label">T1 reviews by ballers</div>
+                <div class="stat-sub">share of all T1 reviews</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value">{{ reviews.baller_share.t2|default:0 }}%</div>
+                <div class="stat-label">T2 reviews by ballers</div>
+                <div class="stat-sub">share of all T2 reviews</div>
             </div>
             {% for tier in reviews.avg_reviews_to_pass_t3 %}
             <div class="stat-card">
