@@ -1274,7 +1274,16 @@ def build_metrics(now):
         for index, (_key, name, _status) in enumerate(QUEUE_TIERS)
     ]
 
+    # What share of each desk's reviews were written by whoever holds the
+    # baller role now (the role has no history of its own).
+    ballers = {uid for uid, codename in _permission_holders() if codename == "baller"}
+    baller_share = {
+        "t1": _pct(T1.objects.filter(reviewer__in=ballers).count(), t1_total),
+        "t2": _pct(T2.objects.filter(reviewer__in=ballers).count(), t2_total),
+    }
+
     reviews_stats = {
+        "baller_share": baller_share,
         "t1_total": t1_total,
         "t1_approved": t1_approved,
         "t1_denied": t1_denied,
