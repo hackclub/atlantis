@@ -456,8 +456,9 @@ def _queue_spans(now):
       in one queue;
     - reviews [(when, tier reviewed, tier it moved to or None)]: every review
       decision, None meaning it took the ship out of the queues;
-    - arrivals [when]: every time a ship joined T1 from outside the queues,
-      as a new ship or a resubmission.
+    - arrivals [when]: every resubmission of a ship sent back for changes.
+      New ships aren't counted: the program is over, so the forecast assumes
+      no more are made.
 
     A ship joins T1 when it is made. Each review then moves it the way its
     decision moved the ship: on to the next tier, back to an earlier one, or
@@ -479,7 +480,6 @@ def _queue_spans(now):
     spans, arrivals = [], []
     for ship_id, created_at, status in Ship.objects.filter(created_at__lte=now).values_list("id", "created_at", "status"):
         tier, entered, left, last = "t1", created_at, None, created_at
-        arrivals.append(created_at)
         for at, _reviewed, moves_to in sorted(events[ship_id]):
             if tier is None:
                 tier, entered = "t1", _resubmitted_at(left, at, lapses[ship_id])
@@ -524,7 +524,7 @@ def _end_of_day_counts(spans, days, now):
 
 
 def _queue_rates(reviews, arrivals, now, since):
-    """Each queue's recent pace: new ships into T1 a day, reviews a day at
+    """Each queue's recent pace: resubmissions into T1 a day, reviews a day at
     each tier, and where those reviews sent their ships, as shares.
 
     Taken over the QUEUE_TREND_DAYS before `now`, or since `since` (the first
@@ -596,7 +596,7 @@ def _forecast(index, name, current, projected, rates, today):
     returned = sum(share for dest, share in shares.items() if dest and order.index(dest) <= index)
     detail = f"{current} waiting"
     if key == "t1":
-        detail += f", {rates['new']:.1f} new/day"
+        detail += f", {rates['new']:.1f} resubmitted/day"
     detail += f", {rates['reviewed'][key]:.1f} reviewed/day"
     if shares:
         detail += f" ({passed:.0%} passed, {returned:.0%} sent back"

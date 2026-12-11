@@ -1089,10 +1089,9 @@ class ReviewTrendTests(BaseTestCase):
 		_, stats = self._queue(datetime(2026, 12, 3, 12, tzinfo=EASTERN))
 
 		self.assertEqual(stats["queue_forecasts"][0]["headline"], "not emptying")
-		# New ships keep coming at the recent rate, so the line keeps climbing.
+		# The program is over: no new ships come in, so the line stays flat.
 		t1 = [v for v in stats["queue_history"]["datasets"][1]["data"] if v is not None]
-		self.assertEqual(t1, sorted(t1))
-		self.assertGreater(t1[-1], 3)
+		self.assertEqual(set(t1), {3})
 
 	def test_reviews_are_charted_desk_by_desk_for_everyone_who_may_review_there(self):
 		big = grant_perms(make_user("big", slack_id="U0BIG"), "baller", "t1_review", "t2_review")
