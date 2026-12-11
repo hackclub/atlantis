@@ -1125,5 +1125,10 @@ class ReviewTrendTests(BaseTestCase):
 				"t2": {"small (1)": ([0, 1], True)},
 			},
 		)
+		# big's 2 of 4 T1 reviews; small's 1 of 1 T2.
+		self.assertEqual(
+			build_metrics(datetime(2026, 12, 10, 18, tzinfo=EASTERN))["reviews"]["baller_share"],
+			{"t1": 50.0, "t2": 100.0},
+		)
 		# One colour per reviewer across the desks.
 		self.assertNotEqual(charts["t1"]["datasets"][1]["color"], charts["t2"]["datasets"][0]["color"])
