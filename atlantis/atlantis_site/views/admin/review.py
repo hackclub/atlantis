@@ -20,7 +20,7 @@ from ...models import (
 )
 from ...checklists import T1_CHECKLIST, T3_CHECKLIST, ticked, unticked, unticked_message
 from ...submissions import build_generated_justification, build_override_justification, submit_ship
-from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, find_slack_message, slack_mention, record_audit, get_model_info, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
+from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, find_slack_message, slack_mention, record_audit, get_model_info, printables_files, printables_file_tree, printables_license_terms, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
 from ...challenge import brackets_for, draw_brackets, drawn_from_breakdown, release_brackets
 from .streak import record_decision
 from .queue import (
@@ -339,6 +339,27 @@ def t1_rollback_block(t1):
 
     return None
 
+def printables_listing(ship):
+    """What the review pages show of the ship's Printables model, or None.
+
+    None when nothing is published or Printables can't be reached; the page
+    says which, since a missing listing is itself something to review.
+    """
+    url = ship.project.printablesUrl
+    if not url:
+        return None
+    try:
+        model = get_model_info(url.split('/model/')[1].split('-')[0])
+    except Exception:
+        return None
+    license = model.get("license") or {}
+    return {
+        "makes": model.get("makesCount") or 0,
+        "license": license.get("name") or "",
+        "license_terms": printables_license_terms(license.get("content")),
+        "files": printables_file_tree(printables_files(model)),
+    }
+
 def can_roll_back(user):
     return any(user.has_perm(perm) for perm in ROLLBACK_PERMS)
 
@@ -385,10 +406,8 @@ def review_project(request, ship_id):
         return redirect("review_dash")
     journals = annotate_recordings(ship.project.journals.order_by('-id'))
     timeline = build_journal_timeline(journals, ship.project.ships.all())
-    try:
-        hasMake = bool(get_model_info(ship.project.printablesUrl.split('/model/')[1].split('-')[0])["makesCount"])
-    except:
-        hasMake = False
+    printables = printables_listing(ship)
+    hasMake = bool(printables and printables["makes"])
 
     owner = owner_snapshot(ship.project.owner)
     subject = ship_snapshot(ship)
@@ -398,6 +417,7 @@ def review_project(request, ship_id):
         "timeline": timeline,
         "review_history": build_review_history(ship),
         "hasMake": hasMake,
+        "printables": printables,
         "owner": owner,
         "logged_time": approved_minutes_for_journals(ship.project.journals.all()),
         "subject": subject,
@@ -714,6 +734,7 @@ def ysws_review_project(request, ship_id):
         "siblings": sibling_reviews(ship),
         "journal_stats": journal_stats(journals),
         "preflight": preflight_checks(ship, subject, owner),
+        "printables": printables_listing(ship),
         "can_lock": has_any_perm(request.user, LOCK_PERMS),
         "can_flag": has_any_perm(request.user, FLAG_PERMS),
         "flag_reason_max": FLAG_REASON_MAX_LENGTH,
@@ -1012,6 +1033,7 @@ def fraud_review_project(request, ship_id):
         "siblings": sibling_reviews(ship),
         "journal_stats": journal_stats(journals),
         "preflight": preflight_checks(ship, subject, owner),
+        "printables": printables_listing(ship),
         "can_lock": has_any_perm(request.user, LOCK_PERMS),
         "can_flag": has_any_perm(request.user, FLAG_PERMS),
         "flag_reason_max": FLAG_REASON_MAX_LENGTH,

@@ -932,6 +932,51 @@ class FraudReviewProjectTests(BaseTestCase):
 		self.assertEqual(response.context["total_time"], 0)
 
 
+class PrintablesListingTests(BaseTestCase):
+	"""Every review tier shows the listing's license and files."""
+
+	def test_each_tier_shows_license_and_files(self):
+		reviewer = grant_perms(make_user("rev"), "t1_review", "t2_review", "t3_review")
+		self.client.force_login(reviewer)
+		project = make_project(make_user("author"), shippable=True)
+		for mock in self.model_info_mocks:
+			mock.return_value = {
+				"id": "12345", "slug": "cool-thing", "makesCount": 0,
+				"license": {"id": "7", "name": "Creative Commons — Public Domain", "content": (
+					'<div><span>✖ </span> | Sharing without <b>ATTRIBUTION</b></div>'
+				)},
+				"stls": [{"id": "7819259", "name": "bracket.step", "folder": "Parts"}],
+				"gcodes": [], "slas": [], "otherFiles": [],
+			}
+		pages = (
+			("review_project", Ship.ShipStatus.T1_QUEUE),
+			("ysws_review_project", Ship.ShipStatus.T2_QUEUE),
+			("fraud_review_project", Ship.ShipStatus.T3_QUEUE),
+		)
+		for name, status in pages:
+			with self.subTest(name):
+				ship = make_ship(project, status=status, journal_minutes=(60,))
+				response = self.client.get(reverse(name, args=[ship.id]))
+				self.assertContains(response, "Creative Commons — Public Domain")
+				self.assertContains(response, "Sharing without ATTRIBUTION")
+				self.assertContains(response, '<span class="rv-file-folder-name">Parts</span>')
+				self.assertContains(response, "bracket.step")
+				self.assertContains(
+					response,
+					'href="https://www.printables.com/model/12345-cool-thing/files#preview.file.u0bgT"',
+				)
+
+	def test_unreachable_printables_says_so(self):
+		reviewer = grant_perms(make_user("rev"), "t2_review")
+		self.client.force_login(reviewer)
+		ship = make_ship(make_project(make_user("author"), shippable=True),
+			status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(60,))
+		for mock in self.model_info_mocks:
+			mock.side_effect = ValueError("down")
+		response = self.client.get(reverse("ysws_review_project", args=[ship.id]))
+		self.assertContains(response, "Couldn't reach Printables for the license and files")
+
+
 class PayoutScopeTests(BaseTestCase):
 	"""Which journals a ship's payout covers.
 
