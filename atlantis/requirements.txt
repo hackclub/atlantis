@@ -24,6 +24,7 @@ requests==2.34.2
 s3transfer==0.19.0
 six==1.17.0
 slack_sdk==3.42.0
+sqids==0.5.2
 sqlparse==0.6.0
 urllib3==2.8.0
 whitenoise==6.12.0

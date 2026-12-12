@@ -656,6 +656,75 @@ class SlackDmTests(TestCase):
 		self.assertFalse(send_slack_dm("hello", "U123"))
 
 
+class PrintablesFilesTests(TestCase):
+	def test_lists_every_file_with_its_preview_link(self):
+		# The shape Printables answers with: files grouped by kind, a folder's
+		# contents in the same lists with the folder named, "" or null at the top.
+		model = {
+			"id": "1871222",
+			"slug": "waste-bin",
+			"stls": [
+				{"id": "7819260", "name": "waste bin - top.step", "folder": "CAD"},
+				{"id": "7819259", "name": "waste bin - top.stl", "folder": ""},
+			],
+			"gcodes": [{"id": "8204771", "name": "base.gcode", "folder": None}],
+			"slas": [],
+			"otherFiles": [{"id": "8197062", "name": "README", "folder": "docs"}],
+		}
+		files = helpers.printables_files(model)
+		self.assertEqual(
+			[(f["folder"], f["name"], f["type"]) for f in files],
+			[
+				("", "base.gcode", "GCODE"),
+				("", "waste bin - top.stl", "STL"),
+				("CAD", "waste bin - top.step", "STEP"),
+				("docs", "README", ""),
+			],
+		)
+		# The link Printables itself gives file 7819259.
+		self.assertEqual(
+			files[1]["url"],
+			"https://www.printables.com/model/1871222-waste-bin/files#preview.file.u0bgT",
+		)
+
+
+class PrintablesFileTreeTests(TestCase):
+	def test_groups_files_into_folders_with_counts(self):
+		files = [
+			{"name": "a.stl", "folder": ""},
+			{"name": "b.step", "folder": "CAD"},
+			{"name": "c.stl", "folder": "CAD/old"},
+			{"name": "d.3mf", "folder": "Prints"},
+		]
+		tree = helpers.printables_file_tree(files)
+		self.assertEqual(tree["count"], 4)
+		self.assertEqual([f["name"] for f in tree["files"]], ["a.stl"])
+		cad, prints = tree["folders"]
+		self.assertEqual((cad["name"], cad["count"], prints["name"], prints["count"]), ("CAD", 2, "Prints", 1))
+		self.assertEqual([f["name"] for f in cad["files"]], ["b.step"])
+		self.assertEqual([(f["name"], [x["name"] for x in f["files"]]) for f in cad["folders"]], [("old", ["c.stl"])])
+
+
+class PrintablesLicenseTermsTests(TestCase):
+	def test_reads_the_ticks_and_crosses_from_the_license_html(self):
+		# Printables' own content for CC BY-NC, trimmed: a mix of marks.
+		content = (
+			'<hr>\r\n'
+			'<div><span style="color:#cb2c2c; font-weight:bold;">✖ </span> | Sharing without ATTRIBUTION  </div>\r\n'
+			'<div><span style="color:#5daf0b; font-weight:bold;">✔ </span> | Remix Culture allowed  </div>\r\n'
+			'<div><span style="color:#cb2c2c; font-weight:bold;">✖ </span> | Non-commercial Use (only for personal use)  </div>\r\n'
+			# The GPL's note, which comes without a span.
+			'&nbspℹ&nbsp&nbsp| Share under the same license  </div>'
+		)
+		self.assertEqual(helpers.printables_license_terms(content), [
+			{"mark": "no", "text": "Sharing without ATTRIBUTION"},
+			{"mark": "yes", "text": "Remix Culture allowed"},
+			{"mark": "no", "text": "Non-commercial Use (only for personal use)"},
+			{"mark": "info", "text": "Share under the same license"},
+		])
+		self.assertEqual(helpers.printables_license_terms(None), [])
+
+
 class GetModelInfoTests(TestCase):
 	@patch("atlantis_site.views.helpers.requests.post")
 	def test_returns_print_payload(self, mock_post):

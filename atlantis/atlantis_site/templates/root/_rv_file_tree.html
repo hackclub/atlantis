@@ -1,0 +1,22 @@
+{% comment %}
+One level of the Printables file tree: its folders, each a <details> that
+includes this template again for what's inside, then its own files.
+{% endcomment %}
+<ul class="rv-file-tree">
+    {% for folder in node.folders %}
+        <li>
+            <details open>
+                <summary><span class="rv-file-folder-name">{{ folder.name }}</span> <span class="rv-file-count">{{ folder.count }}</span></summary>
+                {% include "root/_rv_file_tree.html" with node=folder %}
+            </details>
+        </li>
+    {% endfor %}
+    {% for file in node.files %}
+        <li>
+            <a href="{{ file.url }}" target="_blank" rel="noreferrer noopener">
+                <span class="rv-chip rv-chip-quiet">{{ file.type|default:"FILE" }}</span>
+                <span class="rv-file-name">{{ file.name }}</span>
+            </a>
+        </li>
+    {% endfor %}
+</ul>

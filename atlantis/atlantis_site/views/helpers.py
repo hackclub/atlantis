@@ -33,11 +33,14 @@ from requests.adapters import HTTPAdapter
 from PIL import Image
 
 import os
+import html
+import re
 import uuid
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 import requests
+from sqids import Sqids
 import socket
 import ipaddress
 
@@ -839,9 +842,9 @@ def is_valid_stl_url(url):
     except Exception:
         return False
 
-# How long a Printables answer is reused. The only thing read off it is the
-# makes count, which nobody needs to the minute, and without this every load
-# of a project page or a T1 review waited on a round trip to Printables.
+# How long a Printables answer is reused. Nothing read off it (the makes count,
+# the license, the file list) is needed to the minute, and without this every
+# load of a project page or a review waited on a round trip to Printables.
 MODEL_INFO_TTL = 15 * 60
 # How long a failed lookup is remembered, so a Printables outage costs one
 # timeout a minute per model rather than one on every page view.
@@ -880,7 +883,12 @@ def _fetch_model_info(model_id: str) -> dict:
         id
         name
         disallowRemixing
+        content
         }
+        stls { id name folder }
+        gcodes { id name folder }
+        slas { id name folder }
+        otherFiles { id name folder }
     }
     }
     """
@@ -907,6 +915,79 @@ def _fetch_model_info(model_id: str) -> dict:
         raise ValueError(f"GraphQL API errors: {data['errors']}")
     
     return data["data"]["print"]
+
+# Printables sorts a model's files into these four lists by kind, and a file in
+# a folder sits in the same list as the rest, with its folder's name set.
+PRINTABLES_FILE_LISTS = ("stls", "gcodes", "slas", "otherFiles")
+# The token in a file's preview link (#preview.file.u0bgT) is its ID encoded
+# with Sqids' default alphabet, the way the Printables site builds it.
+_printables_file_ids = Sqids()
+
+
+def printables_files(model: dict) -> list:
+    """Every file on a Printables model, folder contents included, top level first.
+
+    Each is a dict of name, folder ("" at the top level), type (the extension,
+    such as STEP or STL) and url, which opens that file's preview on Printables.
+    """
+    found = [file for kind in PRINTABLES_FILE_LISTS for file in model.get(kind) or []]
+    if not found:
+        return []
+    listing = f"https://www.printables.com/model/{model['id']}-{model.get('slug') or 'model'}/files"
+    files = []
+    for file in found:
+        name = file["name"]
+        files.append({
+            "name": name,
+            "folder": file.get("folder") or "",
+            "type": name.rsplit(".", 1)[1].upper() if "." in name else "",
+            "url": f"{listing}#preview.file.{_printables_file_ids.encode([int(file['id'])])}",
+        })
+    files.sort(key=lambda file: (file["folder"].lower(), file["name"].lower()))
+    return files
+
+
+def printables_file_tree(files: list) -> dict:
+    """printables_files arranged as folders of files, for a collapsible tree.
+
+    A node is {"folders", "files", "count"}; a folder adds its "name", and
+    "count" is every file under it. A "/" in a folder name nests it.
+    """
+    root = {"folders": {}, "files": [], "count": 0}
+    for file in files:
+        node = root
+        node["count"] += 1
+        for part in filter(None, (part.strip() for part in file["folder"].split("/"))):
+            node = node["folders"].setdefault(part, {"name": part, "folders": {}, "files": [], "count": 0})
+            node["count"] += 1
+        node["files"].append(file)
+
+    def settle(node):
+        node["folders"] = [settle(child) for _, child in sorted(node["folders"].items(), key=lambda item: item[0].lower())]
+        return node
+
+    return settle(root)
+
+
+# Printables has no fields for what a license allows; its summary is only in
+# the license's HTML, one line per term: a ✔, ✖ or ℹ (in a coloured span, or
+# bare between &nbsp;s for ℹ), then "|" and the term.
+_LICENSE_TERM = re.compile(r"([✔✖ℹ])(?:\s|&nbsp;?|</span>)*\|([^\n]*)")
+_LICENSE_MARKS = {"✔": "yes", "✖": "no", "ℹ": "info"}
+
+
+def printables_license_terms(content: str) -> list:
+    """The ✔/✖/ℹ summary of a Printables license, as dicts of mark and text.
+
+    mark is "yes", "no" or "info" (a note such as "Share under the same license").
+    """
+    terms = []
+    for match in _LICENSE_TERM.finditer(content or ""):
+        text = " ".join(html.unescape(re.sub(r"<[^>]+>", "", match.group(2))).split())
+        if text:
+            terms.append({"mark": _LICENSE_MARKS[match.group(1)], "text": text})
+    return terms
+
 
 def send_slack_message(content, channel):
     """Post to a channel or DM. Returns the post's ts, or "" if Slack refused it.

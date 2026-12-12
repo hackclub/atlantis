@@ -122,6 +122,9 @@
             <p class="rv-band-label">Printables</p>
             {% if ship.project.printablesUrl %}
                 <a class="rv-band-link" href="{{ ship.project.printablesUrl }}" target="_blank" rel="noreferrer noopener">{{ ship.project.printablesUrl }}</a>
+                {% if not printables %}
+                    <span class="rv-band-sub is-no">Couldn't reach Printables for the license and files</span>
+                {% endif %}
             {% else %}
                 <span class="rv-band-link is-no">nothing published</span>
             {% endif %}
@@ -135,6 +138,39 @@
             {% endif %}
         </div>
     </div>
+
+    {% if printables %}
+        {% comment %}
+        The listing's license beside its files. Every file links to its preview
+        on Printables, and every folder folds, so a reviewer can see what was
+        published (and whether there's a STEP beside the STL) at a glance.
+        {% endcomment %}
+        <div class="rv-band rv-band-links rv-band-printables">
+            <div>
+                <p class="rv-band-label">License</p>
+                <span class="rv-band-text">{{ printables.license|default:"none given" }}</span>
+                {% if printables.license_terms %}
+                    <ul class="rv-license-terms">
+                        {% for term in printables.license_terms %}
+                            <li class="is-{{ term.mark }}">
+                                <span aria-label="{% if term.mark == 'yes' %}allowed{% elif term.mark == 'no' %}not allowed{% else %}note{% endif %}">{% if term.mark == 'yes' %}&#10004;{% elif term.mark == 'no' %}&#10006;{% else %}&#8505;{% endif %}</span>{{ term.text }}
+                            </li>
+                        {% endfor %}
+                    </ul>
+                {% endif %}
+            </div>
+            <div>
+                <p class="rv-band-label">Printables files ({{ printables.files.count }})</p>
+                {% if printables.files.count %}
+                    <div class="rv-files">
+                        {% include "root/_rv_file_tree.html" with node=printables.files %}
+                    </div>
+                {% else %}
+                    <span class="rv-band-link is-no">no files on the listing</span>
+                {% endif %}
+            </div>
+        </div>
+    {% endif %}
 
     <div class="rv-band rv-band-siblings">
         <span class="rv-band-label">Reviews</span>

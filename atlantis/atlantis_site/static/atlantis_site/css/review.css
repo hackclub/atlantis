@@ -597,6 +597,117 @@
 
 .root-page .rv-band-link:hover { text-decoration: underline; }
 .root-page .rv-band-link.is-no { color: var(--oc-bad); }
+.root-page .rv-band-links .rv-band-sub { display: block; }
+.root-page .rv-band-sub.is-no { color: var(--oc-bad) !important; }
+
+/* Printables' own summary of the license: small and muted, each term behind
+   a red cross, a green tick or a grey info mark. */
+.root-page .rv-license-terms {
+    margin: 2px 0 0;
+    padding: 0;
+    list-style: none;
+    font-size: 11px;
+    line-height: 1.55;
+    color: var(--oc-ink-3);
+}
+
+.root-page .rv-license-terms li {
+    display: flex;
+    gap: 6px;
+}
+
+.root-page .rv-license-terms span {
+    flex: none;
+    width: 10px;
+    text-align: center;
+    font-weight: 700;
+}
+
+.root-page .rv-license-terms .is-yes span { color: var(--oc-good); }
+.root-page .rv-license-terms .is-no span { color: var(--oc-bad); }
+.root-page .rv-license-terms .is-info span { color: var(--oc-ink-3); }
+
+.root-page .rv-band-text {
+    display: block;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--oc-ink);
+}
+
+/* The listing's files as a folder tree, scrolling past about a dozen rows so
+   a model with a hundred parts doesn't push the record off the screen. */
+.root-page .rv-band-printables { align-items: stretch; }
+
+.root-page .rv-files {
+    max-height: 240px;
+    overflow-y: auto;
+    padding-right: 4px;
+}
+
+.root-page .rv-file-tree {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.root-page .rv-file-tree .rv-file-tree {
+    margin-left: 6px;
+    padding-left: 10px;
+    border-left: 1px solid var(--oc-line);
+}
+
+.root-page .rv-file-tree summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--oc-ink-2);
+    cursor: pointer;
+    list-style: none;
+}
+
+.root-page .rv-file-tree summary::-webkit-details-marker { display: none; }
+
+.root-page .rv-file-tree summary::before {
+    content: "\25B8";
+    width: 10px;
+    color: var(--oc-ink-3);
+    transition: transform 0.12s;
+}
+
+.root-page .rv-file-tree details[open] > summary::before { transform: rotate(90deg); }
+.root-page .rv-file-folder-name { font-weight: 600; }
+.root-page .rv-file-count { color: var(--oc-ink-3); font-size: 11px; }
+
+.root-page .rv-file-tree a {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--oc-tide-2);
+    text-decoration: none;
+    min-width: 0;
+}
+
+.root-page .rv-file-tree a:hover .rv-file-name { text-decoration: underline; }
+
+.root-page .rv-file-tree .rv-chip {
+    flex: none;
+    min-width: 44px;
+    padding: 0 6px;
+    font-size: 10.5px;
+    text-align: center;
+}
+
+.root-page .rv-file-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
 
 /* Where the ship stands at every other tier. The first question a reviewer
    asks, answered before they scroll the history for it. */
