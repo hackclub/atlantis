@@ -1,0 +1,31 @@
+{% comment %}
+The Airtable screenshot picker on the T2 and T3 forms, which need
+enctype="multipart/form-data". Only what goes to Airtable on approval. The
+book cover, and everything else on the site, keeps the shipper's own
+screenshot. default_url is what's sent when the reviewer leaves it alone,
+default_note says what that is, and reset_label is the button going back to it.
+{% endcomment %}
+<div class="rv-field" data-airtable-shot>
+    <span class="rv-field-label">Airtable screenshot <em>(not shown to user)</em></span>
+    <div class="rv-airtable-shot">
+        {% comment %}
+        Two thumbnails rather than one that's rewritten: the default is never
+        touched, so going back to it is just showing it again.
+        {% endcomment %}
+        <a class="rv-shot" href="{{ default_url }}" target="_blank" rel="noreferrer noopener"
+           data-airtable-shot-default {% if not default_url %}hidden{% endif %}>
+            <img src="{{ default_url }}" alt="Screenshot sent to Airtable">
+        </a>
+        <a class="rv-shot" target="_blank" rel="noreferrer noopener" data-airtable-shot-custom hidden>
+            <img alt="Screenshot sent to Airtable">
+        </a>
+        <div class="rv-airtable-shot-inputs">
+            <p class="rv-form-note" data-airtable-shot-note>{{ default_note }}</p>
+            <input type="file" name="airtable_screenshot_file" accept="image/png,image/jpeg,image/gif,image/webp"
+                   aria-label="Upload a screenshot for Airtable" data-airtable-shot-file>
+            <input type="url" name="airtable_screenshot_url" maxlength="2048" placeholder="or paste an image URL"
+                   aria-label="Image URL for Airtable" data-airtable-shot-url>
+            <button type="button" class="rv-btn" data-airtable-shot-reset hidden>{{ reset_label }}</button>
+        </div>
+    </div>
+</div>
