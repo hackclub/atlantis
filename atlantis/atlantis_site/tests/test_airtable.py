@@ -355,6 +355,12 @@ class BuildFieldsTests(BaseTestCase):
 		self.project.refresh_from_db()
 		self.assertIn("screenshot.png", self.project.image_url)
 
+	def test_the_t3_reviewers_screenshot_replaces_the_t2_reviewers(self):
+		self.ship.t2_reviews.update(airtable_screenshot="https://example.com/t2.png")
+		self.ship.t3_reviews.update(airtable_screenshot="https://example.com/t3.png")
+		[attachment] = self._build()[FIELDS["screenshot"]]
+		self.assertEqual(attachment["url"], "https://example.com/t3.png")
+
 	def test_an_uploaded_t2_screenshot_becomes_a_url(self):
 		self.ship.t2_reviews.update(airtable_screenshot="images/better.png")
 		[attachment] = self._build()[FIELDS["screenshot"]]

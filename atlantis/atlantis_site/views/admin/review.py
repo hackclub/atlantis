@@ -278,7 +278,7 @@ def submit_finalized_ship(ship_id):
     submit_ship(Ship.objects.get(pk=ship_id))
 
 def airtable_screenshot_choice(request):
-    """(file, extension, url, error) for the T2 form's Airtable screenshot.
+    """(file, extension, url, error) for the T2 and T3 forms' Airtable screenshot.
 
     At most one of the file and the url comes back; neither means the
     project's own screenshot goes to Airtable. The file isn't stored here, so
@@ -998,6 +998,10 @@ def fraud_review_project(request, ship_id):
     deductions = latest_t2.deductions if latest_t2 else 0
     total_time = max(logged_time - deductions, 0)
     base_layers, payout_lines, _drawn = ship_payout(ship, total_time)
+    approving_t3 = (
+        ship.t3_reviews.filter(decision=T3.Decision.APPROVE).order_by('-id').first()
+        if ship.status == Ship.ShipStatus.FINALIZED else None
+    )
 
     owner = owner_snapshot(ship.project.owner)
     subject = ship_snapshot(ship)
@@ -1019,6 +1023,8 @@ def fraud_review_project(request, ship_id):
         "multiplier_default": PAYOUT_MULTIPLIER_DEFAULT,
         # The screenshot the T2 reviewer picked for Airtable, if they did.
         "custom_airtable_screenshot": media_url(latest_t2.airtable_screenshot) if latest_t2 else "",
+        # And the one the approving T3 reviewer sent instead, once approved.
+        "t3_airtable_screenshot": media_url(approving_t3.airtable_screenshot) if approving_t3 else "",
         # Airtable's override-hours justification: the T2 reviewer's words,
         # then every Lookout on the ship with the ranges cut from it and why.
         # Nothing else shows a T3 reviewer the timelapse review in full.
@@ -1083,6 +1089,14 @@ def t3_decision(request, ship_id):
     if multiplier_error:
         messages.error(request, multiplier_error)
         return redirect("fraud_review_project", ship_id=ship_id)
+
+    # As on T2: only an approval goes on to Airtable, so a return ignores it.
+    screenshot_file, screenshot_ext, screenshot_url = None, None, ""
+    if decision == T3.Decision.APPROVE:
+        screenshot_file, screenshot_ext, screenshot_url, error = airtable_screenshot_choice(request)
+        if error:
+            messages.error(request, error)
+            return redirect("fraud_review_project", ship_id=ship_id)
 
     with transaction.atomic():
         ship = get_object_or_404(Ship.objects.select_for_update(), id=ship_id)
@@ -1158,6 +1172,13 @@ def t3_decision(request, ship_id):
 
         ship.save()
 
+        # Stored as T2 stores it.
+        airtable_screenshot = screenshot_url
+        if screenshot_file:
+            airtable_screenshot = default_storage.save(
+                random_storage_key("images", screenshot_ext), screenshot_file
+            )
+
         t3 = T3.objects.create(
             ship=ship,
             reviewer=reviewer,
@@ -1169,6 +1190,7 @@ def t3_decision(request, ship_id):
             payout_layers=payout_layers,
             # Only an approval sends anything, so a return keeps none.
             justification=justification if decision == T3.Decision.APPROVE else "",
+            airtable_screenshot=airtable_screenshot,
         )
 
         # The pending row goes in with the finalization, so a finalized ship
@@ -1212,6 +1234,7 @@ def t3_decision(request, ship_id):
         # review wrote. The text itself is on the T3 row.
         "justification_edited": bool(t3.justification)
             and t3.justification != build_generated_justification(ship),
+        "custom_airtable_screenshot": bool(t3.airtable_screenshot),
         # Only that it was sent for: the send finishes after this is written,
         # and its outcome (record id, error, attempts) lives on the ship's
         # AirtableSubmission row.
@@ -1340,6 +1363,7 @@ def t3_undo(request, t3_id):
             "payout_layers": pearls,
             "internal_notes": t3.internal_notes,
             "justification": t3.justification,
+            "airtable_screenshot": t3.airtable_screenshot,
             "brackets_released": {str(week): minutes for week, minutes in drawn.items()},
             "balance_before": balance_before,
             "balance_after": profile.layers,

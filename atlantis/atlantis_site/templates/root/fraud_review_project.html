@@ -90,7 +90,13 @@
             {% else %}
                 <p class="rv-airtable-state">Not submitted yet. This is the generated text; what's sent is the copy you edit under Submit Review.</p>
             {% endif %}
-            {% if custom_airtable_screenshot %}
+            {% if t3_airtable_screenshot %}
+                <p class="rv-airtable-state">
+                    <strong>Screenshot:</strong> the T3 reviewer chose a
+                    <a href="{{ t3_airtable_screenshot }}" target="_blank" rel="noreferrer noopener">different one</a>
+                    for Airtable.
+                </p>
+            {% elif custom_airtable_screenshot %}
                 <p class="rv-airtable-state">
                     <strong>Screenshot:</strong> the T2 reviewer chose a
                     <a href="{{ custom_airtable_screenshot }}" target="_blank" rel="noreferrer noopener">different one</a>
@@ -109,7 +115,7 @@
 {% endblock %}
 
 {% block decision %}
-<form class="rv-form" method="POST"
+<form class="rv-form" method="POST" enctype="multipart/form-data"
       action="{% url 't3_decision' ship.id %}{% if session_query %}?{{ session_query }}{% endif %}">
     {% csrf_token %}
     <h2 class="rv-form-title">Submit review</h2>
@@ -222,6 +228,16 @@
             {% endfor %}
         </ul>
     </fieldset>
+
+    {% comment %}
+    Starts from what T2 picked for Airtable, or the project's own when they
+    left it alone; a choice here replaces either.
+    {% endcomment %}
+    {% if custom_airtable_screenshot %}
+        {% include "root/_rv_airtable_shot.html" with default_url=custom_airtable_screenshot default_note="Defaults to the screenshot the T2 reviewer chose." reset_label="Use T2's" %}
+    {% else %}
+        {% include "root/_rv_airtable_shot.html" with default_url=ship.project.image_display_url default_note="Defaults to the project screenshot." reset_label="Use the project's" %}
+    {% endif %}
 
     <div class="rv-verdicts rv-verdicts-three">
         <button type="submit" name="decision" value="A" class="rv-verdict rv-verdict-good"

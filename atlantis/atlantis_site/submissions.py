@@ -78,10 +78,15 @@ def latest_t2(ship):
 
 
 def airtable_screenshot(ship):
-	"""The screenshot HQ gets: the one the latest T2 reviewer chose for
-	Airtable, or the project's own when they left it alone."""
+	"""The screenshot HQ gets: the one the approving T3 reviewer chose for
+	Airtable, else the latest T2 reviewer's, else the project's own."""
+	t3 = approving_t3(ship)
 	t2 = latest_t2(ship)
-	return (t2.airtable_screenshot if t2 else "") or ship.project.image_url
+	return (
+		(t3.airtable_screenshot if t3 else "")
+		or (t2.airtable_screenshot if t2 else "")
+		or ship.project.image_url
+	)
 
 
 def approving_t3(ship):

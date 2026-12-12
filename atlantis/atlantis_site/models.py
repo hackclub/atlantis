@@ -593,6 +593,9 @@ class T3(models.Model):
 	# Airtable in place of the generated one. Blank on returns, and on approvals
 	# from before it could be edited, which still send the generated text.
 	justification = models.TextField(blank=True)
+	# As T2.airtable_screenshot, and it wins over the T2 reviewer's choice.
+	# Blank sends T2's, or the project's when T2 left it alone.
+	airtable_screenshot = models.CharField(max_length=2048, blank=True, default="")
 
 class AirtableSubmission(models.Model):
 	"""The one Airtable record a finalized ship gets, and how it went.

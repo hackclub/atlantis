@@ -893,6 +893,34 @@ class T3DecisionTests(BaseTestCase):
 		self._decide()
 		self.slack_dm_mocks["review"].assert_called_once()
 
+	def test_an_uploaded_airtable_screenshot_is_stored_on_the_review_only(self):
+		original = self.project.image_url
+		self._decide(airtable_screenshot_file=image_upload("cover.png"))
+		stored = T3.objects.get().airtable_screenshot
+		self.assertTrue(stored.startswith("images/"))
+		self.assertTrue(stored.endswith(".png"))
+		self.project.refresh_from_db()
+		self.assertEqual(self.project.image_url, original)
+		self.assertTrue(AuditLog.objects.get(action="t3_decision").metadata["custom_airtable_screenshot"])
+
+	def test_a_pasted_airtable_screenshot_link_is_stored(self):
+		with patch.object(review_views, "is_valid_image_url", return_value=True):
+			self._decide(airtable_screenshot_url="https://example.com/shot.png")
+		self.assertEqual(T3.objects.get().airtable_screenshot, "https://example.com/shot.png")
+
+	def test_a_bad_airtable_screenshot_bounces_without_finalizing(self):
+		with patch.object(review_views, "is_valid_image_url", return_value=False):
+			response = self._decide(airtable_screenshot_url="https://example.com/page")
+		self.assertFalse(T3.objects.exists())
+		self.ship.refresh_from_db()
+		self.assertEqual(self.ship.status, Ship.ShipStatus.T3_QUEUE)
+		self.assertEqual(self._author_layers(), 10)
+		self.assertIn("reachable image URL", " ".join(message_texts(response)))
+
+	def test_a_screenshot_is_ignored_when_returning(self):
+		self._decide(decision=T3.Decision.RETURN_T2, airtable_screenshot_file=image_upload())
+		self.assertEqual(T3.objects.get().airtable_screenshot, "")
+
 
 class FraudReviewProjectTests(BaseTestCase):
 	def setUp(self):
@@ -930,6 +958,23 @@ class FraudReviewProjectTests(BaseTestCase):
 		)
 		response = self.client.get(reverse("fraud_review_project", args=[ship.id]))
 		self.assertEqual(response.context["total_time"], 0)
+
+	def test_the_screenshot_picker_starts_from_the_t2_choice(self):
+		ship = make_ship(self.project, status=Ship.ShipStatus.T3_QUEUE, journal_minutes=(30,))
+		response = self.client.get(reverse("fraud_review_project", args=[ship.id]))
+		self.assertContains(response, 'enctype="multipart/form-data"')
+		self.assertContains(response, 'name="airtable_screenshot_file"')
+		self.assertContains(response, 'name="airtable_screenshot_url"')
+		self.assertContains(response, "Defaults to the project screenshot.")
+
+		T2.objects.create(
+			ship=ship, reviewer=self.reviewer, decision=T2.Decision.APPROVE,
+			deductions=0, feedback="", justification="",
+			airtable_screenshot="https://example.com/t2.png",
+		)
+		response = self.client.get(reverse("fraud_review_project", args=[ship.id]))
+		self.assertContains(response, 'src="https://example.com/t2.png"')
+		self.assertContains(response, "Defaults to the screenshot the T2 reviewer chose.")
 
 
 class PrintablesListingTests(BaseTestCase):
