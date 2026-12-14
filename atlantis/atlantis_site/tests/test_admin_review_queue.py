@@ -1129,6 +1129,78 @@ class AllReviewsTableTests(BaseTestCase):
 		self.assertEqual(len(response.context["all_reviews"]), 5)
 
 
+class T3MultiplierSortTests(BaseTestCase):
+	"""The T3 desk's decided table, ordered by the pearl multiplier."""
+
+	def setUp(self):
+		super().setUp()
+		cache.clear()
+		self.reviewer = grant_perms(make_user("rev"), "t3_review")
+		self.client.force_login(self.reviewer)
+		author = make_user("author")
+
+		def decide(multiplier, decision=T3.Decision.APPROVE):
+			ship = make_ship(make_project(author, shippable=True))
+			return T3.objects.create(
+				ship=ship, reviewer=self.reviewer, decision=decision,
+				payout_time=60, airtable_time=60, payout_multiplier=multiplier,
+			)
+
+		self.mid = decide("1.5")
+		self.low = decide("0.5")
+		self.high = decide("2.5")
+		# Same multiplier as mid but newer, so it goes ahead of mid either way.
+		self.mid_newer = decide("1.5")
+		# A return pays nothing, so its multiplier must not put it on top.
+		self.returned = decide("3.0", T3.Decision.RETURN_T2)
+
+	def _ids(self, **params):
+		response = self.client.get(reverse("fraud_review_dash"), params)
+		return response, [row["id"] for row in response.context["all_reviews"]]
+
+	def test_highest_first_shows_approvals_only(self):
+		_, ids = self._ids(reviews_sort="multiplier")
+		self.assertEqual(ids, [self.high.id, self.mid_newer.id, self.mid.id, self.low.id])
+
+	def test_the_reverse_is_lowest_first(self):
+		_, ids = self._ids(reviews_sort="multiplier_asc")
+		self.assertEqual(ids, [self.low.id, self.mid_newer.id, self.mid.id, self.high.id])
+
+	def test_no_sort_or_junk_keeps_every_decision_newest_first(self):
+		for params in ({}, {"reviews_sort": "nonsense"}):
+			response, ids = self._ids(**params)
+			self.assertEqual(ids, [
+				self.returned.id, self.mid_newer.id, self.high.id, self.low.id, self.mid.id,
+			])
+			self.assertEqual(response.context["reviews_sort"], "")
+
+	def test_the_header_steps_highest_lowest_then_back(self):
+		steps = {"": "reviews_sort=multiplier", "multiplier": "reviews_sort=multiplier_asc"}
+		for current, expected in steps.items():
+			href = self._ids(reviews_sort=current)[0].context["reviews_sort_href"]
+			self.assertIn(expected, href)
+		href = self._ids(reviews_sort="multiplier_asc")[0].context["reviews_sort_href"]
+		self.assertNotIn("reviews_sort", href)
+
+	def test_the_page_shows_each_multiplier(self):
+		response, _ = self._ids(reviews_sort="multiplier")
+		self.assertContains(response, "2.5&times;")
+		self.assertContains(response, "Multiplier<span aria-hidden=\"true\">&darr;</span>")
+
+	def test_paging_and_the_queue_s_filters_keep_the_order(self):
+		response, _ = self._ids(reviews_sort="multiplier_asc")
+		self.assertIn("reviews_sort=multiplier_asc", response.context["filter_params"])
+		hrefs = {option["key"]: option["href"] for option in response.context["filter_options"]}
+		self.assertIn("reviews_sort=multiplier_asc", hrefs["flagged"])
+
+	def test_other_desks_ignore_it(self):
+		grant_perms(self.reviewer, "t2_review")
+		response = self.client.get(reverse("ysws_review_dash"), {"reviews_sort": "multiplier"})
+		self.assertEqual(response.context["reviews_sort"], "")
+		self.assertFalse(response.context["reviews_sortable"])
+		self.assertNotContains(response, ">Multiplier<")
+
+
 class LapseReviewerFilterTests(BaseTestCase):
 	"""The timelapse desk's decided table, narrowed to one reviewer."""
 
