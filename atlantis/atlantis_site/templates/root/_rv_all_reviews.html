@@ -32,6 +32,14 @@
                     <th>Project</th>
                     <th>Owner</th>
                     <th>Verdict</th>
+                    {% if reviews_sortable %}
+                        {% comment %}
+                        Sorts by the pearl multiplier, approvals only: highest
+                        first, then lowest, then back to everything, newest
+                        first. See REVIEWS_SORTS.
+                        {% endcomment %}
+                        <th class="rq-col-num"{% if reviews_sort %} aria-sort="{% if reviews_sort == 'multiplier' %}descending{% else %}ascending{% endif %}"{% endif %}><a class="rq-sort" href="{{ reviews_sort_href }}#past-reviews" title="{% if reviews_sort == 'multiplier' %}Sort lowest multiplier first{% elif reviews_sort == 'multiplier_asc' %}Back to every decision, newest first{% else %}Approvals only, highest multiplier first{% endif %}">Multiplier{% if reviews_sort == "multiplier" %}<span aria-hidden="true">&darr;</span>{% elif reviews_sort == "multiplier_asc" %}<span aria-hidden="true">&uarr;</span>{% endif %}</a></th>
+                    {% endif %}
                     <th>Reviewed by</th>
                     <th>Reviewed</th>
                     {% if can_roll_back %}<th>{{ rollback_column|default:"Rollback" }}</th>{% endif %}
@@ -50,6 +58,9 @@
                             <span class="rv-sibling rv-sibling-{{ review.status|slugify }}">{{ review.status }}</span>
                             {% if review.note %}<span class="rq-quiet">{{ review.note }}</span>{% endif %}
                         </td>
+                        {% if reviews_sortable %}
+                            <td class="rq-col-num">{% if review.multiplier is not None %}{{ review.multiplier }}&times;{% else %}<span class="rq-quiet">&mdash;</span>{% endif %}</td>
+                        {% endif %}
                         <td class="rq-owner">{{ review.reviewer }}</td>
                         <td class="rq-quiet">{{ review.at|date:"M j, Y, g:i a" }}</td>
                         {% if can_roll_back %}
@@ -65,7 +76,7 @@
                         {% endif %}
                     </tr>
                 {% empty %}
-                    <tr><td colspan="{% if can_roll_back %}7{% else %}6{% endif %}" class="rq-empty">{% if active_reviewer %}Nothing decided here by this reviewer.{% else %}Nothing decided here yet.{% endif %}</td></tr>
+                    <tr><td colspan="{% if can_roll_back and reviews_sortable %}8{% elif can_roll_back or reviews_sortable %}7{% else %}6{% endif %}" class="rq-empty">{% if active_reviewer %}Nothing decided here by this reviewer.{% elif reviews_sort %}Nothing approved here yet.{% else %}Nothing decided here yet.{% endif %}</td></tr>
                 {% endfor %}
             </tbody>
         </table>

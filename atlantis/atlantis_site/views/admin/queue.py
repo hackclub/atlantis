@@ -882,8 +882,9 @@ def filter_rows(request, queue_key, rows):
     query, sort = narrowing["q"], narrowing["sort"]
     types = _types_for(queue_key)
     scope = "all" if request.GET.get("scope") == "all" else ""
-    # The decided table's narrowing, kept while the queue's is changed.
+    # The decided table's narrowing and order, kept while the queue's is changed.
     reviewer = parse_reviewer(request, queue_key) or ""
+    reviews_sort = parse_reviews_sort(request, queue_key)
 
     # Type and filter narrow together, so each bar counts within the other.
     searched = [row for row in rows if _matches_search(queue_key, row, query)]
@@ -899,12 +900,13 @@ def filter_rows(request, queue_key, rows):
             return ""
         return filter_key or "all"
 
-    def querystring(filter_key, sort_key=sort, type_key=project_type):
+    def querystring(filter_key, sort_key=sort, type_key=project_type, reviews_sort_key=reviews_sort):
         params = {
             key: value
             for key, value in (
                 ("filter", filter_param(filter_key)), ("type", type_key), ("q", query),
                 ("scope", scope), ("sort", sort_key), ("reviewer", reviewer),
+                ("reviews_sort", reviews_sort_key),
             )
             if value
         }
@@ -912,6 +914,9 @@ def filter_rows(request, queue_key, rows):
 
     # The Hours header steps through most, fewest, then back to queue order.
     next_sort = {"": "hours", "hours": "hours_asc", "hours_asc": ""}[sort]
+    # The decided table's Multiplier header does the same: highest, lowest,
+    # then back to every decision, newest first.
+    next_reviews_sort = {"": "multiplier", "multiplier": "multiplier_asc", "multiplier_asc": ""}[reviews_sort]
 
     options = [{
         "key": "", "label": "All", "count": sum(1 for row in typed if _passes(queue_key, row, "")),
@@ -956,8 +961,10 @@ def filter_rows(request, queue_key, rows):
         "active_sort": sort,
         "sort_label": QUEUE_SORTS[sort][0] if sort else "",
         "hours_sort_href": querystring(active, next_sort),
+        "reviews_sort_href": querystring(active, reviews_sort_key=next_reviews_sort),
         "search_scope": scope,
         "search_reviewer": reviewer,
+        "search_reviews_sort": reviews_sort,
         # With ?scope=all the search leaves the queue and looks everywhere;
         # the table above shows those matches in place of the queue's rows.
         "searching_all": bool(scope and query),
@@ -1193,8 +1200,12 @@ def dash_context(request, queue_key, rows, extra_stats=()):
     reviewer = parse_reviewer(request, queue_key)
     if reviewer and reviewer not in {option["id"] for option in reviewers}:
         reviewer = None
-    page, reviews = all_reviews_page(queue_key, request.GET.get("page"), reviewer)
+    reviews_sort = parse_reviews_sort(request, queue_key)
+    page, reviews = all_reviews_page(queue_key, request.GET.get("page"), reviewer, reviews_sort)
     return {
+        "reviews_sortable": queue_key in REVIEWS_SORT_DESKS,
+        "reviews_sort": reviews_sort,
+        "reviews_sort_label": REVIEWS_SORTS[reviews_sort][0] if reviews_sort else "",
         "reviewer_options": reviewers,
         "active_reviewer": reviewer,
         "queue": queue,
@@ -1513,7 +1524,13 @@ def _review_row(queue_key, review):
     else:
         status = tier_state(review)
         note = review.get_decision_display() if status == "returned" else ""
+    # Only a T3 approval pays out, so only it has a multiplier worth showing.
+    multiplier = (
+        review.payout_multiplier
+        if queue_key == "t3" and review.decision == T3.Decision.APPROVE else None
+    )
     return {
+        "multiplier": multiplier,
         "id": review.id,
         "project": ship.project.title,
         "subject": f"Ship #{ship.id}",
@@ -1558,10 +1575,29 @@ def reviewer_options(queue_key):
     ]
 
 
-def all_reviews_page(queue_key, page_number, reviewer=None):
+# The orders the T3 desk's decided table can be put in, by `?reviews_sort=`,
+# as key -> (label, column). Either one shows approvals only, since a return
+# pays nothing and its multiplier means nothing. Ties go newest first.
+REVIEWS_SORTS = {
+    "multiplier": ("Highest multiplier first", "-payout_multiplier"),
+    "multiplier_asc": ("Lowest multiplier first", "payout_multiplier"),
+}
+REVIEWS_SORT_DESKS = {"t3"}
+
+
+def parse_reviews_sort(request, queue_key):
+    """The `?reviews_sort=` key, on a desk that takes one, or ""."""
+    sort = request.GET.get("reviews_sort", "")
+    if queue_key not in REVIEWS_SORT_DESKS or sort not in REVIEWS_SORTS:
+        return ""
+    return sort
+
+
+def all_reviews_page(queue_key, page_number, reviewer=None, sort=""):
     """Every decision this desk has ever made, newest first, one page of it.
 
-    `reviewer` narrows it to the decisions one user made.
+    `reviewer` narrows it to the decisions one user made. `sort`, a key of
+    REVIEWS_SORTS, narrows it to approvals in that order instead.
     """
     model = REVIEW_MODEL[queue_key]
     if queue_key == "lookout":
@@ -1579,7 +1615,12 @@ def all_reviews_page(queue_key, page_number, reviewer=None):
     if reviewer is not None:
         rows = rows.filter(reviewer_id=reviewer)
 
-    paginator = Paginator(rows.order_by("-reviewed_at", "-id"), REVIEWS_PER_PAGE)
+    order = ("-reviewed_at", "-id")
+    if sort:
+        rows = rows.filter(decision=model.Decision.APPROVE)
+        order = (REVIEWS_SORTS[sort][1], *order)
+
+    paginator = Paginator(rows.order_by(*order), REVIEWS_PER_PAGE)
     page = paginator.get_page(page_number)
     return page, [_review_row(queue_key, review) for review in page]
 
