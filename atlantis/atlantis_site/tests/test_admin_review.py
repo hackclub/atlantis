@@ -990,8 +990,13 @@ class PrintablesListingTests(BaseTestCase):
 				"license": {"id": "7", "name": "Creative Commons — Public Domain", "content": (
 					'<div><span>✖ </span> | Sharing without <b>ATTRIBUTION</b></div>'
 				)},
-				"stls": [{"id": "7819259", "name": "bracket.step", "folder": "Parts"}],
-				"gcodes": [], "slas": [], "otherFiles": [],
+				"modified": "2026-03-02T10:00:00+00:00",
+				"stls": [
+					{"id": "7819259", "name": "bracket.step", "folder": "Parts", "modified": "2025-11-20T09:00:00+00:00"},
+					{"id": "7819260", "name": "old.stl", "folder": "", "modified": "2024-05-01T09:00:00+00:00"},
+				],
+				"gcodes": [], "slas": [],
+				"otherFiles": [{"id": "7819261", "name": "notes.txt", "folder": "", "modified": "2026-01-15T09:00:00+00:00"}],
 			}
 		pages = (
 			("review_project", Ship.ShipStatus.T1_QUEUE),
@@ -1010,6 +1015,8 @@ class PrintablesListingTests(BaseTestCase):
 					response,
 					'href="https://www.printables.com/model/12345-cool-thing/files#preview.file.u0bgT"',
 				)
+				self.assertContains(response, "Page last updated Mar 2, 2026")
+				self.assertContains(response, "Files last updated Jan 15, 2026")
 
 	def test_unreachable_printables_says_so(self):
 		reviewer = grant_perms(make_user("rev"), "t2_review")

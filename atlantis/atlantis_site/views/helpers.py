@@ -9,6 +9,7 @@ from django.contrib.auth import get_user_model
 from django.http import HttpResponseRedirect, JsonResponse
 from django.shortcuts import redirect
 from django.urls import reverse
+from django.utils.dateparse import parse_datetime
 from django.utils.http import url_has_allowed_host_and_scheme
 from ..models import (
     AuditLog, InternalComment, Journal, Ship, T1, T2, T3, Timelapse, TimelapseRemoval,
@@ -879,16 +880,17 @@ def _fetch_model_info(model_id: str) -> dict:
         name
         slug
         makesCount
+        modified
         license {
         id
         name
         disallowRemixing
         content
         }
-        stls { id name folder }
-        gcodes { id name folder }
-        slas { id name folder }
-        otherFiles { id name folder }
+        stls { id name folder modified }
+        gcodes { id name folder modified }
+        slas { id name folder modified }
+        otherFiles { id name folder modified }
     }
     }
     """
@@ -945,6 +947,20 @@ def printables_files(model: dict) -> list:
         })
     files.sort(key=lambda file: (file["folder"].lower(), file["name"].lower()))
     return files
+
+
+def printables_files_updated(model: dict):
+    """When the newest change to any file on a Printables model landed, or None.
+
+    Printables can't say when a file was deleted, so this is the latest upload
+    or edit among the files still listed.
+    """
+    stamps = [
+        parse_datetime(file["modified"])
+        for kind in PRINTABLES_FILE_LISTS for file in model.get(kind) or []
+        if file.get("modified")
+    ]
+    return max(stamps, default=None)
 
 
 def printables_file_tree(files: list) -> dict:
