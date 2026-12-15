@@ -124,6 +124,9 @@
                 <a class="rv-band-link" href="{{ ship.project.printablesUrl }}" target="_blank" rel="noreferrer noopener">{{ ship.project.printablesUrl }}</a>
                 {% if not printables %}
                     <span class="rv-band-sub is-no">Couldn't reach Printables for the license and files</span>
+                {% else %}
+                    <span class="rv-band-sub">Page last updated {{ printables.updated|date:"M j, Y"|default:"unknown" }}</span>
+                    <span class="rv-band-sub">Files last updated {{ printables.files_updated|date:"M j, Y"|default:"never (no files)" }}</span>
                 {% endif %}
             {% else %}
                 <span class="rv-band-link is-no">nothing published</span>
