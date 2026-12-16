@@ -1,0 +1,90 @@
+{% extends 'root/_base_root.html' %}
+
+{% block page_id %}admin-payout-gaps-page{% endblock %}
+{% block title %}Payout Gaps{% endblock %}
+
+{% block content %}
+<div class="content">
+    <h1>Payout Gaps</h1>
+    <h3>Time no payout covers yet, and payouts that paid less than they should have</h3>
+    <p><a href="{% url 'payout_audit' %}">Back to the payout audit</a></p>
+
+    <h2>Lapses not on any ship</h2>
+    <p><small>
+        A lapse is only attached to a ship when its owner ships or resubmits, so these were written
+        after the project's last ship went out. They're paid once the owner ships again, which needs at
+        least {{ reship_minimum }} tracked minutes of them and an open shipping window.
+    </small></p>
+    {% if unattached %}
+    <div class="table-scroll">
+        <table class="users-table" data-unattached>
+            <thead>
+                <tr>
+                    <th>Project</th><th>Owner</th><th>Lapses</th><th>Unreviewed</th>
+                    <th>Tracked</th><th>Approved</th><th>Finalized ship</th><th>Latest ship</th>
+                    <th>Reship minimum</th><th></th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for row in unattached %}
+                <tr>
+                    <td>#{{ row.project.id }} {{ row.project.title }}</td>
+                    <td>{{ row.owner_name }}</td>
+                    <td>{{ row.journals }}</td>
+                    <td>{{ row.unreviewed }}</td>
+                    <td>{{ row.tracked_minutes }} min</td>
+                    <td>{{ row.approved_minutes }} min</td>
+                    <td>{{ row.has_finalized_ship|yesno:"yes,no" }}</td>
+                    <td>{{ row.latest_ship_status }}</td>
+                    <td>{% if row.meets_reship_minimum %}met{% else %}{{ row.reship_shortfall_minutes }} min short{% endif %}</td>
+                    <td><a href="{% url 'payout_audit' %}?q={{ row.project.id }}">Audit</a></td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+        <p>Every lapse is on a ship.</p>
+    {% endif %}
+
+    <h2>Underpaid payouts</h2>
+    <p><small>
+        Pricing used to drop each week's minutes past the last six-minute mark and round a half pearl
+        to the even one. "Owed" prices the same recorded lines on exact minutes, rounded once to the
+        nearest pearl, a half up. Only standing approvals of finalized ships are checked.
+        {% if unchecked %}{{ unchecked }} approval{{ unchecked|pluralize }} had no recorded breakdown and can't be checked.{% endif %}
+    </small></p>
+    {% if underpaid %}
+    <p data-underpaid-total>{{ underpaid|length }} payout{{ underpaid|pluralize }}, {{ underpaid_total }} pearl{{ underpaid_total|pluralize }} short in all.</p>
+    <div class="table-scroll">
+        <table class="users-table" data-underpaid>
+            <thead>
+                <tr>
+                    <th>Finalized</th><th>Ship</th><th>Project</th><th>Owner</th><th>Payout time</th>
+                    <th>Multiplier</th><th>Priced</th><th>Paid</th><th>Owed</th><th>Short</th><th></th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for row in underpaid %}
+                <tr>
+                    <td>{{ row.t3.reviewed_at|date:"Y-m-d" }}</td>
+                    <td>#{{ row.t3.ship_id }}</td>
+                    <td>{{ row.t3.ship.project.title }}</td>
+                    <td>{{ row.owner_name }}</td>
+                    <td>{{ row.t3.payout_time }} min</td>
+                    <td>{{ row.t3.payout_multiplier }}&times;</td>
+                    <td>{{ row.basis }}</td>
+                    <td>{{ row.paid }}</td>
+                    <td>{{ row.owed }}</td>
+                    <td><strong>{{ row.short }}</strong></td>
+                    <td><a href="{% url 'payout_audit' %}?ship={{ row.t3.ship_id }}">Audit</a></td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+        <p>No finalized payout was underpaid.</p>
+    {% endif %}
+</div>
+{% endblock %}

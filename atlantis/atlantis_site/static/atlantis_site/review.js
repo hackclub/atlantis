@@ -534,21 +534,27 @@
      * work was recorded in. An hour is no longer worth one thing: inside a
      * week's first five hours it pays the base rate, above them the bonus
      * rate, and prep hours pay the old flat rate. Mirrors
-     * challenge.payout_breakdown, including rounding once at the end rather
-     * than per bucket.
+     * challenge.payout_breakdown: every bucket priced on its exact minutes,
+     * then one rounding at the end to the nearest pearl, a half up.
+     *
+     * Rates and the multiplier are exact in tenths, so the sum is kept in
+     * whole minute-tenth-tenths (minutes x rate x 10 x multiplier x 10), where
+     * 6000 is one pearl. Integers here, so a half pearl is exactly a half and
+     * float error can't tip it the other way.
      */
     function layersForSplit(minutes, buckets, multiplier) {
         var shares = apportion(minutes, buckets);
-        var total = 0;
+        var tenths = Math.round(multiplier * 10);
+        var units = 0;
         buckets.forEach(function (bucket, i) {
             var share = shares[i];
             if (!share) return;
             var base = Math.min(share, bucket.room);
             var bonus = share - base;
-            total += Math.floor(base / 6) * (bucket.base / 10) * multiplier;
-            total += Math.floor(bonus / 6) * (bucket.bonus / 10) * multiplier;
+            units += base * Math.round(bucket.base * 10) * tenths;
+            units += bonus * Math.round(bucket.bonus * 10) * tenths;
         });
-        return roundHalfEven(total);
+        return Math.floor((units + 3000) / 6000);
     }
 
     function setupPayout() {

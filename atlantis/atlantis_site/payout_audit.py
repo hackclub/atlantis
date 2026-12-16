@@ -12,25 +12,23 @@ moving what was paid, so those corrections are listed against the payout.
 """
 
 from dataclasses import dataclass, field
-from decimal import ROUND_HALF_EVEN, Decimal
+from decimal import Decimal
 
-from django.db.models import Q
+from django.db.models import Count, Exists, F, IntegerField, OuterRef, Q, Sum
 
 from . import weeks
-from .challenge import PREP, _apportion, brackets_for, payout_breakdown
+from .challenge import (
+    PREP, RESHIP_MIN_TRACKED_MINUTES, _pearl_minutes, brackets_for, payout_breakdown, round_pearls,
+    split_payout_minutes, timeline_key,
+)
 from .models import (
     CHALLENGE_BASE_PEARLS_PER_HOUR, CHALLENGE_BONUS_PEARLS_PER_HOUR, PAYOUT_MULTIPLIER_DEFAULT,
-    AuditLog, PearlBracket, Project, Ship, T2, T3, Timelapse, TimelapseRemoval, TimelapseReviewEdit,
+    PEARLS_PER_HOUR, AuditLog, Journal, PearlBracket, Project, Ship, T2, T3, Timelapse,
+    TimelapseRemoval, TimelapseReviewEdit,
 )
-from .views.helpers import payable_journals_for_ship, payable_ships_for_ship
-
-
-def _price(minutes, rate, multiplier):
-    return Decimal(int(minutes) // 6) * Decimal(str(rate)) / 10 * Decimal(multiplier)
-
-
-def _round(total):
-    return int(total.quantize(Decimal("1"), rounding=ROUND_HALF_EVEN))
+from .views.helpers import (
+    display_name, layers_for_minutes, payable_journals_for_ship, payable_ships_for_ship,
+)
 
 
 def bucket_label(key):
@@ -94,7 +92,7 @@ class PayoutAudit:
     def flat_base_pearls(self):
         """Every approved minute at the base rate, the floor pricing can't go
         under: no week split, bracket or rate pays less than this."""
-        return _round(_price(self.approved_minutes, CHALLENGE_BASE_PEARLS_PER_HOUR, self.multiplier))
+        return round_pearls(_pearl_minutes(self.approved_minutes, CHALLENGE_BASE_PEARLS_PER_HOUR, self.multiplier))
 
     @property
     def paid_pearls(self):
@@ -172,10 +170,10 @@ def _audit_for(ship, t3):
     else:
         payout_minutes, multiplier = prefill, PAYOUT_MULTIPLIER_DEFAULT
 
-    shares = _apportion(int(payout_minutes), weights)
+    shares = split_payout_minutes(payout_minutes, weights)
     split = [
         (bucket_label(key), weights[key] // 60, shares.get(key, 0))
-        for key in sorted(weights, key=lambda k: -1 if k is PREP else k)
+        for key in sorted(weights, key=timeline_key)
     ]
 
     audit = PayoutAudit(
@@ -196,23 +194,25 @@ def _audit_for(ship, t3):
         if entry and entry.metadata.get("payout_breakdown") is not None:
             total = Decimal(0)
             for line in entry.metadata["payout_breakdown"]:
-                pearls = _price(line["minutes"], line["rate"], multiplier)
-                total += pearls
+                value = _pearl_minutes(int(line["minutes"]), Decimal(str(line["rate"])), multiplier)
+                total += value
                 audit.recorded_lines.append(
-                    PricedLine(line["week"], int(line["minutes"]), Decimal(str(line["rate"])), pearls)
+                    PricedLine(line["week"], int(line["minutes"]), Decimal(str(line["rate"])), value / 60)
                 )
-            audit.recorded_total = total
+            audit.recorded_total = total / 60
     else:
         # Not paid yet: price it against the allowance as it stands now.
         _pearls, lines, _drawn = payout_breakdown(journals, payout_minutes, multiplier, brackets_for(ship.project.owner))
         audit.recorded_lines = [PricedLine(l.label, l.minutes, l.rate, l.pearls) for l in lines]
-        audit.recorded_total = sum((l.pearls for l in lines), Decimal(0))
+        audit.recorded_total = sum(
+            (_pearl_minutes(l.minutes, l.rate, multiplier) for l in lines), Decimal(0)
+        ) / 60
 
     audit.no_allowance_pearls, _lines, _drawn = payout_breakdown(journals, payout_minutes, multiplier, {})
     base = min(payout_minutes, weeks.WEEKLY_MINUTES)
-    audit.per_project_tier_pearls = _round(
-        _price(base, CHALLENGE_BASE_PEARLS_PER_HOUR, multiplier)
-        + _price(payout_minutes - base, CHALLENGE_BONUS_PEARLS_PER_HOUR, multiplier)
+    audit.per_project_tier_pearls = round_pearls(
+        _pearl_minutes(base, CHALLENGE_BASE_PEARLS_PER_HOUR, multiplier)
+        + _pearl_minutes(payout_minutes - base, CHALLENGE_BONUS_PEARLS_PER_HOUR, multiplier)
     )
     return audit
 
@@ -257,3 +257,141 @@ def owner_brackets(owner):
             "lines": m.get("payout_breakdown") or [],
         })
     return rows, entries
+
+
+# ---- payouts that missed time or pearls --------------------------------------
+
+@dataclass
+class UnattachedProject:
+    """A project with lapses no ship has taken, which no payout covers yet."""
+    project: Project
+    owner_name: str
+    journals: int
+    unreviewed: int
+    tracked_minutes: int
+    approved_minutes: int
+    has_finalized_ship: bool
+    latest_ship_status: str
+
+    @property
+    def meets_reship_minimum(self):
+        """Whether shipping them would clear ship_project's fresh-time gate."""
+        return self.tracked_minutes >= RESHIP_MIN_TRACKED_MINUTES
+
+    @property
+    def reship_shortfall_minutes(self):
+        return max(RESHIP_MIN_TRACKED_MINUTES - self.tracked_minutes, 0)
+
+
+def unattached_projects():
+    """Every live project with lapses not on any ship, most approved time first.
+
+    A lapse is written with no ship and only shipping (or resubmitting a ship
+    sent back for changes) attaches it, so these are lapses written since the
+    project's last ship went out. Finalizing a ship doesn't sweep them up.
+    """
+    live = {"ship__isnull": True, "project__deleted": False}
+    journals = dict(
+        Journal.objects.filter(**live).values_list("project").order_by().annotate(n=Count("id"))
+    )
+    if not journals:
+        return []
+    unreviewed = dict(
+        Journal.objects.filter(**live, timelapse_review__isnull=True)
+        .values_list("project").order_by().annotate(n=Count("id"))
+    )
+    tracked = dict(
+        Timelapse.objects.filter(journal__ship__isnull=True, journal__project__deleted=False)
+        .values_list("journal__project").order_by().annotate(total=Sum("tracked_seconds"))
+    )
+    removed = dict(
+        TimelapseRemoval.objects
+        .filter(review__journal__ship__isnull=True, review__journal__project__deleted=False)
+        .values_list("review__journal__project").order_by()
+        .annotate(total=Sum(F("end_seconds") - F("start_seconds"), output_field=IntegerField()))
+    )
+    latest = {}
+    for project_id, status in (
+        Ship.objects.filter(project_id__in=journals).order_by("created_at", "id")
+        .values_list("project_id", "status")
+    ):
+        latest[project_id] = status
+    projects = (
+        Project.objects.filter(id__in=journals)
+        .select_related("owner", "owner__hackclub_profile")
+        .annotate(has_finalized=Exists(
+            Ship.objects.filter(project=OuterRef("pk"), status=Ship.ShipStatus.FINALIZED)
+        ))
+    )
+    rows = []
+    for project in projects:
+        seconds = tracked.get(project.id) or 0
+        rows.append(UnattachedProject(
+            project=project,
+            owner_name=display_name(project.owner),
+            journals=journals[project.id],
+            unreviewed=unreviewed.get(project.id, 0),
+            tracked_minutes=seconds // 60,
+            approved_minutes=max(seconds - (removed.get(project.id) or 0), 0) // 60,
+            has_finalized_ship=project.has_finalized,
+            latest_ship_status=(
+                Ship.ShipStatus(latest[project.id]).label if project.id in latest else "never shipped"
+            ),
+        ))
+    rows.sort(key=lambda row: (-row.approved_minutes, row.project.id))
+    return rows
+
+
+@dataclass
+class Underpayment:
+    t3: T3
+    owner_name: str
+    paid: int
+    owed: int
+    basis: str
+
+    @property
+    def short(self):
+        return self.owed - self.paid
+
+
+def underpaid_payouts():
+    """(standing finalizations that paid less than exact pricing owes, how
+    many couldn't be checked), most short first.
+
+    Pricing used to drop each line's minutes past its last six-minute mark,
+    and rounded a half pearl to the even one. What is owed is the same lines
+    priced on exact minutes and rounded once, a half up. A payout from before
+    the week split was flat-rate, and is checked the same way at that rate. A
+    split payout whose breakdown wasn't recorded can't be rebuilt.
+    """
+    latest = T3.objects.filter(
+        decision=T3.Decision.APPROVE, ship__status=Ship.ShipStatus.FINALIZED,
+    ).exclude(Exists(T3.objects.filter(ship=OuterRef("ship"), id__gt=OuterRef("id"))))
+    breakdowns = {}
+    for metadata in AuditLog.objects.filter(
+        action="t3_decision", metadata__decision=T3.Decision.APPROVE,
+    ).values_list("metadata", flat=True):
+        if metadata.get("payout_breakdown") is not None:
+            breakdowns[metadata.get("t3_id")] = metadata["payout_breakdown"]
+
+    rows, unchecked = [], 0
+    for t3 in latest.select_related("ship__project__owner", "ship__project__owner__hackclub_profile"):
+        multiplier = t3.payout_multiplier
+        if t3.id in breakdowns:
+            paid, basis = t3.payout_layers or 0, "split"
+            owed = round_pearls(sum(
+                (_pearl_minutes(int(line["minutes"]), Decimal(str(line["rate"])), multiplier)
+                 for line in breakdowns[t3.id]),
+                Decimal(0),
+            ))
+        elif t3.payout_layers is None:
+            paid, basis = layers_for_minutes(t3.payout_time, multiplier), "flat rate"
+            owed = round_pearls(_pearl_minutes(t3.payout_time, PEARLS_PER_HOUR, multiplier))
+        else:
+            unchecked += 1
+            continue
+        if owed > paid:
+            rows.append(Underpayment(t3, display_name(t3.ship.project.owner), paid, owed, basis))
+    rows.sort(key=lambda row: (-row.short, row.t3.id))
+    return rows, unchecked
