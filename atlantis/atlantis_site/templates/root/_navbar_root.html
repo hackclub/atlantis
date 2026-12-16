@@ -35,6 +35,7 @@ over nothing.
         {% endif %}
         {% if perms.atlantis_site.reviewer_lead or perms.atlantis_site.organizer %}
             <a href="{% url 'review_audit' %}"{% nav_current 'review_audit' %}>review audit</a>
+            <a href="{% url 'payout_audit' %}"{% nav_current 'payout_audit' %}>payout audit</a>
         {% endif %}
     </div>
 
