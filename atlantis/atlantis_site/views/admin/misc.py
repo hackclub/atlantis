@@ -191,3 +191,20 @@ def payout_audit(request):
         "finalizations": finalizations,
         "weekly_minutes": audit.weeks.WEEKLY_MINUTES,
     })
+
+
+@staff_member_required
+@check_perms(["atlantis_site.reviewer_lead", "atlantis_site.organizer"])
+def payout_gaps(request):
+    """Projects with lapses no ship has taken, and finalized payouts that
+    paid less than exact pricing owes. Read-only."""
+    from ... import payout_audit as audit
+
+    underpaid, unchecked = audit.underpaid_payouts()
+    return render(request, "root/payout_gaps.html", {
+        "unattached": audit.unattached_projects(),
+        "reship_minimum": audit.RESHIP_MIN_TRACKED_MINUTES,
+        "underpaid": underpaid,
+        "underpaid_total": sum(row.short for row in underpaid),
+        "unchecked": unchecked,
+    })

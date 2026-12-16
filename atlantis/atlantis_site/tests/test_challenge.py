@@ -735,6 +735,68 @@ class PayoutSplitTests(BaseTestCase):
             _pearls, lines, _drawn = challenge.payout_breakdown(journals, 100)
             self.assertEqual(sum(line.minutes for line in lines), 100)
 
+    def test_minutes_past_a_six_minute_mark_are_paid(self):
+        with during_week(1):
+            journals = self._journals((400, in_week(1)))
+            pearls, lines, _drawn = challenge.payout_breakdown(journals, 400)
+            # 5h at 2, then 100 minutes at 7: 10 + 11.67, to the nearest pearl.
+            self.assertEqual(pearls, 22)
+            self.assertEqual([line.minutes for line in lines], [300, 100])
+
+    def test_a_split_payout_pays_what_the_whole_is_worth(self):
+        """Three weeks of 59 minutes pay what 177 minutes at the base rate do."""
+        with during_week(4):
+            journals = self._journals((59, in_week(1)), (59, in_week(2)), (59, in_week(3)))
+            pearls, _lines, _drawn = challenge.payout_breakdown(journals, 177)
+            self.assertEqual(pearls, 6)  # 5.9
+
+    def test_minutes_go_to_the_calendar_week_they_were_recorded_in(self):
+        with during_week(3):
+            week_2_opens, _end = weeks.week_bounds(2)
+            journals = self._journals(
+                (60, week_2_opens - timedelta(minutes=1)),
+                (120, week_2_opens),
+            )
+            _pearls, lines, drawn = challenge.payout_breakdown(journals, 180)
+            self.assertEqual([(line.week, line.minutes) for line in lines], [(1, 60), (2, 120)])
+            self.assertEqual(drawn, {1: 60, 2: 120})
+
+    def test_a_week_allowance_is_shared_across_payouts(self):
+        """What an earlier payout drew from a week leaves only the rest at the base rate."""
+        with during_week(2):
+            first = list(self._journals((200, in_week(1))).values_list("pk", flat=True))
+            _pearls, _lines, drawn = challenge.payout_breakdown(
+                self._journals().filter(pk__in=first), 200
+            )
+            challenge.draw_brackets(self.user, drawn)
+
+            second = self._journals((200, in_week(1))).exclude(pk__in=first)
+            pearls, lines, drawn = challenge.payout_breakdown(
+                second, 200, brackets=challenge.brackets_for(self.user)
+            )
+            self.assertEqual([(line.minutes, line.rate) for line in lines], [(100, 2), (100, 7)])
+            self.assertEqual(pearls, 15)  # 100 minutes at 2 and 100 at 7: 3.33 + 11.67
+            challenge.draw_brackets(self.user, drawn)
+            self.assertEqual(challenge.brackets_for(self.user), {1: 300})
+
+    def test_a_tied_minute_goes_to_the_earliest_week(self):
+        """The same week the review page's preview gives it to, whichever
+        order the recordings were read in."""
+        with during_week(3):
+            journals = self._journals((120, in_week(1)), (120, in_week(2)))
+            _pearls, lines, _drawn = challenge.payout_breakdown(journals, 121)
+            self.assertEqual([(line.week, line.minutes) for line in lines], [(1, 61), (2, 60)])
+
+    def test_a_half_pearl_rounds_up(self):
+        with during_week(1):
+            journals = self._journals((75, in_week(1)))
+            pearls, _lines, _drawn = challenge.payout_breakdown(journals, 75)
+            self.assertEqual(pearls, 3)  # 2.5
+            pearls, _lines, _drawn = challenge.payout_breakdown(
+                journals, 50, multiplier=Decimal("1.5")
+            )
+            self.assertEqual(pearls, 3)  # 50 minutes at 2/h x 1.5 is 2.5
+
 
 class SaverPurchaseTests(BaseTestCase):
     """Buying a streak saver, which is spent the moment it is paid for."""
