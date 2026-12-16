@@ -1,0 +1,206 @@
+{% extends 'root/_base_root.html' %}
+
+{% block page_id %}admin-payout-audit-page{% endblock %}
+{% block title %}Payout Audit{% endblock %}
+
+{% block content %}
+<div class="content">
+    <h1>Payout Audit</h1>
+    <h3>How each ship's pearls were worked out, from approved time to what was paid</h3>
+
+    <form method="get" class="audit-filters">
+        <label>
+            Project:
+            <input type="text" name="q" value="{{ query }}" placeholder="title or ID" autocomplete="off">
+        </label>
+        <label>
+            Ship ID:
+            <input type="text" name="ship" value="{{ ship_query }}" inputmode="numeric" autocomplete="off">
+        </label>
+        <button type="submit">Look up</button>
+    </form>
+
+    {% if searched and not projects %}
+        <p>No project matches that.</p>
+    {% elif projects|length > 1 %}
+        <h3>Several projects match</h3>
+        <div class="table-scroll">
+            <table class="users-table">
+                <thead><tr><th>ID</th><th>Title</th><th>Owner</th><th></th></tr></thead>
+                <tbody>
+                {% for p in projects %}
+                    <tr>
+                        <td>{{ p.id }}</td>
+                        <td>{{ p.title }}{% if p.deleted %} <small>(deleted)</small>{% endif %}</td>
+                        <td>{{ p.owner.username }}</td>
+                        <td><a href="?q={{ p.id }}">Audit</a></td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    {% endif %}
+
+    {% if project %}
+        <h2>#{{ project.id }} {{ project.title }}</h2>
+        <p>Owner: {{ project.owner.username }} (user #{{ project.owner.id }})</p>
+
+        {% for p in payouts %}
+        <section class="payout-audit" id="ship-{{ p.ship.id }}{% if p.t3 %}-t3-{{ p.t3.id }}{% endif %}">
+            <h3>
+                Ship #{{ p.ship.id }}:
+                {% if p.t3 %}
+                    T3 #{{ p.t3.id }} approved {{ p.t3.reviewed_at|date:"Y-m-d H:i" }} by {{ p.t3.reviewer.username }}
+                {% else %}
+                    {{ p.ship.get_status_display }}, not paid yet (what it would pay now at 1.0&times;)
+                {% endif %}
+            </h3>
+
+            <div class="table-scroll">
+                <table class="users-table">
+                    <tbody>
+                        <tr><th>Covers journals of ships</th><td>{{ p.scope_ship_ids|join:", " }} <small>(this ship and every ship since the last finalized one)</small></td></tr>
+                        <tr><th>Tracked</th><td>{{ p.tracked_minutes }} min</td></tr>
+                        <tr><th>Cut in timelapse review</th><td>&minus;{{ p.cut_minutes }} min</td></tr>
+                        <tr><th>Approved</th><td><strong>{{ p.approved_minutes }} min</strong></td></tr>
+                        <tr><th>T2 deduction (latest T2 on this ship)</th><td>&minus;{{ p.deduction }} min</td></tr>
+                        <tr><th>T3 form prefilled with</th><td>{{ p.prefill_minutes }} min</td></tr>
+                        <tr><th>Payout time priced</th><td><strong>{{ p.payout_minutes }} min</strong>{% if p.t3 and p.reviewer_change_minutes %} <small>(T3 reviewer changed the prefill by {{ p.reviewer_change_minutes }} min)</small>{% endif %}</td></tr>
+                        <tr data-lost-minutes="{{ p.lost_minutes }}"><th>Approved time lost before pricing</th><td><strong>{{ p.lost_minutes }} min</strong> <small>(T2 deduction {{ p.deduction }}{% if p.t3 %}, T3 reviewer {{ p.reviewer_change_minutes }}{% endif %})</small></td></tr>
+                        <tr><th>Multiplier</th><td>{{ p.multiplier }}&times;</td></tr>
+                        {% if p.t3 %}
+                        <tr><th>Paid</th><td><strong data-paid-pearls>{{ p.paid_pearls }} pearls</strong>{% if p.effective_rate %} <small>({{ p.effective_rate|floatformat:2 }} pearls/h before the multiplier)</small>{% endif %}</td></tr>
+                        {% endif %}
+                        <tr><th>Every approved minute at the base rate</th><td>{{ p.flat_base_pearls }} pearls <small>(the least pricing can pay for the approved time)</small></td></tr>
+                        <tr><th>Payout time, no weekly allowance spent</th><td>{{ p.no_allowance_pearls }} pearls</td></tr>
+                        <tr><th>Payout time, first 5h of the project at 2/h and the rest at 7/h</th><td>{{ p.per_project_tier_pearls }} pearls</td></tr>
+                    </tbody>
+                </table>
+            </div>
+
+            {% if p.t2_reviews %}
+            <h4>T2 reviews on these ships</h4>
+            <div class="table-scroll">
+                <table class="users-table">
+                    <thead><tr><th>T2</th><th>Ship</th><th>Reviewed</th><th>Reviewer</th><th>Decision</th><th>Deducted</th><th>Justification</th></tr></thead>
+                    <tbody>
+                    {% for t2 in p.t2_reviews %}
+                        <tr>
+                            <td>#{{ t2.id }}</td><td>#{{ t2.ship_id }}</td>
+                            <td>{{ t2.reviewed_at|date:"Y-m-d H:i" }}</td><td>{{ t2.reviewer.username }}</td>
+                            <td>{{ t2.get_decision_display }}</td><td>{{ t2.deductions }} min</td>
+                            <td>{{ t2.justification }}</td>
+                        </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% endif %}
+
+            {% if p.review_edits %}
+            <h4>Corrections to the timelapse review</h4>
+            <div class="table-scroll">
+                <table class="users-table">
+                    <thead><tr><th>Edited</th><th>When</th><th>Cut</th><th>Note</th></tr></thead>
+                    <tbody>
+                    {% for e in p.review_edits %}
+                        <tr>
+                            <td>{{ e.edited_at|date:"Y-m-d H:i" }}</td>
+                            <td>{% if e.after_payout %}<strong>after this payout</strong>{% else %}before this payout{% endif %}</td>
+                            <td>{{ e.cut_before }} &rarr; {{ e.cut_after }} min</td>
+                            <td>{{ e.note }}</td>
+                        </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% endif %}
+
+            <h4>Payout time split across the weeks the work was recorded in</h4>
+            <div class="table-scroll">
+                <table class="users-table">
+                    <thead><tr><th>Bucket</th><th>Approved there</th><th>Payout minutes</th></tr></thead>
+                    <tbody>
+                    {% for label, weight, minutes in p.split %}
+                        <tr><td>{{ label }}</td><td>{{ weight }} min</td><td>{{ minutes }} min</td></tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+
+            <h4>{% if p.t3 %}Breakdown recorded at finalization{% else %}Breakdown it would be priced at now{% endif %}</h4>
+            {% if p.recorded_lines %}
+            <div class="table-scroll">
+                <table class="users-table">
+                    <thead><tr><th>Week</th><th>Minutes</th><th>Rate</th><th>Pearls</th></tr></thead>
+                    <tbody>
+                    {% for line in p.recorded_lines %}
+                        <tr><td>{{ line.week }}</td><td>{{ line.minutes }} min</td><td>{{ line.rate }}/h &times; {{ p.multiplier }}</td><td>{{ line.pearls|floatformat:2 }}</td></tr>
+                    {% endfor %}
+                        <tr><th colspan="3">Total, rounded once</th><td><strong>{{ p.recorded_total|floatformat:2 }}</strong></td></tr>
+                    </tbody>
+                </table>
+            </div>
+            {% else %}
+                <p>No breakdown was recorded for this payout.</p>
+            {% endif %}
+
+            <details>
+                <summary>Recordings ({{ p.recordings|length }})</summary>
+                <div class="table-scroll">
+                    <table class="users-table">
+                        <thead><tr><th>Recording</th><th>Journal</th><th>Ship</th><th>Recorded</th><th>Bucket</th><th>Tracked</th><th>Cut</th><th>Approved</th></tr></thead>
+                        <tbody>
+                        {% for r in p.recordings %}
+                            <tr>
+                                <td>#{{ r.id }}</td><td>#{{ r.journal_id }}</td><td>#{{ r.ship_id }}</td>
+                                <td>{{ r.at|date:"Y-m-d H:i" }}</td><td>{{ r.bucket }}</td>
+                                <td>{{ r.tracked_minutes }} min</td><td>{{ r.cut_minutes }} min</td><td>{{ r.approved_minutes }} min</td>
+                            </tr>
+                        {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </details>
+        </section>
+        {% empty %}
+            <p>No ship on this project has been paid or is under review.</p>
+        {% endfor %}
+
+        <h3>The owner's weekly base-rate allowance</h3>
+        <p><small>The first {{ weekly_minutes }} minutes of each calendar week pay the base rate, shared across all of the owner's projects.</small></p>
+        {% if brackets %}
+        <div class="table-scroll">
+            <table class="users-table">
+                <thead><tr><th>Week</th><th>Paid at base rate</th></tr></thead>
+                <tbody>
+                {% for row in brackets %}
+                    <tr><td>Week {{ row.week_index }}</td><td>{{ row.minutes_paid }} / {{ weekly_minutes }} min</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+            <p>None of it has been drawn yet.</p>
+        {% endif %}
+
+        {% if finalizations %}
+        <h4>Every payout of theirs that drew on it</h4>
+        <div class="table-scroll">
+            <table class="users-table">
+                <thead><tr><th>When</th><th>Action</th><th>Ship</th><th>Project</th><th>Payout time</th><th>Multiplier</th><th>Pearls</th><th>Lines</th></tr></thead>
+                <tbody>
+                {% for f in finalizations %}
+                    <tr>
+                        <td>{{ f.at|date:"Y-m-d H:i" }}</td><td>{{ f.action }}</td><td>#{{ f.ship_id }}</td><td>{{ f.project }}</td>
+                        <td>{{ f.payout_time }} min</td><td>{{ f.multiplier }}&times;</td><td>{{ f.pearls }}</td>
+                        <td>{% for l in f.lines %}{{ l.week }} {{ l.minutes }}m @ {{ l.rate }}{% if not forloop.last %}; {% endif %}{% endfor %}</td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% endif %}
+    {% endif %}
+</div>
+{% endblock %}

@@ -153,3 +153,41 @@ def review_audit(request):
         "lapse_reviews": _lapse_reviews_for(users) if user_filter else None,
         "lapse_review_limit": USER_LAPSE_REVIEW_LIMIT,
     }, extra_filter=extra_filter)
+
+
+@staff_member_required
+@check_perms(["atlantis_site.reviewer_lead", "atlantis_site.organizer"])
+def payout_audit(request):
+    """How a project's pearl payouts were worked out, read-only.
+
+    `?q=` is a project title or ID; `?ship=` a ship ID. Several matching
+    projects list for picking one; exactly one shows every payout on it.
+    """
+    from ... import payout_audit as audit
+
+    query = request.GET.get("q", "").strip()
+    ship_raw = request.GET.get("ship", "").strip()
+    ship_id = int(ship_raw) if ship_raw.isdigit() else None
+
+    if ship_id:
+        projects = list(Project.objects.filter(ships__id=ship_id).select_related("owner"))
+    else:
+        projects = list(audit.find_projects(query)[:50])
+
+    project = projects[0] if len(projects) == 1 else None
+    payouts, brackets, finalizations = [], [], []
+    if project:
+        payouts = audit.project_payouts(project, ship_id)
+        brackets, finalizations = audit.owner_brackets(project.owner)
+
+    return render(request, "root/payout_audit.html", {
+        "query": query,
+        "ship_query": ship_raw,
+        "searched": bool(query or ship_raw),
+        "projects": projects,
+        "project": project,
+        "payouts": payouts,
+        "brackets": brackets,
+        "finalizations": finalizations,
+        "weekly_minutes": audit.weeks.WEEKLY_MINUTES,
+    })
