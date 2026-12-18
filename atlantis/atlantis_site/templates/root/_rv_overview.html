@@ -184,3 +184,6 @@
         {% endfor %}
     </div>
 </section>
+{% if ship.project.fusion_preview_url %}
+    {% include "root/_rv_fusion.html" %}
+{% endif %}

@@ -1,0 +1,86 @@
+{% comment %}
+A quick look inside an uploaded Fusion design, laid out like Fusion: the
+browser over the canvas (bodies and sketches as Fusion last drew them, each
+with a light bulb), a move gizmo on the selected body or component, a
+measurement of whatever is clicked, and the
+timeline along the bottom (or a note that there is none, for a
+direct-modelled design). Clicking a feature shows its parameters. The file is
+fetched and read in the browser when the card is open and on screen, so a
+reviewer who never looks downloads nothing. Needs the import map in
+_stl_loader.html.
+{% endcomment %}
+{% load static %}
+<details class="rv-card rv-card-fusion" data-card="fusion" open
+         data-fusion-url="{{ ship.project.fusion_preview_url }}">
+    <summary>
+        <span class="rv-card-title">Fusion preview</span>
+        <span class="rv-card-summary" data-fusion-summary>Loads when shown</span>
+        <span class="rv-card-key"></span>
+    </summary>
+    <div class="rv-fusion">
+        <div class="rv-fusion-stage" data-fusion-stage>
+            <aside class="rv-fusion-browser" aria-label="Browser">
+                <details open>
+                    <summary class="rv-fusion-pane-title">Browser</summary>
+                    <div class="rv-fusion-browser-body" data-fusion-tree></div>
+                </details>
+            </aside>
+            <p class="rv-fusion-status" data-fusion-status>Waiting to load the design&hellip;</p>
+            <div class="rv-fusion-panels">
+                <div class="rv-fusion-dialog" data-fusion-dialog role="dialog" aria-label="Feature" hidden></div>
+                <div class="rv-fusion-dialog rv-fusion-measure" data-fusion-measure-panel role="dialog" aria-label="Measure" hidden></div>
+            </div>
+            <div class="rv-fusion-tools" data-fusion-tools>
+                <button type="button" class="rv-fusion-tool" data-fusion-mode="translate" aria-pressed="true" title="Drag the arrows to move the selection" hidden>Move</button>
+                <button type="button" class="rv-fusion-tool" data-fusion-mode="rotate" aria-pressed="false" title="Drag the rings to rotate the selection" hidden>Rotate</button>
+                <button type="button" class="rv-fusion-tool" data-fusion-reset title="Put everything back where it was" hidden>Reset</button>
+                <button type="button" class="rv-fusion-tool" data-fusion-scene data-fusion-fit title="Fit the model to the view" hidden>Fit</button>
+                <button type="button" class="rv-fusion-tool" data-fusion-scene data-fusion-up title="Which axis points up (read from the design, Z up if it doesn't say)" hidden>Z up</button>
+                <button type="button" class="rv-fusion-tool" data-fusion-full aria-pressed="false" title="Fill the window with the viewer (F). Press F or Esc to leave.">Full page</button>
+            </div>
+        </div>
+        <div class="rv-fusion-timeline" data-fusion-timeline aria-label="Timeline">
+            <div class="rv-fusion-steps" data-fusion-steps></div>
+            <p class="rv-fusion-step-label" data-fusion-step hidden></p>
+        </div>
+    </div>
+</details>
+<script>
+    (function () {
+        const card = document.currentScript.previousElementSibling;
+        const src = "{% static 'atlantis_site/fusion_viewer.js' %}";
+        let started = false;
+
+        function start() {
+            if (started || !card.open) return;
+            started = true;
+            import(src)
+                .then((viewer) => viewer.init(card))
+                .catch(() => {
+                    started = false;
+                    card.querySelector('[data-fusion-status]').textContent = "Couldn't load the viewer. Reopen this panel to try again.";
+                });
+        }
+
+        // Started once the open card comes within 200px of the window, or when
+        // a closed one is opened. Not before the page has parsed, since the
+        // import map the viewer needs comes at the end of it.
+        function watch() {
+            if ('IntersectionObserver' in window) {
+                const observer = new IntersectionObserver((entries) => {
+                    if (entries.some((entry) => entry.isIntersecting)) start();
+                }, { rootMargin: '200px' });
+                observer.observe(card);
+            } else {
+                start();
+            }
+            card.addEventListener('toggle', start);
+        }
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', watch);
+        } else {
+            watch();
+        }
+    })();
+</script>
