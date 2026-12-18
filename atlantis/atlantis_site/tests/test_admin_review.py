@@ -1228,6 +1228,24 @@ class ReviewPageEvidenceTests(BaseTestCase):
 		self.assertIn("Couldn't find this T1 review's post in the checkpoint channel.", message_texts(response))
 		self.assertEqual(T1.objects.get().checkpoint_permalink, "")
 
+	def test_only_an_uploaded_fusion_design_gets_a_preview(self):
+		"""The page reads the file itself, so a link elsewhere can't be previewed."""
+		for value, previewed in (
+			("editor_models/abc.f3d", True),
+			("editor_models/abc.F3Z", True),
+			("editor_models/abc.sldprt", False),
+			("https://a360.co/abc", False),
+			("https://example.com/abc.f3d", False),
+		):
+			with self.subTest(value=value):
+				self.project.editor_model_url = value
+				self.project.save()
+				response = self._page()
+				if previewed:
+					self.assertContains(response, f'data-fusion-url="{reverse("serve_media", args=[value])}"')
+				else:
+					self.assertNotContains(response, "data-fusion-url")
+
 	def test_a_recording_nobody_described_says_so(self):
 		self.assertContains(self._page(), "No description from Lookout review")
 

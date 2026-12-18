@@ -1,0 +1,1558 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import { decompress } from 'fzstd';
+import { readFusionFile } from './fusion_format.js';
+
+// The Fusion preview card on the review pages (root/_rv_fusion.html), laid
+// out like Fusion: a browser floating over the canvas with a light bulb on
+// every body, sketch and folder, a move gizmo on whatever is selected, and a
+// timeline of feature icons along the bottom. Clicking a feature opens its
+// parameters and settings in a dialog like Fusion's Edit Feature, and a
+// sketch also lights up in the canvas. A measure tool reads lengths, radii,
+// distances and angles off edges, sketch curves and their end points. The
+// file holds only what Fusion last drew, so the timeline can't roll the
+// design back, and it has no controls that would.
+
+// Fusion's default Steel appearance.
+const BODY = 0xa0a0a0;
+const EDGE = 0x1b1f24;
+const SKETCH = 0x2a7fd4;
+const PICKED = 0xff8a00;
+const MEASURED = 0x18b4ff;
+// A body mesh's volume and centroid in its own coordinates, treating it as
+// solid and evenly dense: the volume-weighted centroid of the tetrahedra its
+// triangles make with the origin. That only holds for a closed mesh, so it
+// also says whether any edge is used by just one triangle. Fusion tessellates
+// each face on its own, so corners are matched by position to find edges.
+function massOf(geometry) {
+    if (geometry.userData.mass) return geometry.userData.mass;
+    const position = geometry.attributes.position;
+    geometry.computeBoundingSphere();
+    const step = (geometry.boundingSphere.radius || 1) * 1e-5;
+    const key = (k) => `${Math.round(position.getX(k) / step)},${Math.round(position.getY(k) / step)},${Math.round(position.getZ(k) / step)}`;
+    const [a, b, c, cross] = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+    const centroid = new THREE.Vector3();
+    const edges = new Map();
+    let volume = 0;
+    for (let k = 0; k + 2 < position.count; k += 3) {
+        a.fromBufferAttribute(position, k);
+        b.fromBufferAttribute(position, k + 1);
+        c.fromBufferAttribute(position, k + 2);
+        const v = a.dot(cross.crossVectors(b, c)) / 6;
+        volume += v;
+        centroid.addScaledVector(a.add(b).add(c), v / 4);
+        const keys = [key(k), key(k + 1), key(k + 2)];
+        for (let e = 0; e < 3; e++) {
+            const [p, q] = [keys[e], keys[(e + 1) % 3]];
+            if (p === q) continue;
+            const edge = p < q ? `${p}|${q}` : `${q}|${p}`;
+            edges.set(edge, (edges.get(edge) || 0) + 1);
+        }
+    }
+    let closed = Math.abs(volume) > 1e-12;
+    for (const uses of edges.values()) if (uses % 2) { closed = false; break; }
+    if (closed) centroid.divideScalar(volume);
+    geometry.userData.mass = { volume: Math.abs(volume), centroid, closed };
+    return geometry.userData.mass;
+}
+
+// The centre of mass of the shown bodies in `object`, in world space, or the
+// centre of their bounding box if any of them isn't closed.
+function centreOfMass(object) {
+    const box = new THREE.Box3();
+    const sum = new THREE.Vector3();
+    let volume = 0;
+    let closed = true;
+    object.updateMatrixWorld(true);
+    object.traverseVisible((mesh) => {
+        if (!mesh.isMesh || !mesh.userData.body) return;
+        box.expandByObject(mesh);
+        const mass = massOf(mesh.geometry);
+        if (!mass.closed) { closed = false; return; }
+        sum.addScaledVector(mass.centroid.clone().applyMatrix4(mesh.matrixWorld), mass.volume);
+        volume += mass.volume;
+    });
+    if (box.isEmpty()) box.setFromObject(object);
+    return closed && volume > 0 ? sum.divideScalar(volume) : box.getCenter(new THREE.Vector3());
+}
+
+// Fusion's axis colours, shared by the grid, the origin and the ViewCube.
+const AXIS_X = 0xe0383e;
+const AXIS_Y = 0x2ea043;
+const AXIS_Z = 0x2f6fe0;
+const BETWEEN = 0xff3d7f;
+
+const mounted = new WeakSet();
+
+// Small icons in the spirit of Fusion's own. Fixed markup, never file data.
+const SVG = (inner) => `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">${inner}</svg>`;
+const BLOCK = '<path d="M2.5 6.5L8 4l5.5 2.5v5L8 14l-5.5-2.5z" fill="#d9b36c" stroke="#7a5a22" stroke-width=".8"/><path d="M2.5 6.5L8 9l5.5-2.5M8 9v5" fill="none" stroke="#7a5a22" stroke-width=".8"/>';
+const ICONS = {
+    sketch: SVG('<rect x="1.5" y="2.5" width="11" height="11" fill="#e3effb" stroke="#2f7fd1"/><path d="M1.5 6.5h11M1.5 10h11M5 2.5v11M8.7 2.5v11" stroke="#9cc3ea" stroke-width=".6"/><path d="M7 12l1-2.6 5.6-5.6 1.6 1.6-5.6 5.6z" fill="#f2a93b" stroke="#7a4d0c" stroke-width=".6"/>'),
+    extrude: SVG(`${BLOCK}<path d="M8 8V1.5M5.8 3.7L8 1.5l2.2 2.2" fill="none" stroke="#1f6fc5" stroke-width="1.4"/>`),
+    revolve: SVG(`${BLOCK}<path d="M3 4.5a6 3 0 0 1 10 0" fill="none" stroke="#1f6fc5" stroke-width="1.3"/><path d="M13.6 2.4l-.6 2.2-2.2-.5" fill="none" stroke="#1f6fc5" stroke-width="1.2"/>`),
+    hole: SVG(`${BLOCK}<ellipse cx="8" cy="6.5" rx="2.3" ry="1.1" fill="#4a3a1c"/>`),
+    fillet: SVG('<path d="M2.5 13.5V4.5h5a6 6 0 0 1 6 6v3z" fill="#d9b36c" stroke="#7a5a22" stroke-width=".8"/><path d="M7.5 4.5a6 6 0 0 1 6 6" fill="none" stroke="#1f6fc5" stroke-width="1.4"/>'),
+    chamfer: SVG('<path d="M2.5 13.5V4.5h6l5 5v4z" fill="#d9b36c" stroke="#7a5a22" stroke-width=".8"/><path d="M8.5 4.5l5 5" stroke="#1f6fc5" stroke-width="1.4"/>'),
+    combine: SVG('<rect x="2" y="2" width="8" height="8" fill="#d9b36c" stroke="#7a5a22" stroke-width=".8"/><rect x="6" y="6" width="8" height="8" fill="#c9a258" fill-opacity=".85" stroke="#7a5a22" stroke-width=".8"/>'),
+    move: SVG('<path d="M8 1.5v13M1.5 8h13M8 1.5L6 3.5M8 1.5l2 2M8 14.5l-2-2M8 14.5l2-2M1.5 8l2-2M1.5 8l2 2M14.5 8l-2-2M14.5 8l-2 2" fill="none" stroke="#1f6fc5" stroke-width="1.3"/>'),
+    split: SVG(`${BLOCK}<path d="M1 9.5l14-4" stroke="#c0392b" stroke-width="1.3"/>`),
+    mirror: SVG('<path d="M2 3.5l4.5 2v7L2 10.5z" fill="#d9b36c" stroke="#7a5a22" stroke-width=".8"/><path d="M14 3.5l-4.5 2v7l4.5-2z" fill="#e8cf9c" stroke="#7a5a22" stroke-width=".8"/><path d="M8 1.5v13" stroke="#1f6fc5" stroke-dasharray="1.5 1.2"/>'),
+    pattern: SVG('<g fill="#d9b36c" stroke="#7a5a22" stroke-width=".7"><rect x="1.5" y="1.5" width="5" height="5"/><rect x="9.5" y="1.5" width="5" height="5"/><rect x="1.5" y="9.5" width="5" height="5"/><rect x="9.5" y="9.5" width="5" height="5"/></g>'),
+    shell: SVG('<path d="M2.5 4.5h11v9h-11z" fill="#d9b36c" stroke="#7a5a22" stroke-width=".8"/><path d="M4.5 4.5v7h7v-7" fill="#f6ead2" stroke="#7a5a22" stroke-width=".8"/>'),
+    other: SVG(BLOCK),
+};
+const BODY_ICON = SVG('<path d="M2.5 5L8 2.5 13.5 5v6L8 13.5 2.5 11z" fill="#c3cad2" stroke="#5b6570" stroke-width=".8"/><path d="M2.5 5L8 7.5 13.5 5M8 7.5v6" fill="none" stroke="#5b6570" stroke-width=".8"/>');
+const ORIGIN_ICON = SVG('<path d="M3 13V3M3 13h10M3 13l6-4" fill="none" stroke="#5b6570" stroke-width="1.2"/><path d="M3 3l-1.5 2h3zM13 13l-2-1.5v3z" fill="#5b6570"/>');
+const VIEW_ICON = SVG('<rect x="1.5" y="3.5" width="9" height="9" rx="1" fill="#e3effb" stroke="#2f7fd1"/><path d="M10.5 6.5l4-2v7l-4-2z" fill="#9cc3ea" stroke="#2f7fd1" stroke-width=".8"/>');
+const SETTING_ICON = SVG('<circle cx="8" cy="8" r="3" fill="none" stroke="#5b6570" stroke-width="1.4"/><path d="M8 1.5v2.5M8 12v2.5M1.5 8H4M12 8h2.5M3.4 3.4l1.8 1.8M10.8 10.8l1.8 1.8M3.4 12.6l1.8-1.8M10.8 5.2l1.8-1.8" stroke="#5b6570" stroke-width="1.3"/>');
+const HOME_ICON = SVG('<path d="M2 8.2L8 2.8l6 5.4M4 7v6.5h3v-4h2v4h3V7" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>');
+const FOLDER_ICON = SVG('<path d="M1.5 4h5l1.3 1.5h6.7v8h-13z" fill="#f3c759" stroke="#a07a17" stroke-width=".8"/>');
+const COMPONENT_ICON = SVG('<rect x="2" y="2.5" width="12" height="11" rx="1" fill="#fff" stroke="#5b6570"/><path d="M2 5.5h12" stroke="#5b6570"/><rect x="4.5" y="7.5" width="7" height="4" fill="#c3cad2" stroke="#5b6570" stroke-width=".7"/>');
+const BULB = SVG('<path class="bulb-glass" d="M8 1.8a4.2 4.2 0 0 0-2.4 7.6c.5.4.7.9.7 1.4v.7h3.4v-.7c0-.5.2-1 .7-1.4A4.2 4.2 0 0 0 8 1.8z"/><path d="M6.3 13h3.4M6.8 14.6h2.4" stroke="#6b737c" stroke-width="1.1"/>');
+const CARET = SVG('<path d="M5.5 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5"/>');
+
+// Fusion names a feature after its type in the user's language, so the type
+// is read from the name. The common languages are covered; the rest get the
+// generic icon.
+const KINDS = [
+    ['sketch', /sketch|schizzo|skizze|esquisse|croquis|boceto|esbo|szkic/],
+    ['extrude', /extru|estrus|wyci/],
+    ['revolve', /revol|rivolu|rotation|drehen/],
+    ['hole', /hole|forat|bohr|per[cç]age|trou|agujero|furo|otw/],
+    ['fillet', /fillet|raccord|verrund|cong[ée]|empalme|arredond|zaokr/],
+    ['chamfer', /chamfer|smuss|fase|chanfr|chafl/],
+    ['combine', /combin|kombin|po[lł][aą]cz/],
+    ['move', /move|sposta|verschieb|d[ée]plac|mover|przesu/],
+    ['split', /split|divid|teil|scinder|divis|podzi/],
+    ['mirror', /mirror|specchi|spiegel|sym[ée]tr|simetr|lustr/],
+    ['pattern', /pattern|serie|muster|r[ée]seau|patr[oó]n|padr[aã]o|szyk/],
+    ['shell', /shell|gusci|wandung|coque|vaciado|casca|skorup/],
+];
+
+const TITLES = {
+    sketch: 'Sketch', extrude: 'Extrude', revolve: 'Revolve', hole: 'Hole', fillet: 'Fillet', chamfer: 'Chamfer',
+    combine: 'Combine', move: 'Move/Copy', split: 'Split', mirror: 'Mirror', pattern: 'Pattern', shell: 'Shell', other: 'Feature',
+};
+
+const ROLES = {
+    AlongDistance: 'Distance', TaperAngle: 'Taper Angle', HoleDiameter: 'Diameter', HoleDepth: 'Depth', TipAngle: 'Tip Angle',
+    countU: 'Quantity', CountV: 'Quantity (direction 2)', uSpaceDistance: 'Distance', vSpaceDistance: 'Distance (direction 2)',
+    ProfileOffset: 'Offset',
+};
+
+// A parameter's role as Fusion's dialogs label it.
+function roleLabel(role) {
+    if (ROLES[role]) return ROLES[role];
+    const pattern = role.match(/^([RC])-Pattern(\d+)-([uv])(Count|Distance)$/);
+    if (pattern) {
+        const what = pattern[4] === 'Count' ? 'Quantity' : 'Distance';
+        return `${pattern[1] === 'R' ? 'Rectangular' : 'Circular'} Pattern ${pattern[2]}: ${what}${pattern[3] === 'v' ? ' (direction 2)' : ''}`;
+    }
+    const text = role.match(/^Text(\d+)-(\w+)$/);
+    if (text) return `Text ${text[1]}: ${text[2]}`;
+    return role.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/-(\d+)$/, ' $1');
+}
+
+function kindOf(name) {
+    const lower = name.toLowerCase().replace(/\d+$/, '');
+    return (KINDS.find(([, pattern]) => pattern.test(lower)) || ['other'])[0];
+}
+
+function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+}
+
+function button(className, html, title) {
+    const node = el('button', className);
+    node.type = 'button';
+    node.innerHTML = html;
+    node.title = title;
+    node.setAttribute('aria-label', title);
+    return node;
+}
+
+function megabytes(bytes) {
+    return `${(bytes / 1048576).toFixed(1)} MB`;
+}
+
+async function download(url, status) {
+    const response = await fetch(url, { credentials: 'same-origin' });
+    if (!response.ok) throw new Error(`the file couldn't be fetched (${response.status})`);
+    const total = Number(response.headers.get('Content-Length')) || 0;
+    if (!response.body) return response.arrayBuffer();
+    const reader = response.body.getReader();
+    const chunks = [];
+    let received = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.length;
+        status(`Downloading ${megabytes(received)}${total ? ` of ${megabytes(total)}` : ''}…`);
+    }
+    const bytes = new Uint8Array(received);
+    let at = 0;
+    for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.length; }
+    return bytes.buffer;
+}
+
+function bodyObject(body, label) {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(body.triangles, 3));
+    const hasNormals = body.normals && body.normals.some((value) => value !== 0);
+    if (hasNormals) geometry.setAttribute('normal', new THREE.BufferAttribute(body.normals, 3));
+    else geometry.computeVertexNormals();
+    // The appearance colour Fusion paints it with (sRGB), one per vertex when
+    // faces have their own; Fusion's default steel grey otherwise.
+    const color = new THREE.Color(BODY);
+    if (body.color) color.setRGB(...body.color, THREE.SRGBColorSpace);
+    if (body.colors) {
+        const linear = new Float32Array(body.colors.length);
+        const c = new THREE.Color();
+        for (let k = 0; k < linear.length; k += 3) {
+            c.setRGB(body.colors[k], body.colors[k + 1], body.colors[k + 2], THREE.SRGBColorSpace);
+            linear[k] = c.r; linear[k + 1] = c.g; linear[k + 2] = c.b;
+        }
+        geometry.setAttribute('color', new THREE.BufferAttribute(linear, 3));
+    }
+    geometry.userData = {};
+    const group = new THREE.Group();
+    const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+        color: body.colors ? 0xffffff : color, vertexColors: Boolean(body.colors),
+        metalness: 0.1, roughness: 0.6, side: THREE.DoubleSide,
+        // Pushed back a little so the edges drawn on its faces stay visible.
+        polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+    }));
+    mesh.userData.body = true;
+    mesh.userData = { faceStarts: body.faceStarts, label: `Face of ${label}` };
+    group.add(mesh);
+    if (body.edges) {
+        const edges = new THREE.BufferGeometry();
+        edges.setAttribute('position', new THREE.BufferAttribute(body.edges, 3));
+        const line = new THREE.LineSegments(edges, new THREE.LineBasicMaterial({ color: EDGE }));
+        line.userData = { starts: body.edgeStarts, label: `Edge of ${label}` };
+        group.add(line);
+    }
+    return group;
+}
+
+function sketchObject(sketch, label) {
+    if (!sketch.lines) return new THREE.Group();
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(sketch.lines, 3));
+    const line = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ color: SKETCH }));
+    line.userData = { starts: sketch.lineStarts, label: `Curve in ${label}` };
+    return line;
+}
+
+// ---- measuring: geometry helpers, all in the design's own coordinates ----
+
+// The centre of the circle through three points, or null when they line up.
+function circumcenter(a, b, c) {
+    const ab = b.clone().sub(a);
+    const ac = c.clone().sub(a);
+    const n = ab.clone().cross(ac);
+    if (n.lengthSq() < 1e-10 * ab.lengthSq() * ac.lengthSq()) return null;
+    const sum = n.clone().cross(ab).multiplyScalar(ac.lengthSq()).add(ac.clone().cross(n).multiplyScalar(ab.lengthSq()));
+    return a.clone().add(sum.divideScalar(2 * n.lengthSq()));
+}
+
+// What one picked curve is: a line, a circle, an arc or a free curve, with
+// the sizes Fusion's Measure shows for each. Fusion draws curves as short
+// straight pieces, so circles and arcs are recognised by fitting a circle.
+function describeCurve(segments) {
+    const points = [segments[0][0], ...segments.map((segment) => segment[1])];
+    const length = segments.reduce((total, [a, b]) => total + a.distanceTo(b), 0);
+    const first = points[0];
+    const last = points[points.length - 1];
+    const span = first.distanceTo(last);
+    const line = new THREE.Line3(first, last);
+    const near = Math.max(length * 2e-3, 1e-6);
+    if (span > near && points.every((p) => line.closestPointToPoint(p, false, new THREE.Vector3()).distanceTo(p) < near)) {
+        return { type: 'Line', length: span, direction: last.clone().sub(first).normalize() };
+    }
+    if (points.length >= 4) {
+        const n = points.length - 1;
+        const closed = span < near;
+        const center = closed
+            ? circumcenter(points[0], points[Math.floor(n / 3)], points[Math.floor((2 * n) / 3)])
+            : circumcenter(first, points[Math.floor(n / 2)], last);
+        const radius = center && center.distanceTo(first);
+        if (center && points.every((p) => Math.abs(p.distanceTo(center) - radius) < radius * 0.01)) {
+            if (closed) return { type: 'Circle', radius, center, length: 2 * Math.PI * radius };
+            let angle = 0;
+            for (let k = 0; k < n; k++) angle += points[k].clone().sub(center).angleTo(points[k + 1].clone().sub(center));
+            return { type: 'Arc', radius, center, angle, length: angle * radius };
+        }
+    }
+    return { type: 'Curve', length };
+}
+
+// The closest points of two segments (Ericson, Real-Time Collision Detection
+// 5.1.9). A point is a segment from itself to itself.
+function closestOnSegments(p1, q1, p2, q2) {
+    const d1 = q1.clone().sub(p1);
+    const d2 = q2.clone().sub(p2);
+    const r = p1.clone().sub(p2);
+    const a = d1.dot(d1);
+    const e = d2.dot(d2);
+    const f = d2.dot(r);
+    const clamp = (x) => Math.min(1, Math.max(0, x));
+    let s = 0;
+    let t = 0;
+    if (a > 1e-14 || e > 1e-14) {
+        if (a <= 1e-14) {
+            t = clamp(f / e);
+        } else {
+            const c = d1.dot(r);
+            if (e <= 1e-14) {
+                s = clamp(-c / a);
+            } else {
+                const b = d1.dot(d2);
+                const denominator = a * e - b * b;
+                s = denominator > 1e-14 ? clamp((b * f - c * e) / denominator) : 0;
+                t = (b * s + f) / e;
+                if (t < 0) { t = 0; s = clamp(-c / a); } else if (t > 1) { t = 1; s = clamp((b - c) / a); }
+            }
+        }
+    }
+    return [p1.clone().addScaledVector(d1, s), p2.clone().addScaledVector(d2, t)];
+}
+
+function closestBetween(one, two) {
+    let best = null;
+    // A face also counts its inside: each end point of the other pick
+    // against each of its triangles.
+    const target = new THREE.Vector3();
+    for (const [face, other, flip] of [[one, two, false], [two, one, true]]) {
+        if (!face.triangles) continue;
+        const points = other.segments.flat();
+        for (const triangle of face.triangles) {
+            for (const point of points) {
+                triangle.closestPointToPoint(point, target);
+                const gap = target.distanceTo(point);
+                if (!best || gap < best.gap) best = { gap, pair: flip ? [point.clone(), target.clone()] : [target.clone(), point.clone()] };
+            }
+        }
+    }
+    for (const [a, b] of one.segments) {
+        for (const [c, d] of two.segments) {
+            const pair = closestOnSegments(a, b, c, d);
+            const gap = pair[0].distanceTo(pair[1]);
+            if (!best || gap < best.gap) best = { gap, pair };
+        }
+    }
+    return best;
+}
+
+// The unit most of the design's parameters use, for showing measurements.
+// Fusion stores lengths in centimetres.
+function designUnit(timeline) {
+    const counts = { mm: 0, cm: 0, in: 0 };
+    for (const step of timeline) {
+        for (const parameter of step.parameters) {
+            const unit = parameter.expression.trim().match(/(mm|cm|in)$/);
+            if (unit) counts[unit[1]]++;
+        }
+    }
+    return Object.keys(counts).reduce((a, b) => (counts[b] > counts[a] ? b : a), 'mm');
+}
+
+// Measurements are always shown in millimetres, whatever the design's unit.
+// Fusion stores geometry in centimetres, so an inch design converts as well.
+function lengthText(centimetres) {
+    return `${(centimetres * 10).toFixed(2)} mm`;
+}
+
+// ---- feature settings ----
+
+// The settings a feature's dialog shows besides its numbers. The extrude
+// operation is read from the file; the rest follow from which parameters the
+// feature saved, the way Fusion only saves a parameter a setting needs.
+function settingsOf(step, kind) {
+    const roles = step.parameters.map((parameter) => parameter.role);
+    const has = (pattern) => roles.some((role) => pattern.test(role));
+    const distances = step.parameters.filter((parameter) => parameter.role === 'AlongDistance');
+    const out = [];
+    if (kind === 'extrude' || distances.length) {
+        out.push(['Type', has(/WallThickness/) ? 'Thin' : 'Solid']);
+        out.push(['Start', has(/^ProfileOffset$/) ? 'Offset' : 'Profile Plane']);
+        if (distances.length > 1) {
+            out.push(['Direction', 'Two Sides']);
+        } else if (distances.length) {
+            out.push(['Direction', distances[0].expression.trim().startsWith('-') ? 'One Side (flipped)' : 'One Side']);
+        }
+        out.push(['Extent', distances.length ? 'Distance' : 'To Object or All']);
+        if (step.operation) out.push(['Operation', step.operation]);
+    } else if (kind === 'hole' || has(/^HoleDiameter$/)) {
+        out.push(['Hole Type', 'Simple']);
+        out.push(['Extent', has(/^HoleDepth$/) ? 'Distance' : 'All or To Object']);
+        out.push(['Drill Point', has(/^TipAngle$/) ? 'Angle' : 'Flat']);
+    } else if (kind === 'fillet' || has(/^Radius$/)) {
+        const sets = roles.filter((role) => role === 'Radius').length;
+        out.push(['Type', 'Fillet']);
+        out.push(['Radius Type', 'Constant']);
+        if (sets > 1) out.push(['Edge Sets', String(sets)]);
+    } else if (kind === 'chamfer') {
+        out.push(['Chamfer Type', has(/^Distance 2$/) ? 'Two Distances' : has(/Angle/) ? 'Distance and Angle' : 'Equal Distance']);
+    } else if (kind === 'pattern' || has(/^countU$/i)) {
+        if (has(/^CountV$/)) {
+            out.push(['Pattern Type', 'Rectangular']);
+            out.push(['Directions', 'Two']);
+        } else if (has(/mirror/i) || kind === 'mirror') {
+            out.push(['Pattern Type', 'Mirror']);
+        }
+    }
+    return out;
+}
+
+function byNumber(a, b) {
+    return (a.name || '').localeCompare(b.name || '', undefined, { numeric: true });
+}
+
+// One browser entry: a caret when it has children, a light bulb when it can
+// be shown and hidden, its icon and its name. Returns the entry and the list
+// its children go in.
+function entry({ label, icon, object = null, onChange = null, onSelect = null, selectTitle = null, open = true, off = false, note = null }) {
+    const item = el('li', 'rv-fusion-node');
+    const row = el('div', 'rv-fusion-row');
+    const children = el('ul', 'rv-fusion-children');
+    const caret = button('rv-fusion-caret', CARET, open ? `Collapse ${label}` : `Expand ${label}`);
+    caret.addEventListener('click', () => {
+        const isOpen = item.classList.toggle('is-open');
+        caret.title = `${isOpen ? 'Collapse' : 'Expand'} ${label}`;
+        caret.setAttribute('aria-label', caret.title);
+    });
+    item.classList.toggle('is-open', open);
+    row.append(caret);
+
+    if (object) {
+        const bulb = button('rv-fusion-bulb', BULB, '');
+        const sync = () => {
+            bulb.setAttribute('aria-pressed', String(object.visible));
+            bulb.title = `${object.visible ? 'Hide' : 'Show'} ${label}`;
+            bulb.setAttribute('aria-label', bulb.title);
+            item.classList.toggle('is-off', !object.visible);
+        };
+        bulb.addEventListener('click', () => { object.visible = !object.visible; sync(); onChange(); });
+        sync();
+        row.append(bulb);
+    } else if (off) {
+        // Fusion only saves display meshes for what was shown when the file
+        // was saved; a hidden body exists only as exact geometry, which this
+        // preview doesn't draw. Say so instead of offering a dead bulb.
+        item.classList.add('is-off', 'is-unavailable');
+        row.title = `${label} was hidden when the design was saved, so the file has no preview of it. Open the file in Fusion to see it.`;
+        row.append(el('span', 'rv-fusion-bulb-gap'));
+        note = 'hidden in file';
+    } else {
+        row.append(el('span', 'rv-fusion-bulb-gap'));
+    }
+    const glyph = el('span', 'rv-fusion-icon');
+    glyph.innerHTML = icon;
+    const name = el('span', 'rv-fusion-name', label);
+    if (onSelect) {
+        name.classList.add('is-selectable');
+        name.title = selectTitle || `Select ${label} to move it`;
+        name.addEventListener('click', onSelect);
+    }
+    row.append(glyph, name);
+    if (note !== null) row.append(el('span', 'rv-fusion-count', note));
+    item.append(row, children);
+    return { item, row, children };
+}
+
+function setLeaf(node) {
+    node.item.classList.add('is-leaf');
+    return node;
+}
+
+export function init(card) {
+    if (mounted.has(card)) return;
+    mounted.add(card);
+
+    const frame = card.querySelector('.rv-fusion');
+    const stage = card.querySelector('[data-fusion-stage]');
+    const statusLine = card.querySelector('[data-fusion-status]');
+    const summary = card.querySelector('[data-fusion-summary]');
+    const dialog = card.querySelector('[data-fusion-dialog]');
+    const status = (text) => { statusLine.hidden = !text; statusLine.textContent = text || ''; };
+    // Escape closes what is open, innermost first; each layer adds itself.
+    const escapes = [];
+
+    // The full-page switch works before the design has loaded.
+    const fullButton = card.querySelector('[data-fusion-full]');
+    const setFull = (on) => {
+        frame.classList.toggle('is-fullpage', on);
+        document.documentElement.classList.toggle('rv-fusion-locked', on);
+        fullButton.textContent = on ? 'Exit full page' : 'Full page';
+        fullButton.setAttribute('aria-pressed', String(on));
+    };
+    fullButton.addEventListener('click', () => setFull(!frame.classList.contains('is-fullpage')));
+    // F toggles full page while the pointer is over the viewer or focus is
+    // in it, so it never fires for a key typed elsewhere on the page.
+    let hovered = false;
+    frame.addEventListener('pointerenter', () => { hovered = true; });
+    frame.addEventListener('pointerleave', () => { hovered = false; });
+    document.addEventListener('keydown', (event) => {
+        if (event.key.toLowerCase() !== 'f' || event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
+        if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName) || event.target.isContentEditable) return;
+        if (!hovered && !frame.contains(document.activeElement) && !frame.classList.contains('is-fullpage')) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setFull(!frame.classList.contains('is-fullpage'));
+    }, true);
+    escapes.push(() => {
+        if (!frame.classList.contains('is-fullpage')) return false;
+        setFull(false);
+        return true;
+    });
+    document.addEventListener('keydown', (event) => {
+        if (event.key !== 'Escape' || /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName)) return;
+        for (let k = escapes.length - 1; k >= 0; k--) {
+            if (escapes[k]()) { event.preventDefault(); event.stopPropagation(); return; }
+        }
+    }, true);
+
+    status('Downloading…');
+    download(card.dataset.fusionUrl, status)
+        .then((buffer) => { status('Reading the design…'); return readFusionFile(buffer, decompress); })
+        .then((design) => show(design))
+        .catch((error) => {
+            status(`Couldn't preview this file: ${error.message}. Download it to open it in Fusion.`);
+            summary.textContent = 'Preview failed';
+        });
+
+    function show(design) {
+        const components = design.components || [];
+        const bodyCount = components.reduce((total, c) => total + c.bodies.length, 0) + design.hiddenBodies.length;
+        const sketchCount = components.reduce((total, c) => total + c.sketches.length, 0);
+        summary.textContent = [
+            `${bodyCount} bod${bodyCount === 1 ? 'y' : 'ies'}`,
+            design.hiddenBodies.length ? `${design.hiddenBodies.length} hidden` : null,
+            `${sketchCount} sketch${sketchCount === 1 ? '' : 'es'}`,
+            design.timeline.length ? `${design.timeline.length} timeline steps` : 'no timeline',
+            components.length > 1 ? `${components.length} components` : null,
+            design.references.length ? `${design.references.length} referenced designs` : null,
+        ].filter(Boolean).join(' · ');
+
+        const viewer = components.some((c) => c.bodies.length || c.sketches.some((s) => s.lines))
+            ? scene(design, components, designUnit(design.timeline))
+            : null;
+        if (!viewer) {
+            status(design.components
+                ? 'Nothing to draw: the design holds no bodies or sketches.'
+                : 'No saved display data in this file, so there is nothing to draw. The timeline is still below.');
+        }
+        timeline(design.timeline, viewer);
+    }
+
+    function scene(design, components, unit) {
+        status('');
+        const three = new THREE.Scene();
+        // Orthographic by default, as Fusion's reviewers usually look; the
+        // toolbar swaps to perspective. The frustum's half height sets the
+        // orthographic view's size, and `zoom` scales it as the wheel turns.
+        const perspective = new THREE.PerspectiveCamera(40, 1, 0.01, 1000);
+        const orthographic = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.01, 1000);
+        let camera = orthographic;
+        const halfFov = THREE.MathUtils.degToRad(perspective.fov) / 2;
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setClearColor(0x000000, 0);
+        renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+        stage.prepend(renderer.domElement);
+        three.add(new THREE.HemisphereLight(0xffffff, 0x8a96a3, 1.6));
+        const key = new THREE.DirectionalLight(0xffffff, 1.4);
+        camera.add(key);
+        key.position.set(1, 2, 3);
+        three.add(perspective, orthographic);
+
+        const controls = new OrbitControls(camera, renderer.domElement);
+        // The grid and the ViewCube follow the camera on every frame.
+        const beforeRender = [];
+        const afterRender = [];
+        const render = () => {
+            beforeRender.forEach((step) => step());
+            renderer.render(three, camera);
+            afterRender.forEach((step) => step());
+        };
+        controls.addEventListener('change', render);
+
+        const model = new THREE.Group();
+        three.add(model);
+        // The sketch the timeline is on, drawn over everything.
+        const picked = new THREE.Group();
+        model.add(picked);
+        const sketchesByName = new Map();
+        const meshes = [];
+
+        // ---- moving things: a gizmo on the selected body or component ----
+        const gizmo = new TransformControls(camera, renderer.domElement);
+        gizmo.setSize(0.8);
+        three.add(gizmo);
+        const rows = new Map();
+        const home = new Map();
+        const tools = card.querySelector('[data-fusion-tools]');
+        const modeButtons = [...tools.querySelectorAll('[data-fusion-mode]')];
+        const resetButton = tools.querySelector('[data-fusion-reset]');
+        let selected = null;
+        let onGizmo = false;
+        // The gizmo sits on a pivot at the selection's centre of mass, lined
+        // up with the design's axes, and the selection follows the pivot.
+        const pivot = new THREE.Object3D();
+        three.add(pivot);
+        gizmo.setSpace('local');
+        const pivotStart = new THREE.Matrix4();
+        const selectedStart = new THREE.Matrix4();
+        function placePivot() {
+            pivot.position.copy(centreOfMass(selected));
+            model.getWorldQuaternion(pivot.quaternion);
+            pivot.updateMatrixWorld();
+        }
+
+        const isShown = (object) => {
+            for (let o = object; o; o = o.parent) if (!o.visible) return false;
+            return true;
+        };
+        function select(object) {
+            if (selected) rows.get(selected)?.classList.remove('is-selected');
+            selected = object && isShown(object) ? object : null;
+            if (selected) {
+                placePivot();
+                gizmo.attach(pivot);
+                rows.get(selected)?.classList.add('is-selected');
+            } else {
+                gizmo.detach();
+            }
+            modeButtons.forEach((b) => { b.hidden = !selected; });
+            render();
+        }
+        const changed = () => {
+            if (selected && !isShown(selected)) select(null);
+            render();
+        };
+        gizmo.addEventListener('change', render);
+        gizmo.addEventListener('dragging-changed', (event) => { controls.enabled = !event.value; });
+        gizmo.addEventListener('mouseDown', () => {
+            onGizmo = true;
+            if (picks.length) setPicks([]);
+            if (!home.has(selected)) home.set(selected, { position: selected.position.clone(), quaternion: selected.quaternion.clone() });
+            resetButton.hidden = false;
+            pivot.updateMatrixWorld();
+            pivotStart.copy(pivot.matrixWorld).invert();
+            selected.updateMatrixWorld();
+            selectedStart.copy(selected.matrixWorld);
+        });
+        gizmo.addEventListener('objectChange', () => {
+            pivot.updateMatrixWorld();
+            const matrix = pivot.matrixWorld.clone().multiply(pivotStart).multiply(selectedStart)
+                .premultiply(selected.parent.matrixWorld.clone().invert());
+            matrix.decompose(selected.position, selected.quaternion, selected.scale);
+        });
+        modeButtons.forEach((b) => b.addEventListener('click', () => {
+            gizmo.setMode(b.dataset.fusionMode);
+            modeButtons.forEach((other) => other.setAttribute('aria-pressed', String(other === b)));
+        }));
+        resetButton.addEventListener('click', () => {
+            for (const [object, start] of home) {
+                object.position.copy(start.position);
+                object.quaternion.copy(start.quaternion);
+            }
+            home.clear();
+            resetButton.hidden = true;
+            if (selected) placePivot();
+            if (picks.length) setPicks([]);
+            render();
+        });
+        escapes.push(() => {
+            if (!selected) return false;
+            select(null);
+            return true;
+        });
+
+        // A click (not a drag) on the canvas selects what's under it.
+        const raycaster = new THREE.Raycaster();
+        let down = null;
+        renderer.domElement.addEventListener('pointerdown', (event) => { down = [event.clientX, event.clientY]; });
+        renderer.domElement.addEventListener('pointerup', (event) => {
+            const start = down;
+            down = null;
+            if (onGizmo) { onGizmo = false; return; }
+            if (!start || Math.hypot(event.clientX - start[0], event.clientY - start[1]) > 4) return;
+            const rect = renderer.domElement.getBoundingClientRect();
+            raycaster.setFromCamera(new THREE.Vector2(
+                ((event.clientX - rect.left) / rect.width) * 2 - 1,
+                -((event.clientY - rect.top) / rect.height) * 2 + 1,
+            ), camera);
+            const pick = measureAt(event, rect);
+            if (pick) {
+                setPicks(picks.length === 1 ? [picks[0], pick] : [pick]);
+            } else {
+                setPicks([]);
+                select(null);
+            }
+        });
+        // A double click picks up the body under the pointer to move it.
+        renderer.domElement.addEventListener('dblclick', () => {
+            const hit = raycaster.intersectObjects(meshes, false).find((h) => isShown(h.object));
+            if (!hit) return;
+            setPicks([]);
+            select(hit.object.parent);
+        });
+
+        // ---- measuring ----
+        // Like Onshape: whatever is clicked is measured straight away, and a
+        // second click measures between the two.
+        const panel = card.querySelector('[data-fusion-measure-panel]');
+        const marks = new THREE.Group();
+        model.add(marks);
+        let picks = [];
+
+        const toModel = (object) => new THREE.Matrix4().copy(model.matrixWorld).invert().multiply(object.matrixWorld);
+        const toScreen = (point, rect) => {
+            const p = model.localToWorld(point.clone()).project(camera);
+            return [rect.left + ((p.x + 1) / 2) * rect.width, rect.top + ((1 - p.y) / 2) * rect.height];
+        };
+
+        // The edge or sketch curve nearest the pointer on screen (within a
+        // few pixels) that isn't behind a face, or its end point when the
+        // pointer is near one; otherwise the face under the pointer.
+        function measureAt(event, rect) {
+            const perPixel = (camera.isOrthographicCamera
+                ? (camera.top - camera.bottom) / camera.zoom
+                : 2 * camera.position.distanceTo(controls.target) * Math.tan(halfFov)) / rect.height;
+            // Lines of sight run from the eye, or in orthographic straight
+            // along the view from behind the point.
+            const view = camera.getWorldDirection(new THREE.Vector3());
+            const mx = event.clientX - rect.left;
+            const my = event.clientY - rect.top;
+            const a = new THREE.Vector3();
+            const b = new THREE.Vector3();
+            const pa = new THREE.Vector3();
+            const pb = new THREE.Vector3();
+            const near = [];
+            model.traverse((object) => {
+                if (!object.isLineSegments || !object.userData.starts || object.parent === marks || !isShown(object)) return;
+                const position = object.geometry.attributes.position;
+                for (let k = 0; k + 1 < position.count; k += 2) {
+                    a.fromBufferAttribute(position, k).applyMatrix4(object.matrixWorld);
+                    b.fromBufferAttribute(position, k + 1).applyMatrix4(object.matrixWorld);
+                    pa.copy(a).project(camera);
+                    pb.copy(b).project(camera);
+                    if (pa.z > 1 || pb.z > 1) continue;
+                    const ax = ((pa.x + 1) / 2) * rect.width;
+                    const ay = ((1 - pa.y) / 2) * rect.height;
+                    const dx = ((pb.x + 1) / 2) * rect.width - ax;
+                    const dy = ((1 - pb.y) / 2) * rect.height - ay;
+                    const t = dx || dy ? Math.min(1, Math.max(0, ((mx - ax) * dx + (my - ay) * dy) / (dx * dx + dy * dy))) : 0;
+                    const gap = Math.hypot(ax + t * dx - mx, ay + t * dy - my);
+                    if (gap < 8) near.push({ gap, object, index: k, point: a.clone().lerp(b, t) });
+                }
+            });
+            // The nearest one a face doesn't hide: a ray from the camera to
+            // it must not meet a face well before it.
+            near.sort((x, y) => x.gap - y.gap);
+            const sight = new THREE.Raycaster();
+            const hit = near.slice(0, 24).find(({ point }) => {
+                const distance = point.distanceTo(camera.position);
+                if (camera.isOrthographicCamera) sight.set(point.clone().addScaledVector(view, -distance), view);
+                else sight.set(camera.position, point.clone().sub(camera.position).normalize());
+                sight.far = distance;
+                const face = sight.intersectObjects(meshes, false).find((h) => isShown(h.object));
+                return !face || face.distance > distance - Math.max(perPixel * 4, distance * 2e-3);
+            });
+            if (!hit) return pickFace();
+
+            const { starts, label } = hit.object.userData;
+            const position = hit.object.geometry.attributes.position;
+            const segment = hit.index / 2;
+            let curve = 0;
+            while (curve + 1 < starts.length && starts[curve + 1] <= segment) curve++;
+            const end = curve + 1 < starts.length ? starts[curve + 1] : position.count / 2;
+            const matrix = toModel(hit.object);
+            const segments = [];
+            for (let k = starts[curve]; k < end; k++) {
+                segments.push([
+                    new THREE.Vector3().fromBufferAttribute(position, k * 2).applyMatrix4(matrix),
+                    new THREE.Vector3().fromBufferAttribute(position, k * 2 + 1).applyMatrix4(matrix),
+                ]);
+            }
+            let pick = { ...describeCurve(segments), segments, label };
+            for (const point of [segments[0][0], segments[segments.length - 1][1]]) {
+                const [x, y] = toScreen(point, rect);
+                if (Math.hypot(x - event.clientX, y - event.clientY) < 9) {
+                    pick = { type: 'Point', point, segments: [[point, point]], label };
+                    break;
+                }
+            }
+            return pick;
+        }
+
+        function pickFace() {
+            const hit = raycaster.intersectObjects(meshes, false).find((h) => isShown(h.object));
+            const starts = hit?.object.userData.faceStarts;
+            if (!starts || !starts.length) return null;
+            let face = 0;
+            while (face + 1 < starts.length && starts[face + 1] <= hit.faceIndex) face++;
+            const position = hit.object.geometry.attributes.position;
+            const end = face + 1 < starts.length ? starts[face + 1] : position.count / 3;
+            const matrix = toModel(hit.object);
+            const corner = (v) => new THREE.Vector3().fromBufferAttribute(position, v).applyMatrix4(matrix);
+            const triangles = [];
+            for (let t = starts[face]; t < end; t++) triangles.push(new THREE.Triangle(corner(t * 3), corner(t * 3 + 1), corner(t * 3 + 2)));
+            let area = 0;
+            const sum = new THREE.Vector3();
+            const centre = new THREE.Vector3();
+            for (const triangle of triangles) {
+                const a = triangle.getArea();
+                area += a;
+                sum.add(triangle.getNormal(new THREE.Vector3()).multiplyScalar(a));
+                centre.add(triangle.getMidpoint(new THREE.Vector3()).multiplyScalar(a));
+            }
+            if (!area) return null;
+            centre.divideScalar(area);
+            const normal = sum.clone().normalize();
+            // Flat when every piece faces the same way, within half a degree.
+            const flat = triangles.every((t) => t.getArea() < area * 1e-9 || t.getNormal(new THREE.Vector3()).dot(normal) > 0.99996);
+            const segments = triangles.flatMap((t) => [[t.a, t.b], [t.b, t.c], [t.c, t.a]]);
+            return { type: flat ? 'Plane' : 'Face', area, normal: flat ? normal : null, centre, triangles, segments, label: hit.object.userData.label };
+        }
+
+        function mark(pick) {
+            if (pick.triangles) {
+                const geometry = new THREE.BufferGeometry().setFromPoints(pick.triangles.flatMap((t) => [t.a, t.b, t.c]));
+                const face = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({
+                    color: MEASURED, transparent: true, opacity: 0.45, depthTest: false, side: THREE.DoubleSide,
+                }));
+                face.renderOrder = 19;
+                marks.add(face);
+                return;
+            }
+            if (pick.type === 'Point') {
+                marks.add(dots([pick.point], MEASURED));
+                return;
+            }
+            const geometry = new THREE.BufferGeometry().setFromPoints(pick.segments.flat());
+            const line = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ color: MEASURED, depthTest: false }));
+            line.renderOrder = 20;
+            marks.add(line);
+            // A one-pixel line is easy to miss, so its ends get dots too.
+            if (pick.type !== 'Circle') marks.add(dots([pick.segments[0][0], pick.segments[pick.segments.length - 1][1]], MEASURED));
+        }
+
+        function dots(points, color) {
+            const object = new THREE.Points(new THREE.BufferGeometry().setFromPoints(points),
+                new THREE.PointsMaterial({ color, size: 8, sizeAttenuation: false, depthTest: false }));
+            object.renderOrder = 21;
+            return object;
+        }
+
+        const areaText = (squareCentimetres) => `${(squareCentimetres * 100).toFixed(2)} mm\u00b2`;
+        const describe = (pick) => {
+            if (pick.triangles) return `${pick.type === 'Plane' ? 'Flat face' : 'Face'} ${areaText(pick.area)}`;
+            if (pick.type === 'Point') return 'Point';
+            if (pick.type === 'Circle') return `Circle \u2300 ${lengthText(pick.radius * 2)}`;
+            if (pick.type === 'Arc') return `Arc R ${lengthText(pick.radius)}`;
+            return `${pick.type} ${lengthText(pick.length)}`;
+        };
+        const degrees = (radians) => `${THREE.MathUtils.radToDeg(radians).toFixed(1)} deg`;
+
+        function results() {
+            const rows = [];
+            const [one, two] = picks;
+            if (!two) {
+                if (one.triangles) {
+                    rows.push(['Area', areaText(one.area)]);
+                    if (one.normal) rows.push(['Normal', ['x', 'y', 'z'].map((axis) => one.normal[axis].toFixed(3)).join(', ')]);
+                } else if (one.type === 'Point') {
+                    rows.push(['X', lengthText(one.point.x)], ['Y', lengthText(one.point.y)], ['Z', lengthText(one.point.z)]);
+                } else if (one.type === 'Circle') {
+                    rows.push(['Diameter', lengthText(one.radius * 2)], ['Radius', lengthText(one.radius)], ['Circumference', lengthText(one.length)]);
+                } else if (one.type === 'Arc') {
+                    rows.push(['Radius', lengthText(one.radius)], ['Arc Length', lengthText(one.length)], ['Angle', degrees(one.angle)]);
+                } else {
+                    rows.push(['Length', lengthText(one.length)]);
+                }
+                return rows;
+            }
+            const { gap, pair } = closestBetween(one, two);
+            const delta = pair[1].clone().sub(pair[0]);
+            rows.push(['Distance', lengthText(gap)]);
+            // Two parallel flat faces: how far apart their planes are.
+            if (one.normal && two.normal && Math.abs(one.normal.dot(two.normal)) > 0.99996) {
+                rows.push(['Plane to Plane', lengthText(Math.abs(one.normal.dot(two.centre.clone().sub(one.centre))))]);
+            }
+            rows.push(['\u0394X', lengthText(Math.abs(delta.x))], ['\u0394Y', lengthText(Math.abs(delta.y))], ['\u0394Z', lengthText(Math.abs(delta.z))]);
+            const axis = (pick) => pick.direction || pick.normal;
+            if (axis(one) && axis(two)) {
+                let angle = axis(one).angleTo(axis(two));
+                angle = Math.min(angle, Math.PI - angle);
+                // A line against a face: the angle to the face, not its normal.
+                if (Boolean(one.normal) !== Boolean(two.normal)) angle = Math.PI / 2 - angle;
+                rows.push(['Angle', degrees(angle)]);
+            }
+            const centre = (pick) => pick.center || (pick.type === 'Point' ? pick.point : null);
+            if ((one.center || two.center) && centre(one) && centre(two)) {
+                rows.push(['Centre to Centre', lengthText(centre(one).distanceTo(centre(two)))]);
+            }
+            if (gap > 0) marks.add(lineBetween(pair), dots(pair, BETWEEN));
+            return rows;
+        }
+
+        function lineBetween(pair) {
+            const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pair),
+                new THREE.LineBasicMaterial({ color: BETWEEN, depthTest: false }));
+            line.renderOrder = 22;
+            return line;
+        }
+
+        function setPicks(next) {
+            picks = next;
+            marks.clear();
+            picks.forEach(mark);
+            const head = el('div', 'rv-fusion-dialog-head');
+            const title = el('span', 'rv-fusion-dialog-title');
+            title.append(el('span', '', 'MEASURE'));
+            const close = button('rv-fusion-dialog-close', '&times;', 'Clear the selection');
+            close.addEventListener('click', () => setPicks([]));
+            head.append(title, close);
+            const body = el('div', 'rv-fusion-dialog-body');
+            const list = el('dl', 'rv-fusion-params');
+            const row = (label, value, note) => {
+                const item = el('div', 'rv-fusion-param');
+                const cell = el('dd');
+                cell.append(el('span', 'rv-fusion-param-value', value));
+                if (note) item.title = note;
+                item.append(el('dt', '', label), cell);
+                list.append(item);
+            };
+            picks.forEach((pick, k) => row(`Selection ${k + 1}`, describe(pick), pick.label));
+            if (picks.length) results().forEach(([label, value]) => row(label, value));
+            if (picks.length) body.append(list);
+            body.append(el('p', 'rv-fusion-dialog-note', picks.length === 1
+                ? 'Click something else to measure between them.'
+                : 'Click again to start over. Esc clears it.'));
+            panel.replaceChildren(head, body);
+            panel.hidden = !picks.length;
+            render();
+        }
+        escapes.push(() => {
+            if (!picks.length) return false;
+            setPicks([]);
+            return true;
+        });
+
+        // ---- the browser, laid out as Fusion lays it out ----
+        // The root component holds Document Settings and Named Views, then
+        // each component (the root first) its Origin, Bodies and Sketches,
+        // with the other components nested under the root as occurrences.
+        const tree = el('ul', 'rv-fusion-tree');
+        const root = entry({
+            label: design.name || design.rootName || 'Design',
+            icon: COMPONENT_ICON, object: model, onChange: changed,
+        });
+        tree.append(root.item);
+        const raw = new THREE.Box3().setFromObject(model);
+        const span = raw.isEmpty() ? 1 : raw.getSize(new THREE.Vector3()).length() / 4;
+
+        const settings = entry({ label: 'Document Settings', icon: FOLDER_ICON, open: false });
+        settings.children.append(setLeaf(entry({ label: `Units: ${unit}`, icon: SETTING_ICON })).item);
+        root.children.append(settings.item);
+        const views = entry({ label: 'Named Views', icon: FOLDER_ICON, open: false });
+        for (const [label, direction] of [['TOP', [0, 1, 0.0001]], ['FRONT', [0, 0, 1]], ['RIGHT', [1, 0, 0]], ['HOME', [1, 0.8, 1]]]) {
+            views.children.append(setLeaf(entry({ label, icon: VIEW_ICON,
+                onSelect: () => (label === 'HOME' ? fit() : lookFrom(new THREE.Vector3(...direction))), selectTitle: `Look at the design from the ${label.toLowerCase()}` })).item);
+        }
+        root.children.append(views.item);
+
+        // Fusion's origin: three axes and three planes, hidden to start.
+        function originObject() {
+            const group = new THREE.Group();
+            group.visible = false;
+            const axis = (to, color) => new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), to]),
+                new THREE.LineBasicMaterial({ color }));
+            group.add(axis(new THREE.Vector3(span, 0, 0), AXIS_X), axis(new THREE.Vector3(0, span, 0), AXIS_Y), axis(new THREE.Vector3(0, 0, span), AXIS_Z));
+            const square = (a, b) => new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints([
+                new THREE.Vector3(), a.clone(), a.clone().add(b), b.clone(),
+            ].map((p) => p.multiplyScalar(0.8))), new THREE.LineBasicMaterial({ color: 0xe0a030 }));
+            const [x, y, z] = [new THREE.Vector3(span, 0, 0), new THREE.Vector3(0, span, 0), new THREE.Vector3(0, 0, span)];
+            group.add(square(x, y), square(x, z), square(y, z));
+            return group;
+        }
+        function originEntry(group) {
+            const object = originObject();
+            group.add(object);
+            const node = entry({ label: 'Origin', icon: FOLDER_ICON, object, onChange: changed, open: false });
+            for (const label of ['O', 'X', 'Y', 'Z', 'XY', 'XZ', 'YZ']) node.children.append(setLeaf(entry({ label, icon: ORIGIN_ICON })).item);
+            return node.item;
+        }
+
+        const copies = new Map();
+        components.forEach((component, index) => {
+            const group = new THREE.Group();
+            model.add(group);
+            let parent = root.children;
+            if (index) {
+                // Fusion shows each placed copy (an occurrence) of a
+                // component as its name and the copy's number.
+                const name = component.name || `Component${index}`;
+                copies.set(name, (copies.get(name) || 0) + 1);
+                const node = entry({ label: `${name}:${copies.get(name)}`, icon: COMPONENT_ICON, object: group, onChange: changed,
+                    onSelect: () => select(group), open: false });
+                rows.set(group, node.row);
+                root.children.append(node.item);
+                parent = node.children;
+            }
+            parent.append(originEntry(group));
+
+            const hidden = component.hidden || [];
+            if (component.bodies.length || hidden.length) {
+                const bodies = new THREE.Group();
+                group.add(bodies);
+                const folder = entry({ label: 'Bodies', icon: FOLDER_ICON, object: bodies, onChange: changed,
+                    note: String(component.bodies.length + hidden.length) });
+                parent.append(folder.item);
+                const items = [
+                    ...component.bodies.map((body, k) => ({ name: body.name || `Body (${k + 1})`, body })),
+                    ...hidden.map((name) => ({ name, body: null })),
+                ].sort(byNumber);
+                for (const { name, body } of items) {
+                    let object = null;
+                    if (body) {
+                        object = bodyObject(body, name);
+                        bodies.add(object);
+                        meshes.push(object.children[0]);
+                    }
+                    const node = setLeaf(entry({ label: name, icon: BODY_ICON, object, onChange: changed, off: !body,
+                        onSelect: object ? () => select(object) : null }));
+                    if (object) rows.set(object, node.row);
+                    folder.children.append(node.item);
+                }
+            }
+            if (component.sketches.length) {
+                // Hidden to start, as a finished design usually has them: the
+                // bodies are what a reviewer looks at first.
+                const sketches = new THREE.Group();
+                sketches.visible = false;
+                group.add(sketches);
+                const folder = entry({ label: 'Sketches', icon: FOLDER_ICON, object: sketches, onChange: changed,
+                    open: false, note: String(component.sketches.length) });
+                parent.append(folder.item);
+                component.sketches.forEach((sketch, k) => {
+                    const name = sketch.name || `Sketch (${k + 1})`;
+                    const object = sketchObject(sketch, name);
+                    sketches.add(object);
+                    if (sketch.name && sketch.lines) sketchesByName.set(sketch.name, object);
+                    folder.children.append(setLeaf(entry({ label: name, icon: ICONS.sketch, object, onChange: changed })).item);
+                });
+            }
+        });
+        card.querySelector('[data-fusion-tree]').replaceChildren(tree);
+        if (design.references.length) {
+            card.querySelector('[data-fusion-tree]').append(el('p', 'rv-fusion-note', `References ${design.references.join(', ')} (not drawn).`));
+        }
+
+        // Y up or Z up, as the design's modelling orientation says (Z up when
+        // the file doesn't say). As in Fusion, the grid lies on the two other
+        // axes, and the grid, the origin and the ViewCube always agree.
+        let zUp = design.upAxis !== 'y';
+        const upButton = tools.querySelector('[data-fusion-up]');
+
+        // From the given direction (the view's, with up as up), or the home view.
+        function fit(direction) {
+            tween++;
+            const from = (direction instanceof THREE.Vector3 ? direction : new THREE.Vector3(1, 0.8, 1)).clone().normalize();
+            model.rotation.x = zUp ? -Math.PI / 2 : 0;
+            model.updateMatrixWorld(true);
+            if (selected) placePivot();
+            grid.material.uniforms.otherColor.value.set(zUp ? AXIS_Y : AXIS_Z);
+            upAxis.material.color.set(zUp ? AXIS_Z : AXIS_Y);
+            model.updateMatrixWorld(true);
+            // Only what is shown counts, so a stray construction line far
+            // away in a hidden sketch doesn't shrink the model to a dot.
+            const box = new THREE.Box3();
+            model.traverse((object) => {
+                if ((object.isMesh || object.isLineSegments) && object.parent !== marks && isShown(object)) box.expandByObject(object);
+            });
+            if (box.isEmpty()) box.setFromObject(model);
+            placeGrid(box);
+            const sphere = box.getBoundingSphere(new THREE.Sphere());
+            const radius = sphere.radius || 1;
+            const distance = (radius / Math.sin(halfFov)) * 0.95;
+            for (const each of [perspective, orthographic]) {
+                each.near = distance / 1000;
+                each.far = distance * 20;
+            }
+            orthographic.zoom = 1;
+            sizeOrthographic(distance * Math.tan(halfFov));
+            camera.position.copy(sphere.center).add(from.multiplyScalar(distance));
+            camera.updateProjectionMatrix();
+            controls.target.copy(sphere.center);
+            controls.update();
+            upButton.textContent = zUp ? 'Z up' : 'Y up';
+            render();
+        }
+
+        // ---- the ground grid, as Fusion draws it ----
+        // A square on the design's ground plane (XY for a Z-up design) a
+        // little bigger than the design and centred under it, with thin lines
+        // every power of ten of the design's unit and slightly stronger ones
+        // every ten. The fine lines fade out where they'd crowd, and the
+        // whole square fades out towards its edge.
+        const unitBase = unit === 'in' ? 2.54 : 1;
+        const minorStep = unitBase * 10 ** Math.round(Math.log10(Math.max(span * 4, 1e-3) / 20 / unitBase));
+        const grid = new THREE.Mesh(new THREE.PlaneGeometry(2, 2).rotateX(-Math.PI / 2), new THREE.ShaderMaterial({
+            transparent: true, depthWrite: false, side: THREE.DoubleSide,
+            polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 4,
+            uniforms: {
+                minor: { value: minorStep }, major: { value: minorStep * 10 },
+                minorColor: { value: new THREE.Color() }, majorColor: { value: new THREE.Color() },
+                centre: { value: new THREE.Vector2() }, extent: { value: 1 },
+                xColor: { value: new THREE.Color(AXIS_X) }, otherColor: { value: new THREE.Color(AXIS_Y) },
+            },
+            vertexShader: `
+                varying vec3 vWorld;
+                void main() {
+                    vec4 world = modelMatrix * vec4(position, 1.0);
+                    vWorld = world.xyz;
+                    gl_Position = projectionMatrix * viewMatrix * world;
+                }`,
+            fragmentShader: `
+                uniform float minor;
+                uniform float major;
+                uniform vec3 minorColor;
+                uniform vec3 majorColor;
+                uniform vec2 centre;
+                uniform vec3 xColor;
+                uniform vec3 otherColor;
+                uniform float extent;
+                varying vec3 vWorld;
+                float lines(vec2 p, float step) {
+                    vec2 c = p / step;
+                    vec2 g = abs(fract(c - 0.5) - 0.5) / fwidth(c);
+                    return 1.0 - min(min(g.x, g.y), 1.0);
+                }
+                void main() {
+                    vec2 p = vWorld.xz;
+                    float pixel = max(fwidth(p.x), fwidth(p.y));
+                    float a = lines(p, minor) * (1.0 - smoothstep(minor * 0.08, minor * 0.25, pixel)) * 0.55;
+                    float b = lines(p, major) * 0.8;
+                    vec2 d = abs(p - centre) / extent;
+                    float edge = 1.0 - smoothstep(0.7, 1.0, max(d.x, d.y));
+                    // The axes through the origin, a little wider: X along
+                    // world x, and the grid's other axis (Y when Z is up, Z
+                    // when Y is up) along world z.
+                    vec2 w = fwidth(p) * 1.5;
+                    float onX = 1.0 - min(abs(p.y) / w.y, 1.0);
+                    float onOther = 1.0 - min(abs(p.x) / w.x, 1.0);
+                    float axis = max(onX, onOther);
+                    float alpha = max(max(a, b), axis) * edge;
+                    if (alpha < 0.01) discard;
+                    vec3 line = b >= a ? majorColor : minorColor;
+                    if (axis > 0.0) line = mix(line, onX >= onOther ? xColor : otherColor, axis);
+                    gl_FragColor = vec4(line, alpha);
+                    #include <colorspace_fragment>
+                }`,
+        }));
+        grid.renderOrder = -1;
+        three.add(grid);
+        // Fusion's origin point at the middle of the axes.
+        const originDot = new THREE.Points(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3()]),
+            new THREE.PointsMaterial({ color: 0xf2a33a, size: 7, sizeAttenuation: false }));
+        three.add(originDot);
+        // The up axis, standing up from the origin.
+        const upAxis = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(0, 1, 0)]),
+            new THREE.LineBasicMaterial({ color: AXIS_Z }));
+        three.add(upAxis);
+        // Under what is shown, out to half its size again, in whole major steps.
+        function placeGrid(box) {
+            const size = box.getSize(new THREE.Vector3());
+            const centre = box.getCenter(new THREE.Vector3());
+            const major = minorStep * 10;
+            const extent = Math.max(major, Math.ceil((Math.max(size.x, size.z) * 0.75 + major * 0.5) / major) * major);
+            const x = Math.round(centre.x / minorStep) * minorStep;
+            const z = Math.round(centre.z / minorStep) * minorStep;
+            grid.position.set(x, 0, z);
+            grid.scale.setScalar(extent);
+            grid.material.uniforms.centre.value.set(x, z);
+            grid.material.uniforms.extent.value = extent;
+            upAxis.scale.setScalar(extent * 0.5);
+        }
+
+        // ---- the ViewCube ----
+        // Top right, styled like Onshape's: a light cube with the design's
+        // X/Y/Z triad along its edges and arrows around it that turn the view
+        // 90 degrees. Click a face, edge or corner to look from there, drag
+        // it to orbit, and the house goes back to the home view.
+        // Its faces are the view's own (TOP is up on screen whichever axis
+        // the design calls up), the same ones the Named Views use.
+        const cubeBox = el('div', 'rv-fusion-cube');
+        const cubeRenderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        cubeRenderer.setClearColor(0x000000, 0);
+        cubeRenderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+        cubeRenderer.setSize(104, 104);
+        const homeButton = button('rv-fusion-cube-home', HOME_ICON, 'Home view');
+        const ARROW = SVG('<path d="M8 3.5L13 11H3z" fill="currentColor"/>');
+        const turnButtons = [['up', 'Turn the view up 90°'], ['down', 'Turn the view down 90°'],
+            ['left', 'Turn the view left 90°'], ['right', 'Turn the view right 90°']]
+            .map(([way, title]) => {
+                const b = button(`rv-fusion-cube-turn is-${way}`, ARROW, title);
+                b.dataset.way = way;
+                return b;
+            });
+        cubeBox.append(cubeRenderer.domElement, homeButton, ...turnButtons);
+        stage.append(cubeBox);
+        const cubeScene = new THREE.Scene();
+        const cubeCamera = new THREE.OrthographicCamera(-2.15, 2.15, 2.15, -2.15, 0.1, 10);
+        const LABELS = ['RIGHT', 'LEFT', 'TOP', 'BOTTOM', 'FRONT', 'BACK'];
+        const cubeMaterials = LABELS.map(() => new THREE.MeshBasicMaterial());
+        const cube = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2), cubeMaterials);
+        const cubeEdges = new THREE.LineSegments(new THREE.EdgesGeometry(cube.geometry), new THREE.LineBasicMaterial());
+        const hover = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({
+            color: 0x4aa3e8, transparent: true, opacity: 0.5, depthTest: false,
+        }));
+        hover.visible = false;
+        // The design's axes, from the cube's corner where all three start,
+        // so they run along its edges, hidden behind it, and out past them,
+        // as in Onshape.
+        const triad = new THREE.Group();
+        for (const [axis, color, letter] of [[new THREE.Vector3(1, 0, 0), AXIS_X, 'X'],
+            [new THREE.Vector3(0, 1, 0), AXIS_Y, 'Y'], [new THREE.Vector3(0, 0, 1), AXIS_Z, 'Z']]) {
+            const material = new THREE.MeshBasicMaterial({ color });
+            const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 2.7, 8), material);
+            const tip = new THREE.Mesh(new THREE.ConeGeometry(0.13, 0.34, 12), material);
+            shaft.position.y = 1.35;
+            tip.position.y = 2.85;
+            const arm = new THREE.Group();
+            arm.add(shaft, tip);
+            arm.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), axis);
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = 64;
+            const g = canvas.getContext('2d');
+            g.fillStyle = `#${new THREE.Color(color).getHexString()}`;
+            g.font = '700 44px system-ui, sans-serif';
+            g.textAlign = 'center';
+            g.textBaseline = 'middle';
+            g.fillText(letter, 32, 34);
+            const map = new THREE.CanvasTexture(canvas);
+            map.colorSpace = THREE.SRGBColorSpace;
+            const label = new THREE.Sprite(new THREE.SpriteMaterial({ map, depthTest: false }));
+            label.scale.setScalar(0.5);
+            label.position.copy(axis).multiplyScalar(3.3);
+            triad.add(arm, label);
+        }
+        cubeScene.add(cube, cubeEdges, triad, hover);
+        afterRender.push(() => {
+            cubeCamera.position.copy(camera.position).sub(controls.target).normalize().multiplyScalar(4);
+            cubeCamera.up.copy(camera.up);
+            cubeCamera.lookAt(0, 0, 0);
+            triad.quaternion.copy(model.quaternion);
+            triad.position.set(-1, -1, -1).applyQuaternion(model.quaternion);
+            cubeRenderer.render(cubeScene, cubeCamera);
+        });
+
+        function paintCube(dark) {
+            // A light cube in both themes, as Onshape draws it, a touch
+            // dimmer on a dark page so it doesn't glare.
+            LABELS.forEach((label, k) => {
+                const canvas = document.createElement('canvas');
+                canvas.width = canvas.height = 128;
+                const g = canvas.getContext('2d');
+                g.fillStyle = dark ? '#d9dee4' : '#f7f8fa';
+                g.fillRect(0, 0, 128, 128);
+                g.strokeStyle = dark ? '#b9c1ca' : '#dde1e6';
+                g.lineWidth = 6;
+                g.strokeRect(5, 5, 118, 118);
+                g.fillStyle = '#3b4148';
+                g.font = '600 24px system-ui, sans-serif';
+                g.textAlign = 'center';
+                g.textBaseline = 'middle';
+                g.fillText(label, 64, 66);
+                cubeMaterials[k].map?.dispose();
+                cubeMaterials[k].map = new THREE.CanvasTexture(canvas);
+                cubeMaterials[k].map.colorSpace = THREE.SRGBColorSpace;
+                cubeMaterials[k].needsUpdate = true;
+            });
+            cubeEdges.material.color.set(dark ? 0x7d8792 : 0x9aa3ad);
+            // Fusion's grid: thin grey lines, the major ones only a little stronger.
+            grid.material.uniforms.minorColor.value.set(dark ? 0x34485d : 0xc9cfd6);
+            grid.material.uniforms.majorColor.value.set(dark ? 0x46607a : 0xaeb6bf);
+        }
+        // The page's colour scheme, as the rest of the card follows it.
+        const scheme = matchMedia('(prefers-color-scheme: dark)');
+        paintCube(scheme.matches);
+        scheme.addEventListener('change', () => { paintCube(scheme.matches); render(); });
+
+        // The face, edge or corner under the pointer, as the direction to
+        // look from: one axis for a face, two for an edge, three for a corner.
+        const cubeRay = new THREE.Raycaster();
+        function cubeRegion(event) {
+            const rect = cubeRenderer.domElement.getBoundingClientRect();
+            cubeRay.setFromCamera(new THREE.Vector2(
+                ((event.clientX - rect.left) / rect.width) * 2 - 1,
+                -((event.clientY - rect.top) / rect.height) * 2 + 1,
+            ), cubeCamera);
+            const hit = cubeRay.intersectObject(cube, false)[0];
+            if (!hit) return null;
+            const sign = (v) => (Math.abs(v) > 0.6 ? Math.sign(v) : 0);
+            return new THREE.Vector3(sign(hit.point.x), sign(hit.point.y), sign(hit.point.z));
+        }
+        function showHover(region) {
+            hover.visible = Boolean(region);
+            if (region) {
+                for (const axis of ['x', 'y', 'z']) {
+                    hover.position[axis] = region[axis] * 0.81;
+                    hover.scale[axis] = region[axis] ? 0.42 : 1.2;
+                }
+            }
+            render();
+        }
+
+        let cubeDown = null;
+        const canvasOfCube = cubeRenderer.domElement;
+        canvasOfCube.addEventListener('pointerdown', (event) => {
+            cubeDown = { x: event.clientX, y: event.clientY, dragged: false };
+            canvasOfCube.setPointerCapture(event.pointerId);
+        });
+        canvasOfCube.addEventListener('pointermove', (event) => {
+            if (!cubeDown) { showHover(cubeRegion(event)); return; }
+            const dx = event.clientX - cubeDown.x;
+            const dy = event.clientY - cubeDown.y;
+            if (!cubeDown.dragged && Math.hypot(dx, dy) < 3) return;
+            cubeDown.dragged = true;
+            cubeDown.x = event.clientX;
+            cubeDown.y = event.clientY;
+            tween++;
+            const offset = camera.position.clone().sub(controls.target);
+            const turn = new THREE.Spherical().setFromVector3(offset);
+            turn.theta -= dx * 0.012;
+            turn.phi = Math.min(Math.PI - 1e-3, Math.max(1e-3, turn.phi - dy * 0.012));
+            camera.position.copy(controls.target).add(offset.setFromSpherical(turn));
+            hover.visible = false;
+            controls.update();
+        });
+        canvasOfCube.addEventListener('pointerup', (event) => {
+            const down = cubeDown;
+            cubeDown = null;
+            if (down && !down.dragged) {
+                const region = cubeRegion(event);
+                if (region) lookFrom(region);
+            }
+        });
+        canvasOfCube.addEventListener('pointerleave', () => { if (!cubeDown) showHover(null); });
+        homeButton.addEventListener('click', () => fit());
+        // The arrows turn the view 90 degrees: left and right about the
+        // vertical, up and down about the screen's horizontal.
+        for (const b of turnButtons) {
+            b.addEventListener('click', () => {
+                const from = camera.position.clone().sub(controls.target).normalize();
+                const right = new THREE.Vector3().crossVectors(camera.up, from).normalize();
+                const [axis, angle] = {
+                    left: [new THREE.Vector3(0, 1, 0), -Math.PI / 2], right: [new THREE.Vector3(0, 1, 0), Math.PI / 2],
+                    up: [right, -Math.PI / 2], down: [right, Math.PI / 2],
+                }[b.dataset.way];
+                lookFrom(from.applyAxisAngle(axis, angle));
+            });
+        }
+
+        // Turns the camera to look from the given direction (the view's,
+        // with up as up), keeping its distance, in a short animation.
+        let tween = 0;
+        function lookFrom(direction) {
+            const to = direction.clone().normalize();
+            // Straight down or up, tipped a hair so the front is at the bottom.
+            if (Math.abs(to.y) > 0.9999) to.set(0, Math.sign(to.y), 1e-4).normalize();
+            const target = controls.target.clone();
+            const distance = camera.position.distanceTo(target);
+            const from = camera.position.clone().sub(target).normalize();
+            const turn = new THREE.Quaternion().setFromUnitVectors(from, to);
+            const start = performance.now();
+            const id = ++tween;
+            const step = (now) => {
+                if (id !== tween) return;
+                const t = Math.min(1, (now - start) / 300);
+                const eased = t * (2 - t);
+                const way = from.clone().applyQuaternion(new THREE.Quaternion().slerp(turn, eased));
+                camera.position.copy(target).addScaledVector(way, distance);
+                controls.update();
+                if (t < 1) requestAnimationFrame(step);
+            };
+            requestAnimationFrame(step);
+        }
+
+        // The orthographic frustum for the given half height at zoom 1.
+        function sizeOrthographic(half) {
+            const aspect = stage.clientWidth / Math.max(stage.clientHeight, 1) || 1;
+            orthographic.top = half;
+            orthographic.bottom = -half;
+            orthographic.left = -half * aspect;
+            orthographic.right = half * aspect;
+            orthographic.updateProjectionMatrix();
+        }
+
+        // Swaps cameras, keeping the view and how big the design looks.
+        const projectionButton = tools.querySelector('[data-fusion-projection]');
+        function setProjection(ortho) {
+            const from = camera;
+            const to = ortho ? orthographic : perspective;
+            projectionButton.textContent = ortho ? 'Orthographic' : 'Perspective';
+            if (from === to) return;
+            tween++;
+            const offset = from.position.clone().sub(controls.target);
+            if (ortho) {
+                orthographic.zoom = 1;
+                sizeOrthographic(offset.length() * Math.tan(halfFov));
+            } else {
+                const half = orthographic.top / orthographic.zoom;
+                offset.setLength(half / Math.tan(halfFov));
+            }
+            to.position.copy(controls.target).add(offset);
+            to.up.copy(from.up);
+            to.near = from.near;
+            to.far = Math.max(from.far, offset.length() * 20);
+            to.updateProjectionMatrix();
+            to.add(key);
+            camera = to;
+            controls.object = camera;
+            gizmo.camera = camera;
+            controls.update();
+            render();
+        }
+        projectionButton.addEventListener('click', () => setProjection(!camera.isOrthographicCamera));
+        setProjection(true);
+
+        tools.querySelector('[data-fusion-fit]').addEventListener('click', () => fit());
+        upButton.addEventListener('click', () => { zUp = !zUp; fit(); });
+        tools.querySelectorAll('[data-fusion-scene]').forEach((b) => { b.hidden = false; });
+
+        function resize() {
+            const width = stage.clientWidth;
+            const height = stage.clientHeight;
+            if (!width || !height) return;
+            renderer.setSize(width, height);
+            perspective.aspect = width / height;
+            perspective.updateProjectionMatrix();
+            sizeOrthographic(orthographic.top);
+            render();
+        }
+        new ResizeObserver(resize).observe(stage);
+        resize();
+        fit();
+
+        return {
+            // Lights up the named sketch, or clears the light when there's none.
+            pick(name) {
+                picked.clear();
+                const sketch = name && sketchesByName.get(name);
+                if (sketch) {
+                    const line = new THREE.LineSegments(sketch.geometry, new THREE.LineBasicMaterial({ color: PICKED, depthTest: false }));
+                    line.userData = sketch.userData;
+                    line.renderOrder = 10;
+                    picked.add(line);
+                }
+                render();
+                return Boolean(sketch);
+            },
+        };
+    }
+
+    // A read-only take on Fusion's Edit Feature dialog.
+    function showFeature(step, lit) {
+        const kind = kindOf(step.name);
+        const head = el('div', 'rv-fusion-dialog-head');
+        const title = el('span', 'rv-fusion-dialog-title');
+        title.innerHTML = ICONS[kind];
+        title.append(el('span', '', TITLES[kind].toUpperCase()), el('span', 'rv-fusion-dialog-name', step.name));
+        const close = button('rv-fusion-dialog-close', '&times;', 'Close');
+        close.addEventListener('click', () => hideFeature());
+        head.append(title, close);
+
+        const body = el('div', 'rv-fusion-dialog-body');
+        const settings = settingsOf(step, kind);
+        if (settings.length) {
+            const list = el('dl', 'rv-fusion-params rv-fusion-settings');
+            for (const [label, value] of settings) {
+                const row = el('div', 'rv-fusion-param');
+                const cell = el('dd');
+                cell.append(el('span', 'rv-fusion-param-value rv-fusion-setting', value));
+                row.append(el('dt', '', label), cell);
+                list.append(row);
+            }
+            body.append(list);
+        }
+        if (step.parameters.length) {
+            const list = el('dl', 'rv-fusion-params');
+            for (const parameter of step.parameters) {
+                const row = el('div', 'rv-fusion-param');
+                const value = el('dd');
+                value.append(el('span', 'rv-fusion-param-value', parameter.expression), el('span', 'rv-fusion-param-name', parameter.name));
+                row.append(el('dt', '', roleLabel(parameter.role)), value);
+                list.append(row);
+            }
+            body.append(list);
+        } else {
+            body.append(el('p', 'rv-fusion-dialog-empty', step.sketch
+                ? 'This sketch has no dimensions.'
+                : 'This feature has no numeric parameters.'));
+        }
+        const notes = [];
+        if (lit) notes.push('Shown in orange in the canvas.');
+        notes.push(step.operation
+            ? 'Read-only, as saved. The operation is read from the file; the other settings follow from the saved parameters.'
+            : 'Read-only, as saved. Settings follow from the parameters the feature saved.');
+        body.append(el('p', 'rv-fusion-dialog-note', notes.join(' ')));
+        dialog.replaceChildren(head, body);
+        dialog.hidden = false;
+    }
+
+    let clearStep = () => {};
+    function hideFeature() {
+        if (dialog.hidden) return false;
+        dialog.hidden = true;
+        clearStep();
+        return true;
+    }
+    escapes.push(hideFeature);
+
+    function timeline(steps, viewer) {
+        const bar = card.querySelector('[data-fusion-timeline]');
+        const track = bar.querySelector('[data-fusion-steps]');
+        const label = bar.querySelector('[data-fusion-step]');
+        if (!steps.length) {
+            label.textContent = 'No timeline: this design has no recorded history, so it was most likely direct-modelled.';
+            label.hidden = false;
+            return;
+        }
+        let current = null;
+        clearStep = () => {
+            current?.classList.remove('is-current');
+            current = null;
+            viewer?.pick(null);
+        };
+        steps.forEach((step, k) => {
+            const item = button(`rv-fusion-step is-${kindOf(step.name)}`, ICONS[kindOf(step.name)], `${step.name} (step ${k + 1} of ${steps.length})`);
+            item.addEventListener('click', () => {
+                if (current === item) { hideFeature(); return; }
+                current?.classList.remove('is-current');
+                current = item;
+                item.classList.add('is-current');
+                item.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+                const lit = viewer ? viewer.pick(step.sketch ? step.name : null) : false;
+                showFeature(step, lit);
+            });
+            track.append(item);
+        });
+        // One row that scrolls sideways; a plain mouse wheel scrolls it too.
+        track.addEventListener('wheel', (event) => {
+            if (event.ctrlKey || Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return;
+            if (track.scrollWidth <= track.clientWidth) return;
+            event.preventDefault();
+            track.scrollLeft += event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
+        }, { passive: false });
+    }
+}

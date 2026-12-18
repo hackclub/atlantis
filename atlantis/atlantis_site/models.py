@@ -389,6 +389,20 @@ class Project(models.Model):
 		return media_url(self.editor_model_url)
 
 	@property
+	def fusion_preview_url(self):
+		"""Where the review pages fetch an uploaded Fusion design to preview it.
+
+		Only files stored here: a link to another site can't be read from the
+		page, so it gets no preview.
+		"""
+		key = self.editor_model_url
+		if not key or key.startswith(("http://", "https://")):
+			return ""
+		if os.path.splitext(key)[1].lower() not in (".f3d", ".f3z"):
+			return ""
+		return media_url(key)
+
+	@property
 	def image_display_url(self):
 		return media_url(self.image_url)
 	

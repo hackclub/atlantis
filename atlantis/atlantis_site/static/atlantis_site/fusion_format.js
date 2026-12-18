@@ -1,0 +1,969 @@
+// Reads a Fusion design (.f3d, or the .f3z archive that wraps one) far enough
+// to preview it: the bodies and sketches Fusion last drew, and the timeline.
+//
+// Nothing here rebuilds geometry. A saved design carries the display meshes
+// Fusion itself drew (OGS.BlobFolder: a "world" scene graph and the
+// "stream_mesh_000" buffers it points into), so a preview is a matter of
+// slicing those buffers. The timeline comes from the design segment, where
+// every feature is stored as a record holding its name, its number and the id
+// of the feature before it.
+//
+// The format is undocumented, so every read is defensive: a record that does
+// not parse is skipped, and a design with no mesh cache or no timeline says so
+// rather than failing. Pure, with no imports, so it can run outside a browser;
+// the caller passes in a Zstandard decoder (newer Fusion compresses with it).
+
+const utf16 = new TextDecoder('utf-16le');
+const utf8 = new TextDecoder();
+
+// ---------- zip ----------
+
+// The archive's entries by name. Fusion writes small archives (no zip64), and
+// only the central directory is trusted for sizes.
+function listZip(bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let end = -1;
+    for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) {
+        if (view.getUint32(i, true) === 0x06054b50) { end = i; break; }
+    }
+    if (end < 0) throw new Error('not a zip archive');
+    const count = view.getUint16(end + 10, true);
+    let at = view.getUint32(end + 16, true);
+    const entries = new Map();
+    for (let n = 0; n < count && view.getUint32(at, true) === 0x02014b50; n++) {
+        const method = view.getUint16(at + 10, true);
+        const packed = view.getUint32(at + 20, true);
+        const size = view.getUint32(at + 24, true);
+        const nameLength = view.getUint16(at + 28, true);
+        const skip = nameLength + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
+        const header = view.getUint32(at + 42, true);
+        const name = utf8.decode(bytes.subarray(at + 46, at + 46 + nameLength));
+        at += 46 + skip;
+        if (name.endsWith('/')) continue;
+        const data = header + 30 + view.getUint16(header + 26, true) + view.getUint16(header + 28, true);
+        entries.set(name, { method, size, raw: bytes.subarray(data, data + packed) });
+    }
+    return entries;
+}
+
+async function unzipEntry(entry, zstd) {
+    if (entry.method === 0) return entry.raw;
+    if (entry.method === 8) {
+        const stream = new Blob([entry.raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+        return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+    if (entry.method === 93) return zstd(entry.raw);
+    throw new Error(`unsupported compression (${entry.method})`);
+}
+
+// ---------- labels ----------
+
+// The scene graph and the design segment both write strings as a u32 length
+// then UTF-16. Walking the buffer once for every length-prefixed ASCII string
+// in `wanted` gives each one's position, in file order.
+function findLabels(bytes, wanted) {
+    const found = [];
+    const lengths = new Set([...wanted].map((label) => label.length));
+    for (let i = 0; i + 8 < bytes.length; i++) {
+        const length = bytes[i];
+        if (!lengths.has(length) || bytes[i + 1] || bytes[i + 2] || bytes[i + 3] || bytes[i + 5]) continue;
+        const start = i + 4;
+        if (start + length * 2 > bytes.length) continue;
+        let label = '';
+        for (let k = 0; k < length; k++) {
+            const lo = bytes[start + k * 2];
+            if (bytes[start + k * 2 + 1] || lo < 0x20 || lo > 0x7e) { label = null; break; }
+            label += String.fromCharCode(lo);
+        }
+        if (label && wanted.has(label)) found.push({ label, at: i, end: start + length * 2 });
+    }
+    return found;
+}
+
+// ---------- display meshes ----------
+
+// Primitive types are Direct3D's topology numbers.
+const LINE_LIST = 2;
+const LINE_STRIP = 3;
+const TRIANGLE_LIST = 4;
+const TRIANGLE_STRIP = 5;
+
+// The labels that say what the next mesh draws, and the ones that close a
+// group: the faces and edges before a "Body" are that body's, the curves
+// before a "Sketch3D" that sketch's.
+const ROLES = new Set(['Face', 'Edge', 'SketchCurve', 'ProfileFace', 'ProfileEdge', 'SketchConstraint',
+    'SketchDimension', 'OriginPlane', 'OriginAxis', 'OriginPoint', 'FTextNode', 'WorkGeometryClientType']);
+const CLOSERS = new Set(['Body', 'Sketch3D', 'Component']);
+// A component's content is drawn in its own coordinates, inside a
+// "SingleNodeWorld", closed by a "Component" label and then an "Instance"
+// node: the occurrence, whose transform places that content in the design.
+// Content outside those worlds belongs to the root component.
+const WORLD = 'SingleNodeWorld';
+const INSTANCE = 'Instance';
+const MESH = 'OgsSimpleMesh';
+// A node's placement: a 4x4 float matrix, column by column, 5 bytes after
+// the label. The last one before a "Sketch3D" places that sketch's plane;
+// its curves are written in the sketch's own 2D coordinates.
+const TRANSFORM = 'TransformAttribute';
+// Written before a face's or a body's label with the id of the appearance
+// Fusion paints it with. A face's own appearance wins over its body's.
+const APPEARANCE = 'FProteinEffectAttribute';
+
+function readString(view, at, expected) {
+    const length = view.getUint32(at, true);
+    if (length > 64 || at + 4 + length * 2 > view.byteLength) return null;
+    const text = utf16.decode(new Uint8Array(view.buffer, view.byteOffset + at + 4, length * 2));
+    if (expected && text !== expected) return null;
+    return { text, end: at + 4 + length * 2 };
+}
+
+// One mesh record: its primitive type, then a vertex format (written out in
+// full the first time an id appears, by reference after that), the vertex
+// range in the stream, and, behind a flag byte, the index range. Every mesh
+// is read far enough to learn its format, since a later one may refer to it;
+// only wanted meshes are decoded.
+function readMesh(view, at, formats, stream, wanted) {
+    const primitive = view.getUint32(at + 24, true);
+    const formatLabel = readString(view, at + 31, 'VertexFormat');
+    if (!formatLabel) return null;
+    const id = readString(view, formatLabel.end);
+    if (!id) return null;
+    let q = id.end;
+    if (view.getUint32(q + 4, true) !== 0) {
+        const count = view.getUint32(q, true);
+        if (count > 16) return null;
+        let stride = 0;
+        let normal = -1;
+        for (let k = 0; k < count; k++) {
+            const type = view.getUint32(q + 4 + k * 24, true);
+            const semantic = view.getUint32(q + 8 + k * 24, true);
+            const offset = view.getUint32(q + 12 + k * 24, true);
+            stride = Math.max(stride, offset + type + 1);
+            if (semantic === 1) normal = offset;
+        }
+        formats.set(id.text, { stride, normal });
+        q += 4 + count * 24;
+    }
+    const format = formats.get(id.text);
+    if (!format || !wanted) return null;
+    const vertexAt = view.getUint32(q + 8, true);
+    const vertexBytes = view.getUint32(q + 12, true);
+    q += 16;
+    const strideBytes = format.stride * 4;
+    if (!strideBytes || vertexAt + vertexBytes > stream.byteLength || vertexBytes % strideBytes) return null;
+
+    const count = vertexBytes / strideBytes;
+    const data = new Float32Array(stream.buffer.slice(stream.byteOffset + vertexAt, stream.byteOffset + vertexAt + vertexBytes));
+    const positions = new Float32Array(count * 3);
+    const normals = format.normal >= 0 ? new Float32Array(count * 3) : null;
+    for (let v = 0; v < count; v++) {
+        const base = v * format.stride;
+        positions.set(data.subarray(base, base + 3), v * 3);
+        if (normals) normals.set(data.subarray(base + format.normal, base + format.normal + 3), v * 3);
+    }
+
+    let indices = null;
+    if (view.getUint8(q) === 1) {
+        const bufferLabel = readString(view, q + 1, 'AIndexBuffer');
+        const bufferId = bufferLabel && readString(view, bufferLabel.end);
+        if (!bufferId) return null;
+        const indexAt = view.getUint32(bufferId.end + 5, true);
+        const indexBytes = view.getUint32(bufferId.end + 9, true);
+        if (indexAt + indexBytes > stream.byteLength || indexBytes % 4) return null;
+        indices = new Uint32Array(stream.buffer.slice(stream.byteOffset + indexAt, stream.byteOffset + indexAt + indexBytes));
+        for (const index of indices) if (index >= count) return null;
+    }
+    return { primitive, positions, normals, indices };
+}
+
+// Triangle and line lists the viewer can draw as they are.
+function asTriangles(mesh) {
+    const order = mesh.indices || Uint32Array.from({ length: mesh.positions.length / 3 }, (_, k) => k);
+    if (mesh.primitive === TRIANGLE_LIST) return order;
+    if (mesh.primitive !== TRIANGLE_STRIP) return null;
+    const out = [];
+    for (let k = 0; k + 2 < order.length; k++) {
+        if (k % 2) out.push(order[k + 1], order[k], order[k + 2]);
+        else out.push(order[k], order[k + 1], order[k + 2]);
+    }
+    return Uint32Array.from(out);
+}
+
+// Line segments as pairs of points.
+function asSegments(mesh) {
+    const p = mesh.positions;
+    const order = mesh.indices || Uint32Array.from({ length: p.length / 3 }, (_, k) => k);
+    const pairs = [];
+    const step = mesh.primitive === LINE_LIST ? 2 : mesh.primitive === LINE_STRIP ? 1 : 0;
+    if (!step) return null;
+    for (let k = 0; k + 1 < order.length; k += step) {
+        const a = order[k] * 3;
+        const b = order[k + 1] * 3;
+        pairs.push(p[a], p[a + 1], p[a + 2], p[b], p[b + 1], p[b + 2]);
+    }
+    return Float32Array.from(pairs);
+}
+
+function merge(parts, size) {
+    const out = new Float32Array(parts.reduce((total, part) => total + part.length, 0));
+    let at = 0;
+    for (const part of parts) { out.set(part, at); at += part.length; }
+    return out.length >= size ? out : null;
+}
+
+// Where each part starts in merge(parts), counted in line segments: one part
+// is one curve (an edge or a sketch curve), which is what measuring picks.
+function starts(parts) {
+    const out = new Uint32Array(parts.length);
+    let at = 0;
+    parts.forEach((part, k) => { out[k] = at; at += part.length / 6; });
+    return out;
+}
+
+// The rigid matrix at `at`, or null if there isn't one there.
+function readPlacement(view, at) {
+    if (at + 64 > view.byteLength) return null;
+    const m = Array.from({ length: 16 }, (_, k) => view.getFloat32(at + k * 4, true));
+    if (m[3] || m[7] || m[11] || m[15] !== 1 || !m.every(Number.isFinite)) return null;
+    for (const c of [0, 4, 8]) if (Math.abs(Math.hypot(m[c], m[c + 1], m[c + 2]) - 1) > 1e-3) return null;
+    return m;
+}
+
+function place(lines, m) {
+    for (let k = 0; k < lines.length; k += 3) {
+        const [x, y, z] = [lines[k], lines[k + 1], lines[k + 2]];
+        lines[k] = m[0] * x + m[4] * y + m[8] * z + m[12];
+        lines[k + 1] = m[1] * x + m[5] * y + m[9] * z + m[13];
+        lines[k + 2] = m[2] * x + m[6] * y + m[10] * z + m[14];
+    }
+    return lines;
+}
+
+function rotate(vectors, m) {
+    for (let k = 0; k < vectors.length; k += 3) {
+        const [x, y, z] = [vectors[k], vectors[k + 1], vectors[k + 2]];
+        vectors[k] = m[0] * x + m[4] * y + m[8] * z;
+        vectors[k + 1] = m[1] * x + m[5] * y + m[9] * z;
+        vectors[k + 2] = m[2] * x + m[6] * y + m[10] * z;
+    }
+    return vectors;
+}
+
+// How many of the points fall inside the box, grown a little.
+function inside(lines, box) {
+    let count = 0;
+    for (let k = 0; k < lines.length; k += 3) {
+        if ([0, 1, 2].every((a) => lines[k + a] >= box[a] - 0.5 && lines[k + a] <= box[a + 3] + 0.5)) count++;
+    }
+    return count;
+}
+
+// Moves one component's content to where its occurrence puts it. Bodies are
+// always drawn in the component's own coordinates; sketches mostly are too,
+// but some are already written where the design shows them, so a sketch
+// keeps whichever position puts more of it beside the component's bodies.
+function placeComponent(component, m) {
+    const box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    for (const body of component.bodies) {
+        place(body.triangles, m);
+        if (body.normals) rotate(body.normals, m);
+        if (body.edges) place(body.edges, m);
+        for (let k = 0; k < body.triangles.length; k += 3) {
+            for (let a = 0; a < 3; a++) {
+                box[a] = Math.min(box[a], body.triangles[k + a]);
+                box[a + 3] = Math.max(box[a + 3], body.triangles[k + a]);
+            }
+        }
+    }
+    const sketches = component.sketches.filter((sketch) => sketch.lines);
+    if (!sketches.length) return;
+    const placed = sketches.map((sketch) => place(sketch.lines.slice(), m));
+    const before = sketches.reduce((total, sketch) => total + inside(sketch.lines, box), 0);
+    const after = placed.reduce((total, lines) => total + inside(lines, box), 0);
+    if (after >= before) sketches.forEach((sketch, k) => { sketch.lines = placed[k]; });
+}
+
+// Every body (faces as non-indexed triangles, plus its edges) and every sketch
+// (its curves), grouped into components. Each group placed by an occurrence
+// carries that occurrence's id as `instance`.
+function readScene(world, stream) {
+    const view = new DataView(world.buffer, world.byteOffset, world.byteLength);
+    const formats = new Map();
+    const components = [];
+    let current = { bodies: [], sketches: [], instance: null };
+    let role = null;
+    let faces = [];
+    let faceNormals = [];
+    let edges = [];
+    let curves = [];
+    let appearance = null;
+    let faceAppearance = null;
+    let faceAppearances = [];
+    let placement = null;
+    let unplaced = [];
+    const close = (root) => {
+        if (current.bodies.length || current.sketches.length) {
+            components.push(current);
+            if (!root) unplaced.push(current);
+        }
+        current = { bodies: [], sketches: [], instance: null };
+        // Faces or curves no body or sketch claimed stay with their own node.
+        faces = []; faceNormals = []; edges = []; faceAppearances = []; curves = [];
+    };
+
+    for (const { label, at, end } of findLabels(world, new Set([...ROLES, ...CLOSERS, MESH, 'VertexFormat', APPEARANCE, TRANSFORM, WORLD, INSTANCE]))) {
+        if (label === TRANSFORM) {
+            placement = end + 5;
+            continue;
+        }
+        if (label === WORLD) {
+            close(true);
+            continue;
+        }
+        if (label === INSTANCE) {
+            // The occurrence's id sits 10 bytes before its label, its
+            // transform in the attribute just before.
+            const matrix = placement !== null && at - placement < 200 ? readPlacement(view, placement) : null;
+            for (const component of unplaced) {
+                component.instance = view.getUint32(at - 10, true);
+                component.offset = matrix ? [matrix[12], matrix[13], matrix[14]] : [0, 0, 0];
+                component.matrix = matrix;
+                if (matrix) placeComponent(component, matrix);
+            }
+            unplaced = [];
+            continue;
+        }
+        if (label === APPEARANCE) {
+            const id = readString(view, end + 5);
+            appearance = id && /^[0-9A-Fa-f-]{36}$/.test(id.text) ? id.text.toUpperCase() : null;
+            continue;
+        }
+        if (ROLES.has(label)) {
+            role = label;
+            faceAppearance = label === 'Face' ? appearance : null;
+            appearance = null;
+            continue;
+        }
+        if (label === 'Body') {
+            const triangles = merge(faces, 9);
+            if (triangles) {
+                current.bodies.push({
+                    triangles, normals: merge(faceNormals, 9), edges: merge(edges, 6), edgeStarts: starts(edges),
+                    faceStarts: starts(faces.map((face) => ({ length: face.length * 2 }))).map((at) => at / 3),
+                    faceAppearances, appearance, name: null,
+                });
+            }
+            faces = []; faceNormals = []; edges = []; faceAppearances = [];
+            appearance = null;
+            continue;
+        }
+        if (label === 'Sketch3D') {
+            // Kept even when empty, so the sketches line up with the
+            // design's list of them, which is where their names come from.
+            const lines = merge(curves, 6);
+            const matrix = placement === null ? null : readPlacement(view, placement);
+            current.sketches.push({ lines: lines && matrix ? place(lines, matrix) : lines, lineStarts: starts(curves), name: null });
+            curves = [];
+            continue;
+        }
+        if (label === 'Component') {
+            close(false);
+            continue;
+        }
+        if (label !== MESH) continue;
+        // A mesh only counts when a label just said what it is; constraint
+        // glyphs and dimension text sit in unlabelled nodes and are skipped.
+        const kind = role;
+        role = null;
+        // A sketch curve that bounds a profile is drawn as a ProfileEdge;
+        // arcs and circles mostly come that way.
+        const wanted = kind === 'Face' || kind === 'Edge' || kind === 'SketchCurve' || kind === 'ProfileEdge';
+        let mesh;
+        try { mesh = readMesh(view, end, formats, stream, wanted); } catch { mesh = null; }
+        if (!mesh) continue;
+        if (kind === 'Face') {
+            const order = asTriangles(mesh);
+            if (!order) continue;
+            const triangles = new Float32Array(order.length * 3);
+            const normals = new Float32Array(order.length * 3);
+            order.forEach((index, k) => {
+                triangles.set(mesh.positions.subarray(index * 3, index * 3 + 3), k * 3);
+                if (mesh.normals) normals.set(mesh.normals.subarray(index * 3, index * 3 + 3), k * 3);
+            });
+            faces.push(triangles);
+            faceNormals.push(normals);
+            faceAppearances.push(faceAppearance);
+        } else {
+            const segments = asSegments(mesh);
+            if (segments) (kind === 'Edge' ? edges : curves).push(segments);
+        }
+    }
+    close(true);
+    return components;
+}
+
+// ---------- timeline ----------
+
+// A feature record: i32 own id, its name, its number, a run of zeros, a 1,
+// then (11 bytes on) the id of the feature before it and the bytes 04 01 00 00.
+// Sketches carry -1 for both ids and sit outside that chain.
+function readTimeline(segment) {
+    const view = new DataView(segment.buffer, segment.byteOffset, segment.byteLength);
+    const features = [];
+    for (let i = 4; i + 80 < segment.length; i++) {
+        const length = segment[i];
+        if (!length || length > 48 || segment[i + 1] || segment[i + 2] || segment[i + 3]) continue;
+        let q = i + 4 + length * 2;
+        if (q + 60 > segment.length) continue;
+        const number = view.getUint32(q, true);
+        if (number > 100000) continue;
+        q += 4;
+        let zeros = 0;
+        while (zeros < 20 && segment[q + zeros] === 0) zeros++;
+        if (zeros < 12 || zeros > 18 || segment[q + zeros] !== 1) continue;
+        q += zeros + 1;
+        // A sketch that came in with a pasted component is written with
+        // 0x101; it belongs to that component, not to the design's timeline.
+        const flags = view.getUint32(q + 15, true);
+        const copied = flags === 0x101 && view.getInt32(i - 4, true) === -1;
+        if (flags !== 0x104 && !copied) continue;
+        const name = utf16.decode(segment.subarray(i + 4, i + 4 + length * 2));
+        if (/[\u0000-\u001f]/.test(name)) continue;
+        features.push({
+            copied,
+            id: view.getInt32(i - 4, true),
+            previous: view.getInt32(q + 11, true),
+            name: `${name}${number || ''}`,
+            sketch: view.getInt32(i - 4, true) === -1,
+            // What the feature made: for a sketch, an id just past the
+            // sketch's own, so sketches sort into creation order by it.
+            target: view.getUint32(q, true),
+            at: i,
+            parameters: [],
+            operation: readOperation(segment, view, i),
+        });
+        i = q;
+    }
+    // File order is nearly the timeline's order; features moved after the
+    // fact are not, so lay the chained ones out by the chain, in the slots the
+    // chained ones held, and leave each sketch where it was written.
+    const chained = features.filter((feature) => !feature.sketch);
+    const byPrevious = new Map(chained.map((feature) => [feature.previous, feature]));
+    const ids = new Set(chained.map((feature) => feature.id));
+    const ordered = [];
+    for (let feature = chained.find((f) => !ids.has(f.previous)); feature && ordered.length < chained.length; feature = byPrevious.get(feature.id)) {
+        ordered.push(feature);
+    }
+    if (ordered.length !== chained.length) return features;
+    let next = 0;
+    return features.map((feature) => (feature.sketch ? feature : ordered[next++]));
+}
+
+// A feature's record starts with a class tag (u32 3, then three digits) and
+// its id. In an extrude's, the u32 13 bytes after that (23 when it starts
+// from an offset) is the operation the dialog shows: 1 joins, 2 cuts, 4 makes a new body. 3 and 5 follow
+// Fusion's order (intersect, new component) but haven't been seen in a
+// file. Other features store something else there, so the viewer reads it
+// only for extrudes.
+const OPERATIONS = { 1: 'Join', 2: 'Cut', 3: 'Intersect', 4: 'New Body', 5: 'New Component' };
+
+function readOperation(segment, view, at) {
+    const digit = (k) => segment[k] >= 48 && segment[k] <= 57;
+    for (let k = at - 4; k > Math.max(0, at - 600); k--) {
+        if (segment[k] !== 3 || segment[k + 1] || segment[k + 2] || segment[k + 3] || !digit(k + 4) || !digit(k + 5) || !digit(k + 6)) continue;
+        if (k + 42 > segment.length || segment[k + 20] !== 1) return null;
+        // A start offset adds a flag and the id of what it is measured from.
+        return OPERATIONS[view.getUint32(segment[k + 25] === 1 ? k + 38 : k + 28, true)] || null;
+    }
+    return null;
+}
+
+// ---------- parameters ----------
+
+function readText(view, bytes, at) {
+    if (at + 4 > bytes.length) return null;
+    const length = view.getUint32(at, true);
+    if (length > 80 || at + 4 + length * 2 > bytes.length) return null;
+    const text = utf16.decode(bytes.subarray(at + 4, at + 4 + length * 2));
+    if (/[\u0000-\u001f\ufffd]/.test(text)) return null;
+    return { text, end: at + 4 + length * 2 };
+}
+
+// A parameter: its expression ("4.1 in"), a run of zero bytes, its role in
+// the feature ("AlongDistance", "Linear Dimension-2"), an empty string, its
+// unit, its name ("d15"), then its value in Fusion's internal units.
+function readParameters(segment) {
+    const view = new DataView(segment.buffer, segment.byteOffset, segment.byteLength);
+    const found = [];
+    for (let i = 0; i + 40 < segment.length; i++) {
+        const length = segment[i];
+        if (!length || length > 60 || segment[i + 1] || segment[i + 2] || segment[i + 3] || segment[i + 5]) continue;
+        const expression = readText(view, segment, i);
+        if (!expression || !/\d/.test(expression.text)) continue;
+        let zeros = 0;
+        while (zeros < 20 && segment[expression.end + zeros] === 0) zeros++;
+        if (zeros < 8 || zeros > 16) continue;
+        const role = readText(view, segment, expression.end + zeros);
+        if (!role || !/^[A-Za-z][A-Za-z0-9 _-]*$/.test(role.text)) continue;
+        const blank = readText(view, segment, role.end);
+        const unit = blank && readText(view, segment, blank.end);
+        const name = unit && readText(view, segment, unit.end);
+        if (!name || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name.text) || name.end + 8 > segment.length) continue;
+        found.push({ at: i, expression: expression.text, role: role.text, unit: unit.text, name: name.text });
+        i = name.end + 7;
+    }
+    return found;
+}
+
+// A parameter follows the feature that owns it. A sketch's dimensions,
+// patterns and text can be written after later features (they were added
+// afterwards), so they go to the last sketch before them; every other
+// parameter goes to the last feature before it.
+function attachParameters(timeline, parameters) {
+    const inFileOrder = [...timeline].sort((a, b) => a.at - b.at);
+    for (const parameter of parameters) {
+        const sketchy = /Dimension|^[RC]-Pattern\d|^Text\d/.test(parameter.role);
+        let owner = null;
+        for (const feature of inFileOrder) {
+            if (feature.at > parameter.at) break;
+            if (feature.sketch === sketchy) owner = feature;
+        }
+        if (owner) owner.parameters.push(parameter);
+    }
+}
+
+// ---------- names ----------
+
+function findAscii(bytes, text, from = 0) {
+    const first = text.charCodeAt(0);
+    for (let i = bytes.indexOf(first, from); i >= 0; i = bytes.indexOf(first, i + 1)) {
+        let k = 1;
+        while (k < text.length && bytes[i + k] === text.charCodeAt(k)) k++;
+        if (k === text.length) return i;
+    }
+    return -1;
+}
+
+function surfaceArea(triangles) {
+    let area = 0;
+    for (let i = 0; i < triangles.length; i += 9) {
+        const ux = triangles[i + 3] - triangles[i], uy = triangles[i + 4] - triangles[i + 1], uz = triangles[i + 5] - triangles[i + 2];
+        const vx = triangles[i + 6] - triangles[i], vy = triangles[i + 7] - triangles[i + 1], vz = triangles[i + 8] - triangles[i + 2];
+        area += Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) / 2;
+    }
+    return area;
+}
+
+// A list of ids: a u32 count, then a flag byte (1) and a u64 id each.
+function readIdList(segment, view, at) {
+    const count = view.getUint32(at, true);
+    if (count > 10000 || at + 4 + count * 11 > segment.length) return null;
+    const ids = [];
+    for (let k = 0; k < count; k++) {
+        if (segment[at + 4 + k * 11] !== 1) return null;
+        ids.push(view.getUint32(at + 5 + k * 11, true));
+    }
+    return ids;
+}
+
+// Each wanted body's number and surface area. A body's record is a class
+// tag (u32 3 and three digits) with its id, then, within a little way, its
+// string id ("0_" and the id), its area, and a GUID; the u32 16 bytes past
+// the GUID is the number Fusion names the body by ("Body3"). Fusion counts
+// per component and keeps a body's number when it moves to another one.
+function readBodies(segment, ids) {
+    const view = new DataView(segment.buffer, segment.byteOffset, segment.byteLength);
+    const wanted = new Set(ids);
+    const found = new Map();
+    for (let i = 120; i + 40 < segment.length && found.size < wanted.size; i++) {
+        const length = segment[i];
+        if (length < 3 || length > 20 || segment[i + 1] || segment[i + 2] || segment[i + 3]) continue;
+        if (segment[i + 4] !== 0x30 || segment[i + 5] || segment[i + 6] !== 0x5f || segment[i + 7]) continue;
+        let id = 0;
+        for (let k = 2; k < length; k++) {
+            const digit = segment[i + 4 + k * 2] - 0x30;
+            if (digit < 0 || digit > 9 || segment[i + 5 + k * 2]) { id = -1; break; }
+            id = id * 10 + digit;
+        }
+        if (!wanted.has(id) || found.has(id)) continue;
+        let tag = i;
+        while (tag > i - 120 && !(isTag(segment, tag) && view.getUint32(tag + 7, true) === id)) tag--;
+        if (tag <= i - 120) continue;
+        const end = i + 4 + length * 2;
+        let number = null;
+        for (let q = end + 12; q + 4 + 72 + 20 < Math.min(segment.length, i + 600); q++) {
+            if (view.getUint32(q, true) !== 36 || !readString(view, q)?.text.match(/^[0-9a-f-]{36}$/i)) continue;
+            const value = view.getUint32(q + 4 + 72 + 16, true);
+            if (value >= 1 && value <= 100000) number = value;
+            break;
+        }
+        // The area is followed by a zero and the body's centre of mass.
+        const centre = [20, 28, 36].map((k) => view.getFloat64(end + k, true));
+        found.set(id, { number, area: view.getFloat64(end + 4, true), centre: centre.every(Number.isFinite) ? centre : null });
+    }
+    return found;
+}
+
+// The bodies with the given ids, in that order, numbered by the file or,
+// failing that, by their place in the list.
+function bodyRecords(segment, ids, found = readBodies(segment, ids)) {
+    return ids.map((id, k) => found.has(id) && { ...found.get(id), number: found.get(id).number ?? k + 1 }).filter(Boolean);
+}
+
+// The design's bodies in creation order, each with its surface area. The
+// display meshes hold only the bodies still shown, so the area is what ties
+// a drawn body back to its entry. The list follows the second "BodiesRoot".
+function readBodyRecords(segment) {
+    const view = new DataView(segment.buffer, segment.byteOffset, segment.byteLength);
+    let at = findAscii(segment, 'BodiesRoot');
+    at = at >= 0 ? findAscii(segment, 'BodiesRoot', at + 1) : -1;
+    const ids = at < 0 ? null : readIdList(segment, view, at + 10);
+    return ids ? bodyRecords(segment, ids) : [];
+}
+
+// A closed mesh's centre of mass, or null when it encloses no volume.
+function centreOfMass(triangles) {
+    let volume = 0;
+    const sum = [0, 0, 0];
+    for (let i = 0; i < triangles.length; i += 9) {
+        const [ax, ay, az, bx, by, bz, cx, cy, cz] = triangles.subarray(i, i + 9);
+        const v = (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6;
+        volume += v;
+        sum[0] += v * (ax + bx + cx) / 4;
+        sum[1] += v * (ay + by + cy) / 4;
+        sum[2] += v * (az + bz + cz) / 4;
+    }
+    return Math.abs(volume) > 1e-9 ? sum.map((value) => value / volume) : null;
+}
+
+// Names the drawn bodies, and returns the names of the ones not drawn: those
+// were hidden when the design was saved. A drawn body is its record when
+// their areas agree and, among those, when their centres of mass do, so
+// identical bodies side by side keep their own names. A record's centre is
+// in its component's coordinates; `matrix` places it where the body is drawn.
+function nameBodies(components, records, matrix = null) {
+    const unused = records.map((record) => {
+        const c = record.centre;
+        if (!c || !matrix) return record;
+        const m = matrix;
+        return { ...record, centre: [0, 1, 2].map((a) => m[a] * c[0] + m[a + 4] * c[1] + m[a + 8] * c[2] + m[a + 12]) };
+    });
+    for (const body of components.flatMap((component) => component.bodies)) {
+        const area = surfaceArea(body.triangles);
+        const centre = centreOfMass(body.triangles);
+        const score = (record) => {
+            const off = Math.abs(record.area - area) / Math.max(record.area, 1e-6);
+            if (off > 0.01) return Infinity;
+            return centre && record.centre ? Math.hypot(...centre.map((v, a) => v - record.centre[a])) : off;
+        };
+        let match = -1;
+        unused.forEach((record, k) => { if (score(record) < (match < 0 ? Infinity : score(unused[match]))) match = k; });
+        if (match < 0) continue;
+        body.name = `Body${unused[match].number}`;
+        unused.splice(match, 1);
+    }
+    return unused.map((record) => `Body${record.number}`);
+}
+
+// The root component's name: the first string after "arrangementsContainer"
+// that isn't a material, a geometry file or an id.
+function readRootName(segment) {
+    const view = new DataView(segment.buffer, segment.byteOffset, segment.byteLength);
+    const marker = findLabels(segment.subarray(0, Math.min(segment.length, 65536)), new Set(['arrangementsContainer']))[0];
+    if (!marker) return null;
+    for (let i = marker.end; i + 4 < Math.min(segment.length, marker.end + 4000); i++) {
+        const length = view.getUint32(i, true);
+        if (!length || length > 80 || i + 4 + length * 2 > segment.length) continue;
+        const text = utf16.decode(segment.subarray(i + 4, i + 4 + length * 2));
+        if (/[^\p{L}\p{N}\p{P}\p{Zs}\p{S}]/u.test(text)) continue;
+        if (/^(PrismMaterial|BREP\.|ProteinAsset)|^[0-9a-f-]{36}$/i.test(text)) { i += 3 + length * 2; continue; }
+        return text;
+    }
+    return null;
+}
+
+// The design's up axis, 'y' or 'z', as set by Fusion's modelling orientation.
+// The named views are written as TOP, FRONT, RIGHT, each label followed by the
+// next view's camera, whose up vector sits 151 bytes after the label.
+function readUpAxis(segment) {
+    const needle = new Uint8Array(14);
+    needle[0] = 5;
+    [...'FRONT'].forEach((letter, k) => { needle[4 + k * 2] = letter.charCodeAt(0); });
+    for (let i = segment.indexOf(5); i >= 0 && i + 14 + 175 <= segment.length; i = segment.indexOf(5, i + 1)) {
+        let k = 1;
+        while (k < 14 && segment[i + k] === needle[k]) k++;
+        if (k < 14) continue;
+        const view = new DataView(segment.buffer, segment.byteOffset + i + 14 + 151, 24);
+        const [x, y, z] = [0, 8, 16].map((at) => view.getFloat64(at, true));
+        if (Math.abs(y) > 0.99 && Math.abs(x) < 0.01 && Math.abs(z) < 0.01) return 'y';
+        if (Math.abs(z) > 0.99 && Math.abs(x) < 0.01 && Math.abs(y) < 0.01) return 'z';
+    }
+    return null;
+}
+
+// Sketches are named in the timeline. Their creation order is the order the
+// scene draws them in, so the names fit only when the counts agree.
+function nameSketches(components, timeline) {
+    const names = timeline.filter((feature) => feature.sketch).sort((a, b) => a.target - b.target);
+    const sketches = components.flatMap((component) => component.sketches);
+    if (names.length !== sketches.length) return;
+    sketches.forEach((sketch, k) => { sketch.name = names[k].name; });
+}
+
+// ---------- components ----------
+
+// True when a class tag (u32 3 and three ASCII digits) starts at `at`.
+// Any tag when `digits` is left out.
+function isTag(segment, at, digits) {
+    if (segment[at] !== 3 || segment[at + 1] || segment[at + 2] || segment[at + 3]) return false;
+    if (!digits) return [4, 5, 6].every((k) => segment[at + k] >= 0x30 && segment[at + k] <= 0x39);
+    return segment[at + 4] === digits.charCodeAt(0) && segment[at + 5] === digits.charCodeAt(1) && segment[at + 6] === digits.charCodeAt(2);
+}
+
+// The design's components and their occurrences. "ComponentsRoot" lists the
+// component ids in creation order (the root first), so an unrenamed one is
+// "Component" and its place in that list. A component's record (tag 457) has
+// its id 7 bytes in and, when renamed, its name 612 bytes in; the section
+// of the segment from there to the next one holds its timeline. An
+// occurrence's record (tag 478) has its own id 7 bytes in, its component's
+// 25 bytes in, then its placement as row-major doubles. Soon after a
+// component's record, a record tagged 471 lists its bodies (count 30 bytes in).
+function readComponents(segment) {
+    const view = new DataView(segment.buffer, segment.byteOffset, segment.byteLength);
+    let at = findAscii(segment, 'ComponentsRoot');
+    at = at >= 0 ? findAscii(segment, 'ComponentsRoot', at + 1) : -1;
+    if (at < 0) return null;
+    at += 14;
+    const count = view.getUint32(at, true);
+    if (!count || count > 10000) return null;
+    const order = Array.from({ length: count }, (_, k) => view.getUint32(at + 5 + k * 11, true));
+    const components = new Map(order.map((id, k) => [id, { id, name: k ? `Component${k}` : null, section: -1, bodies: null, sketches: null }]));
+    const occurrences = new Map();
+    for (let i = 0; i + 700 < segment.length; i++) {
+        if (isTag(segment, i, '457')) {
+            const component = components.get(view.getUint32(i + 7, true));
+            if (!component || component.section >= 0) continue;
+            component.section = i;
+            const name = readString(view, i + 612);
+            if (name && name.text && /^[\p{L}\p{N}\p{P}\p{Zs}\p{S}]+$/u.test(name.text) && !/^\d{4}-\d\d-\d\d/.test(name.text)) component.name = name.text;
+        } else if (isTag(segment, i, '478')) {
+            const id = view.getUint32(i + 7, true);
+            const component = view.getUint32(i + 25, true);
+            if (!components.has(component) || occurrences.has(id)) continue;
+            const offsets = [];
+            for (let k = i + 100; k + 128 < Math.min(segment.length, i + 1200); k++) {
+                const m = Array.from({ length: 16 }, (_, j) => view.getFloat64(k + j * 8, true));
+                if (m[12] || m[13] || m[14] || m[15] !== 1) continue;
+                if ([0, 4, 8].some((r) => Math.abs(Math.hypot(m[r], m[r + 1], m[r + 2]) - 1) > 1e-6)) continue;
+                offsets.push([m[3], m[7], m[11]]);
+                k += 127;
+            }
+            occurrences.set(id, { component, offsets });
+        }
+    }
+    for (const component of components.values()) {
+        if (component.section < 0) continue;
+        for (let i = component.section; i + 40 < Math.min(segment.length, component.section + 2000); i++) {
+            if (!isTag(segment, i, '471') || !view.getUint32(i + 7, true)) continue;
+            component.bodies = readIdList(segment, view, i + 30);
+            break;
+        }
+        // And one tagged 393 lists its sketches (count 78 bytes in).
+        for (let i = component.section; i + 90 < Math.min(segment.length, component.section + 4000); i++) {
+            if (!isTag(segment, i, '393')) continue;
+            component.sketches = readIdList(segment, view, i + 78);
+            break;
+        }
+    }
+    const rootAt = findAscii(segment, 'rootInstance');
+    return { components, occurrences, root: rootAt >= 12 ? view.getUint32(rootAt - 12, true) : null };
+}
+
+// Regroups the drawn content by the design's components: the root first
+// (whatever its occurrence or none placed), then one entry per occurrence,
+// named after its component. The scene numbers some occurrences differently
+// from the design, so those are matched by where they are placed.
+function nameComponents(drawn, design) {
+    const root = { bodies: [], sketches: [], name: null, component: design.components.values().next().value, matrix: null };
+    const others = new Map();
+    for (const group of drawn) {
+        if (group.instance === null || group.instance === design.root) {
+            root.bodies.push(...group.bodies);
+            root.sketches.push(...group.sketches);
+            continue;
+        }
+        let occurrence = design.occurrences.get(group.instance);
+        if (!occurrence) {
+            const near = (t) => t.every((v, a) => Math.abs(v - group.offset[a]) < 1e-3);
+            occurrence = [...design.occurrences.values()].find((o) => o.offsets.some(near));
+        }
+        const component = occurrence ? design.components.get(occurrence.component) : null;
+        let entry = others.get(group.instance);
+        if (!entry) {
+            entry = { bodies: [], sketches: [], name: component?.name || null, component, matrix: group.matrix || null };
+            others.set(group.instance, entry);
+        }
+        entry.bodies.push(...group.bodies);
+        entry.sketches.push(...group.sketches);
+    }
+    return [root, ...others.values()];
+}
+
+// Names each component's sketches from its own list of sketch ids. A sketch
+// feature's target is an id allocated just after its sketch's, so a listed
+// sketch is named by the feature with the next target up. Only when the
+// list and the drawn sketches agree in number.
+function nameComponentSketches(components, features) {
+    const sketches = features.filter((f) => f.sketch && SKETCH.test(f.name.replace(/\d+$/, '')))
+        .sort((a, b) => a.target - b.target);
+    for (const component of components) {
+        const ids = component.component?.sketches;
+        if (!ids || ids.length !== component.sketches.length) continue;
+        const names = ids.map((id) => sketches.find((f) => f.target > id));
+        if (names.some((f) => !f || f.target - ids[names.indexOf(f)] > 64)) continue;
+        component.sketches.forEach((sketch, k) => { sketch.name = names[k].name; });
+    }
+}
+
+// A sketch feature's name, in the languages Fusion ships in.
+const SKETCH = /sketch|schizzo|skizze|esquisse|croquis|boceto|esbo|szkic/i;
+
+// ---------- the design ----------
+
+function entryEnding(entries, suffix) {
+    for (const [name, entry] of entries) if (name.endsWith(suffix)) return entry;
+    return null;
+}
+
+// ---------- appearances ----------
+
+// Each appearance asset (a small zip in ProteinAssets.BlobParts) lists its
+// records in AssetData/InstanceProperties.bin: a schema name, then the
+// appearance id (with "_Post2015" on the current Prism record), and soon
+// after, its colour as four doubles: red, green, blue (sRGB, 0 to 1) and an
+// alpha of 1. The physical material's own appearance, used for anything
+// without one, follows a "…_physmat_aspects:" name.
+const latin1 = new TextDecoder('latin1');
+
+function colourAfter(view, from) {
+    for (let k = from; k + 32 <= Math.min(view.byteLength, from + 800); k++) {
+        if (view.getFloat64(k + 24, true) !== 1) continue;
+        const rgb = [0, 8, 16].map((o) => view.getFloat64(k + o, true));
+        if (rgb.every((v) => v === 0 || (v >= 1e-4 && v <= 1)) && rgb.some((v) => v > 0)) return rgb;
+    }
+    return null;
+}
+
+function readAppearances(properties, into) {
+    const view = new DataView(properties.buffer, properties.byteOffset, properties.byteLength);
+    const text = latin1.decode(properties);
+    for (const match of text.matchAll(/(Prism\w*|Generic)Schema[\s\S]{4}([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12})(_Post2015)?/g)) {
+        const prism = match[1] !== 'Generic';
+        const known = into.colours.get(match[2]);
+        if (known && (known.prism || !prism)) continue;
+        const rgb = colourAfter(view, match.index + match[0].length);
+        if (rgb) into.colours.set(match[2], { rgb, prism });
+    }
+    const material = text.indexOf('_physmat_aspects:');
+    if (material >= 0 && !into.material) into.material = colourAfter(view, material);
+}
+
+// Gives each body a colour, or one per vertex when its faces differ.
+function paintBodies(components, appearances) {
+    const colourOf = (id) => (id && appearances.colours.get(id)?.rgb) || null;
+    for (const body of components.flatMap((component) => component.bodies)) {
+        const fallback = colourOf(body.appearance) || appearances.material;
+        const perFace = body.faceAppearances.map((id) => colourOf(id) || fallback);
+        const same = perFace.every((rgb) => rgb === perFace[0]);
+        if (same) {
+            body.color = perFace[0] || null;
+        } else {
+            body.colors = new Float32Array(body.triangles.length);
+            perFace.forEach((rgb, k) => {
+                const from = body.faceStarts[k] * 9;
+                const to = k + 1 < perFace.length ? body.faceStarts[k + 1] * 9 : body.colors.length;
+                for (let v = from; v < to; v += 3) body.colors.set(rgb || [0.63, 0.63, 0.63], v);
+            });
+        }
+        delete body.faceAppearances;
+        delete body.appearance;
+    }
+}
+
+async function readDesign(bytes, zstd) {
+    const entries = listZip(bytes);
+    const world = entryEnding(entries, 'OGS/DefaultScene/world');
+    const stream = entryEnding(entries, 'OGS/DefaultScene/stream_mesh_000');
+    const segment = entryEnding(entries, 'FusionDesignSegmentType1/BulkStream.dat');
+    let components = world && stream
+        ? readScene(await unzipEntry(world, zstd), await unzipEntry(stream, zstd))
+        : null;
+    const bulk = segment ? await unzipEntry(segment, zstd) : null;
+    const features = bulk ? readTimeline(bulk) : [];
+    const timeline = features.filter((feature) => !feature.copied);
+    if (bulk) attachParameters(timeline, readParameters(bulk));
+    const design = components && bulk ? readComponents(bulk) : null;
+    if (components && design && components.some((c) => c.instance !== null && c.instance !== design.root)) {
+        // Each component names its own bodies; copies of one share them.
+        components = nameComponents(components, design);
+        const found = readBodies(bulk, components.flatMap((component) => component.component?.bodies || []));
+        for (const component of components) {
+            const ids = component.component?.bodies;
+            component.hidden = ids ? nameBodies([component], bodyRecords(bulk, ids, found), component.matrix) : [];
+        }
+        nameComponentSketches(components, features);
+    } else if (components && bulk) {
+        components.forEach((component) => { component.hidden = []; });
+        components[0].hidden = nameBodies(components, readBodyRecords(bulk));
+        nameSketches(components, timeline);
+    }
+    const hiddenBodies = components ? components.flatMap((component) => component.hidden || []) : [];
+    if (components) {
+        const appearances = { colours: new Map(), material: null };
+        for (const [name, entry] of entries) {
+            if (!name.endsWith('.protein')) continue;
+            try {
+                const asset = listZip(await unzipEntry(entry, zstd));
+                const properties = entryEnding(asset, 'AssetData/InstanceProperties.bin');
+                if (properties) readAppearances(await unzipEntry(properties, zstd), appearances);
+            } catch { /* colours are a nicety */ }
+        }
+        paintBodies(components, appearances);
+    }
+    return {
+        components, timeline, hiddenBodies,
+        rootName: bulk ? readRootName(bulk) : null,
+        upAxis: bulk ? readUpAxis(bulk) : null,
+    };
+}
+
+// The design in a .f3d or .f3z file. An .f3z holds the design (named by its
+// manifest) beside any designs it references, which are listed, not drawn.
+export async function readFusionFile(buffer, zstd) {
+    const bytes = new Uint8Array(buffer);
+    const entries = listZip(bytes);
+    const manifest = entries.get('Manifest.json');
+    if (!manifest && !entryEnding(entries, 'Manifest.dat')) throw new Error('not a Fusion design');
+    if (!manifest) return { name: null, references: [], ...(await readDesign(bytes, zstd)) };
+
+    const root = JSON.parse(utf8.decode(await unzipEntry(manifest, zstd))).root;
+    const names = new Map();
+    const description = entries.get('DesignDescription.json');
+    if (description) {
+        try {
+            const graphs = JSON.parse(utf8.decode(await unzipEntry(description, zstd))).designDescription.designGraphs;
+            for (const object of graphs.flatMap((graph) => graph.designObjects)) {
+                if (object.relativePath) names.set(object.relativePath, object.displayName || object.friendlyName);
+            }
+        } catch { /* names are a nicety */ }
+    }
+    const designs = [...entries.keys()].filter((name) => name.endsWith('.f3d'));
+    const rootName = entries.has(root) ? root : designs[0];
+    if (!rootName) throw new Error('no design in the archive');
+    const design = await readDesign(await unzipEntry(entries.get(rootName), zstd), zstd);
+    return {
+        name: names.get(rootName) || null,
+        references: designs.filter((name) => name !== rootName).map((name) => names.get(name) || name),
+        ...design,
+    };
+}
