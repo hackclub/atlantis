@@ -1010,7 +1010,7 @@ export function init(card) {
             }
             parent.append(originEntry(group));
 
-            const hidden = index ? [] : design.hiddenBodies;
+            const hidden = component.hidden || [];
             if (component.bodies.length || hidden.length) {
                 const bodies = new THREE.Group();
                 group.add(bodies);

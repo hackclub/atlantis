@@ -421,10 +421,15 @@ function readTimeline(segment) {
         while (zeros < 20 && segment[q + zeros] === 0) zeros++;
         if (zeros < 12 || zeros > 18 || segment[q + zeros] !== 1) continue;
         q += zeros + 1;
-        if (view.getUint32(q + 15, true) !== 0x104) continue;
+        // A sketch that came in with a pasted component is written with
+        // 0x101; it belongs to that component, not to the design's timeline.
+        const flags = view.getUint32(q + 15, true);
+        const copied = flags === 0x101 && view.getInt32(i - 4, true) === -1;
+        if (flags !== 0x104 && !copied) continue;
         const name = utf16.decode(segment.subarray(i + 4, i + 4 + length * 2));
         if (/[\u0000-\u001f]/.test(name)) continue;
         features.push({
+            copied,
             id: view.getInt32(i - 4, true),
             previous: view.getInt32(q + 11, true),
             name: `${name}${number || ''}`,
@@ -548,33 +553,69 @@ function surfaceArea(triangles) {
     return area;
 }
 
-// The design's bodies in creation order, each with its surface area. Fusion
-// names a body "Body" and its place in that order unless renamed, and the
-// display meshes hold only the bodies still shown, so the area is what ties a
-// drawn body back to its entry. The list follows "BodiesRoot" (a count, then
-// a flag byte and a u64 id each); a body's record is a class tag (u32 3 and
-// three digits), its id, then its string id and its area.
+// A list of ids: a u32 count, then a flag byte (1) and a u64 id each.
+function readIdList(segment, view, at) {
+    const count = view.getUint32(at, true);
+    if (count > 10000 || at + 4 + count * 11 > segment.length) return null;
+    const ids = [];
+    for (let k = 0; k < count; k++) {
+        if (segment[at + 4 + k * 11] !== 1) return null;
+        ids.push(view.getUint32(at + 5 + k * 11, true));
+    }
+    return ids;
+}
+
+// Each wanted body's number and surface area. A body's record is a class
+// tag (u32 3 and three digits) with its id, then, within a little way, its
+// string id ("0_" and the id), its area, and a GUID; the u32 16 bytes past
+// the GUID is the number Fusion names the body by ("Body3"). Fusion counts
+// per component and keeps a body's number when it moves to another one.
+function readBodies(segment, ids) {
+    const view = new DataView(segment.buffer, segment.byteOffset, segment.byteLength);
+    const wanted = new Set(ids);
+    const found = new Map();
+    for (let i = 120; i + 40 < segment.length && found.size < wanted.size; i++) {
+        const length = segment[i];
+        if (length < 3 || length > 20 || segment[i + 1] || segment[i + 2] || segment[i + 3]) continue;
+        if (segment[i + 4] !== 0x30 || segment[i + 5] || segment[i + 6] !== 0x5f || segment[i + 7]) continue;
+        let id = 0;
+        for (let k = 2; k < length; k++) {
+            const digit = segment[i + 4 + k * 2] - 0x30;
+            if (digit < 0 || digit > 9 || segment[i + 5 + k * 2]) { id = -1; break; }
+            id = id * 10 + digit;
+        }
+        if (!wanted.has(id) || found.has(id)) continue;
+        let tag = i;
+        while (tag > i - 120 && !(isTag(segment, tag) && view.getUint32(tag + 7, true) === id)) tag--;
+        if (tag <= i - 120) continue;
+        const end = i + 4 + length * 2;
+        let number = null;
+        for (let q = end + 12; q + 4 + 72 + 20 < Math.min(segment.length, i + 600); q++) {
+            if (view.getUint32(q, true) !== 36 || !readString(view, q)?.text.match(/^[0-9a-f-]{36}$/i)) continue;
+            const value = view.getUint32(q + 4 + 72 + 16, true);
+            if (value >= 1 && value <= 100000) number = value;
+            break;
+        }
+        found.set(id, { number, area: view.getFloat64(end + 4, true) });
+    }
+    return found;
+}
+
+// The bodies with the given ids, in that order, numbered by the file or,
+// failing that, by their place in the list.
+function bodyRecords(segment, ids, found = readBodies(segment, ids)) {
+    return ids.map((id, k) => found.has(id) && { number: found.get(id).number ?? k + 1, area: found.get(id).area }).filter(Boolean);
+}
+
+// The design's bodies in creation order, each with its surface area. The
+// display meshes hold only the bodies still shown, so the area is what ties
+// a drawn body back to its entry. The list follows the second "BodiesRoot".
 function readBodyRecords(segment) {
     const view = new DataView(segment.buffer, segment.byteOffset, segment.byteLength);
     let at = findAscii(segment, 'BodiesRoot');
     at = at >= 0 ? findAscii(segment, 'BodiesRoot', at + 1) : -1;
-    if (at < 0) return [];
-    at += 10;
-    const count = view.getUint32(at, true);
-    if (count > 10000) return [];
-    const ids = new Map();
-    for (let k = 0; k < count; k++) ids.set(view.getUint32(at + 5 + k * 11, true), k);
-    const records = [];
-    for (let i = 0; i + 40 < segment.length; i++) {
-        if (segment[i] !== 3 || segment[i + 1] || segment[i + 2] || segment[i + 3]) continue;
-        if (segment[i + 4] < 0x30 || segment[i + 4] > 0x39) continue;
-        const k = ids.get(view.getUint32(i + 7, true));
-        if (k === undefined || records[k] || view.getUint32(i + 11, true)) continue;
-        const length = view.getUint32(i + 25, true);
-        if (!length || length > 20 || segment[i + 29] !== 0x30 || segment[i + 31] !== 0x5f) continue;
-        records[k] = { number: k + 1, area: view.getFloat64(i + 29 + length * 2 + 4, true) };
-    }
-    return records.filter(Boolean);
+    const ids = at < 0 ? null : readIdList(segment, view, at + 10);
+    return ids ? bodyRecords(segment, ids) : [];
 }
 
 // Names the drawn bodies, and returns the names of the ones not drawn: those
@@ -643,9 +684,11 @@ function nameSketches(components, timeline) {
 // ---------- components ----------
 
 // True when a class tag (u32 3 and three ASCII digits) starts at `at`.
+// Any tag when `digits` is left out.
 function isTag(segment, at, digits) {
-    return segment[at] === 3 && !segment[at + 1] && !segment[at + 2] && !segment[at + 3]
-        && segment[at + 4] === digits.charCodeAt(0) && segment[at + 5] === digits.charCodeAt(1) && segment[at + 6] === digits.charCodeAt(2);
+    if (segment[at] !== 3 || segment[at + 1] || segment[at + 2] || segment[at + 3]) return false;
+    if (!digits) return [4, 5, 6].every((k) => segment[at + k] >= 0x30 && segment[at + k] <= 0x39);
+    return segment[at + 4] === digits.charCodeAt(0) && segment[at + 5] === digits.charCodeAt(1) && segment[at + 6] === digits.charCodeAt(2);
 }
 
 // The design's components and their occurrences. "ComponentsRoot" lists the
@@ -654,7 +697,8 @@ function isTag(segment, at, digits) {
 // its id 7 bytes in and, when renamed, its name 612 bytes in; the section
 // of the segment from there to the next one holds its timeline. An
 // occurrence's record (tag 478) has its own id 7 bytes in, its component's
-// 25 bytes in, then its placement as row-major doubles.
+// 25 bytes in, then its placement as row-major doubles. Soon after a
+// component's record, a record tagged 471 lists its bodies (count 30 bytes in).
 function readComponents(segment) {
     const view = new DataView(segment.buffer, segment.byteOffset, segment.byteLength);
     let at = findAscii(segment, 'ComponentsRoot');
@@ -664,7 +708,7 @@ function readComponents(segment) {
     const count = view.getUint32(at, true);
     if (!count || count > 10000) return null;
     const order = Array.from({ length: count }, (_, k) => view.getUint32(at + 5 + k * 11, true));
-    const components = new Map(order.map((id, k) => [id, { id, name: k ? `Component${k}` : null, section: -1 }]));
+    const components = new Map(order.map((id, k) => [id, { id, name: k ? `Component${k}` : null, section: -1, bodies: null }]));
     const occurrences = new Map();
     for (let i = 0; i + 700 < segment.length; i++) {
         if (isTag(segment, i, '457')) {
@@ -688,6 +732,14 @@ function readComponents(segment) {
             occurrences.set(id, { component, offsets });
         }
     }
+    for (const component of components.values()) {
+        if (component.section < 0) continue;
+        for (let i = component.section; i + 40 < Math.min(segment.length, component.section + 2000); i++) {
+            if (!isTag(segment, i, '471') || !view.getUint32(i + 7, true)) continue;
+            component.bodies = readIdList(segment, view, i + 30);
+            break;
+        }
+    }
     const rootAt = findAscii(segment, 'rootInstance');
     return { components, occurrences, root: rootAt >= 12 ? view.getUint32(rootAt - 12, true) : null };
 }
@@ -697,7 +749,7 @@ function readComponents(segment) {
 // named after its component. The scene numbers some occurrences differently
 // from the design, so those are matched by where they are placed.
 function nameComponents(drawn, design) {
-    const root = { bodies: [], sketches: [], name: null, component: null };
+    const root = { bodies: [], sketches: [], name: null, component: design.components.values().next().value };
     const others = new Map();
     for (const group of drawn) {
         if (group.instance === null || group.instance === design.root) {
@@ -722,19 +774,29 @@ function nameComponents(drawn, design) {
     return [root, ...others.values()];
 }
 
-// Within one component, its sketches are named by the sketch features in its
-// own part of the timeline, again only when the counts agree.
-function nameComponentSketches(components, timeline, design) {
+// Names each component's sketches from the sketch features written in its
+// own part of the segment: those that came with a pasted component, or
+// failing that all of them there. The root's are the design's other
+// sketches. As elsewhere, only when the counts agree.
+function nameComponentSketches(components, features, design) {
+    const sketches = features.filter((f) => f.sketch && SKETCH.test(f.name.replace(/\d+$/, '')));
     const starts = [...design.components.values()].map((c) => c.section).filter((at) => at >= 0).sort((a, b) => a - b);
-    for (const component of components) {
-        if (!component.component || component.component.section < 0) continue;
-        const from = component.component.section;
-        const to = starts.find((at) => at > from) ?? Infinity;
-        const names = timeline.filter((f) => f.sketch && f.at > from && f.at < to && SKETCH.test(f.name.replace(/\d+$/, '')))
-            .sort((a, b) => a.target - b.target);
-        if (names.length !== component.sketches.length) continue;
+    const used = new Set();
+    const assign = (component, names) => {
+        names.sort((a, b) => a.target - b.target);
         component.sketches.forEach((sketch, k) => { sketch.name = names[k].name; });
+        names.forEach((name) => used.add(name));
+    };
+    for (const component of components.slice(1)) {
+        const from = component.component?.section ?? -1;
+        if (from < 0 || !component.sketches.length) continue;
+        const to = starts.find((at) => at > from) ?? Infinity;
+        const here = sketches.filter((f) => f.at > from && f.at < to);
+        const names = [here.filter((f) => f.copied), here].find((list) => list.length === component.sketches.length);
+        if (names) assign(component, [...names]);
     }
+    const rest = sketches.filter((f) => !f.copied && !used.has(f));
+    if (rest.length === components[0].sketches.length) assign(components[0], rest);
 }
 
 // A sketch feature's name, in the languages Fusion ships in.
@@ -811,20 +873,25 @@ async function readDesign(bytes, zstd) {
         ? readScene(await unzipEntry(world, zstd), await unzipEntry(stream, zstd))
         : null;
     const bulk = segment ? await unzipEntry(segment, zstd) : null;
-    const timeline = bulk ? readTimeline(bulk) : [];
+    const features = bulk ? readTimeline(bulk) : [];
+    const timeline = features.filter((feature) => !feature.copied);
     if (bulk) attachParameters(timeline, readParameters(bulk));
-    let hiddenBodies = [];
     const design = components && bulk ? readComponents(bulk) : null;
     if (components && design && components.some((c) => c.instance !== null && c.instance !== design.root)) {
-        // Copies of one component share its definition, and the body list
-        // doesn't say which component a body is in, so bodies here keep
-        // their drawn order and hidden ones aren't listed.
+        // Each component names its own bodies; copies of one share them.
         components = nameComponents(components, design);
-        nameComponentSketches(components, timeline, design);
+        const found = readBodies(bulk, components.flatMap((component) => component.component?.bodies || []));
+        for (const component of components) {
+            const ids = component.component?.bodies;
+            component.hidden = ids ? nameBodies([component], bodyRecords(bulk, ids, found)) : [];
+        }
+        nameComponentSketches(components, features, design);
     } else if (components && bulk) {
-        hiddenBodies = nameBodies(components, readBodyRecords(bulk));
+        components.forEach((component) => { component.hidden = []; });
+        components[0].hidden = nameBodies(components, readBodyRecords(bulk));
         nameSketches(components, timeline);
     }
+    const hiddenBodies = components ? components.flatMap((component) => component.hidden || []) : [];
     if (components) {
         const appearances = { colours: new Map(), material: null };
         for (const [name, entry] of entries) {
