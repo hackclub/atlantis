@@ -555,7 +555,13 @@ export function init(card) {
     function scene(design, components, unit) {
         status('');
         const three = new THREE.Scene();
-        const camera = new THREE.PerspectiveCamera(40, 1, 0.01, 1000);
+        // Orthographic by default, as Fusion's reviewers usually look; the
+        // toolbar swaps to perspective. The frustum's half height sets the
+        // orthographic view's size, and `zoom` scales it as the wheel turns.
+        const perspective = new THREE.PerspectiveCamera(40, 1, 0.01, 1000);
+        const orthographic = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.01, 1000);
+        let camera = orthographic;
+        const halfFov = THREE.MathUtils.degToRad(perspective.fov) / 2;
         const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
         renderer.setClearColor(0x000000, 0);
         renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
@@ -564,7 +570,7 @@ export function init(card) {
         const key = new THREE.DirectionalLight(0xffffff, 1.4);
         camera.add(key);
         key.position.set(1, 2, 3);
-        three.add(camera);
+        three.add(perspective, orthographic);
 
         const controls = new OrbitControls(camera, renderer.domElement);
         // The grid and the ViewCube follow the camera on every frame.
@@ -717,7 +723,12 @@ export function init(card) {
         // few pixels) that isn't behind a face, or its end point when the
         // pointer is near one; otherwise the face under the pointer.
         function measureAt(event, rect) {
-            const perPixel = (2 * camera.position.distanceTo(controls.target) * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2)) / rect.height;
+            const perPixel = (camera.isOrthographicCamera
+                ? (camera.top - camera.bottom) / camera.zoom
+                : 2 * camera.position.distanceTo(controls.target) * Math.tan(halfFov)) / rect.height;
+            // Lines of sight run from the eye, or in orthographic straight
+            // along the view from behind the point.
+            const view = camera.getWorldDirection(new THREE.Vector3());
             const mx = event.clientX - rect.left;
             const my = event.clientY - rect.top;
             const a = new THREE.Vector3();
@@ -749,7 +760,8 @@ export function init(card) {
             const sight = new THREE.Raycaster();
             const hit = near.slice(0, 24).find(({ point }) => {
                 const distance = point.distanceTo(camera.position);
-                sight.set(camera.position, point.clone().sub(camera.position).normalize());
+                if (camera.isOrthographicCamera) sight.set(point.clone().addScaledVector(view, -distance), view);
+                else sight.set(camera.position, point.clone().sub(camera.position).normalize());
                 sight.far = distance;
                 const face = sight.intersectObjects(meshes, false).find((h) => isShown(h.object));
                 return !face || face.distance > distance - Math.max(perPixel * 4, distance * 2e-3);
@@ -1071,9 +1083,13 @@ export function init(card) {
             placeGrid(box);
             const sphere = box.getBoundingSphere(new THREE.Sphere());
             const radius = sphere.radius || 1;
-            const distance = (radius / Math.sin(THREE.MathUtils.degToRad(camera.fov) / 2)) * 0.95;
-            camera.near = distance / 1000;
-            camera.far = distance * 20;
+            const distance = (radius / Math.sin(halfFov)) * 0.95;
+            for (const each of [perspective, orthographic]) {
+                each.near = distance / 1000;
+                each.far = distance * 20;
+            }
+            orthographic.zoom = 1;
+            sizeOrthographic(distance * Math.tan(halfFov));
             camera.position.copy(sphere.center).add(from.multiplyScalar(distance));
             camera.updateProjectionMatrix();
             controls.target.copy(sphere.center);
@@ -1369,6 +1385,47 @@ export function init(card) {
             requestAnimationFrame(step);
         }
 
+        // The orthographic frustum for the given half height at zoom 1.
+        function sizeOrthographic(half) {
+            const aspect = stage.clientWidth / Math.max(stage.clientHeight, 1) || 1;
+            orthographic.top = half;
+            orthographic.bottom = -half;
+            orthographic.left = -half * aspect;
+            orthographic.right = half * aspect;
+            orthographic.updateProjectionMatrix();
+        }
+
+        // Swaps cameras, keeping the view and how big the design looks.
+        const projectionButton = tools.querySelector('[data-fusion-projection]');
+        function setProjection(ortho) {
+            const from = camera;
+            const to = ortho ? orthographic : perspective;
+            projectionButton.textContent = ortho ? 'Orthographic' : 'Perspective';
+            if (from === to) return;
+            tween++;
+            const offset = from.position.clone().sub(controls.target);
+            if (ortho) {
+                orthographic.zoom = 1;
+                sizeOrthographic(offset.length() * Math.tan(halfFov));
+            } else {
+                const half = orthographic.top / orthographic.zoom;
+                offset.setLength(half / Math.tan(halfFov));
+            }
+            to.position.copy(controls.target).add(offset);
+            to.up.copy(from.up);
+            to.near = from.near;
+            to.far = Math.max(from.far, offset.length() * 20);
+            to.updateProjectionMatrix();
+            to.add(key);
+            camera = to;
+            controls.object = camera;
+            gizmo.camera = camera;
+            controls.update();
+            render();
+        }
+        projectionButton.addEventListener('click', () => setProjection(!camera.isOrthographicCamera));
+        setProjection(true);
+
         tools.querySelector('[data-fusion-fit]').addEventListener('click', () => fit());
         upButton.addEventListener('click', () => { zUp = !zUp; fit(); });
         tools.querySelectorAll('[data-fusion-scene]').forEach((b) => { b.hidden = false; });
@@ -1378,8 +1435,9 @@ export function init(card) {
             const height = stage.clientHeight;
             if (!width || !height) return;
             renderer.setSize(width, height);
-            camera.aspect = width / height;
-            camera.updateProjectionMatrix();
+            perspective.aspect = width / height;
+            perspective.updateProjectionMatrix();
+            sizeOrthographic(orthographic.top);
             render();
         }
         new ResizeObserver(resize).observe(stage);
