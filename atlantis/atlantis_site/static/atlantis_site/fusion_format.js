@@ -327,6 +327,7 @@ function readScene(world, stream) {
             for (const component of unplaced) {
                 component.instance = view.getUint32(at - 10, true);
                 component.offset = matrix ? [matrix[12], matrix[13], matrix[14]] : [0, 0, 0];
+                component.matrix = matrix;
                 if (matrix) placeComponent(component, matrix);
             }
             unplaced = [];
@@ -596,7 +597,9 @@ function readBodies(segment, ids) {
             if (value >= 1 && value <= 100000) number = value;
             break;
         }
-        found.set(id, { number, area: view.getFloat64(end + 4, true) });
+        // The area is followed by a zero and the body's centre of mass.
+        const centre = [20, 28, 36].map((k) => view.getFloat64(end + k, true));
+        found.set(id, { number, area: view.getFloat64(end + 4, true), centre: centre.every(Number.isFinite) ? centre : null });
     }
     return found;
 }
@@ -604,7 +607,7 @@ function readBodies(segment, ids) {
 // The bodies with the given ids, in that order, numbered by the file or,
 // failing that, by their place in the list.
 function bodyRecords(segment, ids, found = readBodies(segment, ids)) {
-    return ids.map((id, k) => found.has(id) && { number: found.get(id).number ?? k + 1, area: found.get(id).area }).filter(Boolean);
+    return ids.map((id, k) => found.has(id) && { ...found.get(id), number: found.get(id).number ?? k + 1 }).filter(Boolean);
 }
 
 // The design's bodies in creation order, each with its surface area. The
@@ -618,17 +621,43 @@ function readBodyRecords(segment) {
     return ids ? bodyRecords(segment, ids) : [];
 }
 
+// A closed mesh's centre of mass, or null when it encloses no volume.
+function centreOfMass(triangles) {
+    let volume = 0;
+    const sum = [0, 0, 0];
+    for (let i = 0; i < triangles.length; i += 9) {
+        const [ax, ay, az, bx, by, bz, cx, cy, cz] = triangles.subarray(i, i + 9);
+        const v = (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6;
+        volume += v;
+        sum[0] += v * (ax + bx + cx) / 4;
+        sum[1] += v * (ay + by + cy) / 4;
+        sum[2] += v * (az + bz + cz) / 4;
+    }
+    return Math.abs(volume) > 1e-9 ? sum.map((value) => value / volume) : null;
+}
+
 // Names the drawn bodies, and returns the names of the ones not drawn: those
-// were hidden when the design was saved.
-function nameBodies(components, records) {
-    const unused = [...records];
+// were hidden when the design was saved. A drawn body is its record when
+// their areas agree and, among those, when their centres of mass do, so
+// identical bodies side by side keep their own names. A record's centre is
+// in its component's coordinates; `matrix` places it where the body is drawn.
+function nameBodies(components, records, matrix = null) {
+    const unused = records.map((record) => {
+        const c = record.centre;
+        if (!c || !matrix) return record;
+        const m = matrix;
+        return { ...record, centre: [0, 1, 2].map((a) => m[a] * c[0] + m[a + 4] * c[1] + m[a + 8] * c[2] + m[a + 12]) };
+    });
     for (const body of components.flatMap((component) => component.bodies)) {
         const area = surfaceArea(body.triangles);
-        let match = -1;
-        unused.forEach((record, k) => {
+        const centre = centreOfMass(body.triangles);
+        const score = (record) => {
             const off = Math.abs(record.area - area) / Math.max(record.area, 1e-6);
-            if (off <= 0.01 && (match < 0 || off < Math.abs(unused[match].area - area) / unused[match].area)) match = k;
-        });
+            if (off > 0.01) return Infinity;
+            return centre && record.centre ? Math.hypot(...centre.map((v, a) => v - record.centre[a])) : off;
+        };
+        let match = -1;
+        unused.forEach((record, k) => { if (score(record) < (match < 0 ? Infinity : score(unused[match]))) match = k; });
         if (match < 0) continue;
         body.name = `Body${unused[match].number}`;
         unused.splice(match, 1);
@@ -708,7 +737,7 @@ function readComponents(segment) {
     const count = view.getUint32(at, true);
     if (!count || count > 10000) return null;
     const order = Array.from({ length: count }, (_, k) => view.getUint32(at + 5 + k * 11, true));
-    const components = new Map(order.map((id, k) => [id, { id, name: k ? `Component${k}` : null, section: -1, bodies: null }]));
+    const components = new Map(order.map((id, k) => [id, { id, name: k ? `Component${k}` : null, section: -1, bodies: null, sketches: null }]));
     const occurrences = new Map();
     for (let i = 0; i + 700 < segment.length; i++) {
         if (isTag(segment, i, '457')) {
@@ -739,6 +768,12 @@ function readComponents(segment) {
             component.bodies = readIdList(segment, view, i + 30);
             break;
         }
+        // And one tagged 393 lists its sketches (count 78 bytes in).
+        for (let i = component.section; i + 90 < Math.min(segment.length, component.section + 4000); i++) {
+            if (!isTag(segment, i, '393')) continue;
+            component.sketches = readIdList(segment, view, i + 78);
+            break;
+        }
     }
     const rootAt = findAscii(segment, 'rootInstance');
     return { components, occurrences, root: rootAt >= 12 ? view.getUint32(rootAt - 12, true) : null };
@@ -749,7 +784,7 @@ function readComponents(segment) {
 // named after its component. The scene numbers some occurrences differently
 // from the design, so those are matched by where they are placed.
 function nameComponents(drawn, design) {
-    const root = { bodies: [], sketches: [], name: null, component: design.components.values().next().value };
+    const root = { bodies: [], sketches: [], name: null, component: design.components.values().next().value, matrix: null };
     const others = new Map();
     for (const group of drawn) {
         if (group.instance === null || group.instance === design.root) {
@@ -765,7 +800,7 @@ function nameComponents(drawn, design) {
         const component = occurrence ? design.components.get(occurrence.component) : null;
         let entry = others.get(group.instance);
         if (!entry) {
-            entry = { bodies: [], sketches: [], name: component?.name || null, component };
+            entry = { bodies: [], sketches: [], name: component?.name || null, component, matrix: group.matrix || null };
             others.set(group.instance, entry);
         }
         entry.bodies.push(...group.bodies);
@@ -774,29 +809,20 @@ function nameComponents(drawn, design) {
     return [root, ...others.values()];
 }
 
-// Names each component's sketches from the sketch features written in its
-// own part of the segment: those that came with a pasted component, or
-// failing that all of them there. The root's are the design's other
-// sketches. As elsewhere, only when the counts agree.
-function nameComponentSketches(components, features, design) {
-    const sketches = features.filter((f) => f.sketch && SKETCH.test(f.name.replace(/\d+$/, '')));
-    const starts = [...design.components.values()].map((c) => c.section).filter((at) => at >= 0).sort((a, b) => a - b);
-    const used = new Set();
-    const assign = (component, names) => {
-        names.sort((a, b) => a.target - b.target);
+// Names each component's sketches from its own list of sketch ids. A sketch
+// feature's target is an id allocated just after its sketch's, so a listed
+// sketch is named by the feature with the next target up. Only when the
+// list and the drawn sketches agree in number.
+function nameComponentSketches(components, features) {
+    const sketches = features.filter((f) => f.sketch && SKETCH.test(f.name.replace(/\d+$/, '')))
+        .sort((a, b) => a.target - b.target);
+    for (const component of components) {
+        const ids = component.component?.sketches;
+        if (!ids || ids.length !== component.sketches.length) continue;
+        const names = ids.map((id) => sketches.find((f) => f.target > id));
+        if (names.some((f) => !f || f.target - ids[names.indexOf(f)] > 64)) continue;
         component.sketches.forEach((sketch, k) => { sketch.name = names[k].name; });
-        names.forEach((name) => used.add(name));
-    };
-    for (const component of components.slice(1)) {
-        const from = component.component?.section ?? -1;
-        if (from < 0 || !component.sketches.length) continue;
-        const to = starts.find((at) => at > from) ?? Infinity;
-        const here = sketches.filter((f) => f.at > from && f.at < to);
-        const names = [here.filter((f) => f.copied), here].find((list) => list.length === component.sketches.length);
-        if (names) assign(component, [...names]);
     }
-    const rest = sketches.filter((f) => !f.copied && !used.has(f));
-    if (rest.length === components[0].sketches.length) assign(components[0], rest);
 }
 
 // A sketch feature's name, in the languages Fusion ships in.
@@ -883,9 +909,9 @@ async function readDesign(bytes, zstd) {
         const found = readBodies(bulk, components.flatMap((component) => component.component?.bodies || []));
         for (const component of components) {
             const ids = component.component?.bodies;
-            component.hidden = ids ? nameBodies([component], bodyRecords(bulk, ids, found)) : [];
+            component.hidden = ids ? nameBodies([component], bodyRecords(bulk, ids, found), component.matrix) : [];
         }
-        nameComponentSketches(components, features, design);
+        nameComponentSketches(components, features);
     } else if (components && bulk) {
         components.forEach((component) => { component.hidden = []; });
         components[0].hidden = nameBodies(components, readBodyRecords(bulk));
