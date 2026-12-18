@@ -980,15 +980,17 @@ export function init(card) {
             return node.item;
         }
 
+        const copies = new Map();
         components.forEach((component, index) => {
             const group = new THREE.Group();
             model.add(group);
             let parent = root.children;
             if (index) {
-                // Only the root's name is read from the file; Fusion numbers
-                // the rest the same way unless they were renamed, and shows
-                // each placed copy (an occurrence) as name:1.
-                const node = entry({ label: `Component${index}:1`, icon: COMPONENT_ICON, object: group, onChange: changed,
+                // Fusion shows each placed copy (an occurrence) of a
+                // component as its name and the copy's number.
+                const name = component.name || `Component${index}`;
+                copies.set(name, (copies.get(name) || 0) + 1);
+                const node = entry({ label: `${name}:${copies.get(name)}`, icon: COMPONENT_ICON, object: group, onChange: changed,
                     onSelect: () => select(group), open: false });
                 rows.set(group, node.row);
                 root.children.append(node.item);

@@ -94,6 +94,12 @@ const TRIANGLE_STRIP = 5;
 const ROLES = new Set(['Face', 'Edge', 'SketchCurve', 'ProfileFace', 'ProfileEdge', 'SketchConstraint',
     'SketchDimension', 'OriginPlane', 'OriginAxis', 'OriginPoint', 'FTextNode', 'WorkGeometryClientType']);
 const CLOSERS = new Set(['Body', 'Sketch3D', 'Component']);
+// A component's content is drawn in its own coordinates, inside a
+// "SingleNodeWorld", closed by a "Component" label and then an "Instance"
+// node: the occurrence, whose transform places that content in the design.
+// Content outside those worlds belongs to the root component.
+const WORLD = 'SingleNodeWorld';
+const INSTANCE = 'Instance';
 const MESH = 'OgsSimpleMesh';
 // A node's placement: a 4x4 float matrix, column by column, 5 bytes after
 // the label. The last one before a "Sketch3D" places that sketch's plane;
@@ -233,13 +239,58 @@ function place(lines, m) {
     return lines;
 }
 
+function rotate(vectors, m) {
+    for (let k = 0; k < vectors.length; k += 3) {
+        const [x, y, z] = [vectors[k], vectors[k + 1], vectors[k + 2]];
+        vectors[k] = m[0] * x + m[4] * y + m[8] * z;
+        vectors[k + 1] = m[1] * x + m[5] * y + m[9] * z;
+        vectors[k + 2] = m[2] * x + m[6] * y + m[10] * z;
+    }
+    return vectors;
+}
+
+// How many of the points fall inside the box, grown a little.
+function inside(lines, box) {
+    let count = 0;
+    for (let k = 0; k < lines.length; k += 3) {
+        if ([0, 1, 2].every((a) => lines[k + a] >= box[a] - 0.5 && lines[k + a] <= box[a + 3] + 0.5)) count++;
+    }
+    return count;
+}
+
+// Moves one component's content to where its occurrence puts it. Bodies are
+// always drawn in the component's own coordinates; sketches mostly are too,
+// but some are already written where the design shows them, so a sketch
+// keeps whichever position puts more of it beside the component's bodies.
+function placeComponent(component, m) {
+    const box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    for (const body of component.bodies) {
+        place(body.triangles, m);
+        if (body.normals) rotate(body.normals, m);
+        if (body.edges) place(body.edges, m);
+        for (let k = 0; k < body.triangles.length; k += 3) {
+            for (let a = 0; a < 3; a++) {
+                box[a] = Math.min(box[a], body.triangles[k + a]);
+                box[a + 3] = Math.max(box[a + 3], body.triangles[k + a]);
+            }
+        }
+    }
+    const sketches = component.sketches.filter((sketch) => sketch.lines);
+    if (!sketches.length) return;
+    const placed = sketches.map((sketch) => place(sketch.lines.slice(), m));
+    const before = sketches.reduce((total, sketch) => total + inside(sketch.lines, box), 0);
+    const after = placed.reduce((total, lines) => total + inside(lines, box), 0);
+    if (after >= before) sketches.forEach((sketch, k) => { sketch.lines = placed[k]; });
+}
+
 // Every body (faces as non-indexed triangles, plus its edges) and every sketch
-// (its curves), grouped into components.
+// (its curves), grouped into components. Each group placed by an occurrence
+// carries that occurrence's id as `instance`.
 function readScene(world, stream) {
     const view = new DataView(world.buffer, world.byteOffset, world.byteLength);
     const formats = new Map();
     const components = [];
-    let current = { bodies: [], sketches: [] };
+    let current = { bodies: [], sketches: [], instance: null };
     let role = null;
     let faces = [];
     let faceNormals = [];
@@ -249,10 +300,36 @@ function readScene(world, stream) {
     let faceAppearance = null;
     let faceAppearances = [];
     let placement = null;
+    let unplaced = [];
+    const close = (root) => {
+        if (current.bodies.length || current.sketches.length) {
+            components.push(current);
+            if (!root) unplaced.push(current);
+        }
+        current = { bodies: [], sketches: [], instance: null };
+        // Faces or curves no body or sketch claimed stay with their own node.
+        faces = []; faceNormals = []; edges = []; faceAppearances = []; curves = [];
+    };
 
-    for (const { label, end } of findLabels(world, new Set([...ROLES, ...CLOSERS, MESH, 'VertexFormat', APPEARANCE, TRANSFORM]))) {
+    for (const { label, at, end } of findLabels(world, new Set([...ROLES, ...CLOSERS, MESH, 'VertexFormat', APPEARANCE, TRANSFORM, WORLD, INSTANCE]))) {
         if (label === TRANSFORM) {
             placement = end + 5;
+            continue;
+        }
+        if (label === WORLD) {
+            close(true);
+            continue;
+        }
+        if (label === INSTANCE) {
+            // The occurrence's id sits 10 bytes before its label, its
+            // transform in the attribute just before.
+            const matrix = placement !== null && at - placement < 200 ? readPlacement(view, placement) : null;
+            for (const component of unplaced) {
+                component.instance = view.getUint32(at - 10, true);
+                component.offset = matrix ? [matrix[12], matrix[13], matrix[14]] : [0, 0, 0];
+                if (matrix) placeComponent(component, matrix);
+            }
+            unplaced = [];
             continue;
         }
         if (label === APPEARANCE) {
@@ -289,8 +366,7 @@ function readScene(world, stream) {
             continue;
         }
         if (label === 'Component') {
-            if (current.bodies.length || current.sketches.length) components.push(current);
-            current = { bodies: [], sketches: [] };
+            close(false);
             continue;
         }
         if (label !== MESH) continue;
@@ -321,7 +397,7 @@ function readScene(world, stream) {
             if (segments) (kind === 'Edge' ? edges : curves).push(segments);
         }
     }
-    if (current.bodies.length || current.sketches.length) components.push(current);
+    close(true);
     return components;
 }
 
@@ -564,6 +640,106 @@ function nameSketches(components, timeline) {
     sketches.forEach((sketch, k) => { sketch.name = names[k].name; });
 }
 
+// ---------- components ----------
+
+// True when a class tag (u32 3 and three ASCII digits) starts at `at`.
+function isTag(segment, at, digits) {
+    return segment[at] === 3 && !segment[at + 1] && !segment[at + 2] && !segment[at + 3]
+        && segment[at + 4] === digits.charCodeAt(0) && segment[at + 5] === digits.charCodeAt(1) && segment[at + 6] === digits.charCodeAt(2);
+}
+
+// The design's components and their occurrences. "ComponentsRoot" lists the
+// component ids in creation order (the root first), so an unrenamed one is
+// "Component" and its place in that list. A component's record (tag 457) has
+// its id 7 bytes in and, when renamed, its name 612 bytes in; the section
+// of the segment from there to the next one holds its timeline. An
+// occurrence's record (tag 478) has its own id 7 bytes in, its component's
+// 25 bytes in, then its placement as row-major doubles.
+function readComponents(segment) {
+    const view = new DataView(segment.buffer, segment.byteOffset, segment.byteLength);
+    let at = findAscii(segment, 'ComponentsRoot');
+    at = at >= 0 ? findAscii(segment, 'ComponentsRoot', at + 1) : -1;
+    if (at < 0) return null;
+    at += 14;
+    const count = view.getUint32(at, true);
+    if (!count || count > 10000) return null;
+    const order = Array.from({ length: count }, (_, k) => view.getUint32(at + 5 + k * 11, true));
+    const components = new Map(order.map((id, k) => [id, { id, name: k ? `Component${k}` : null, section: -1 }]));
+    const occurrences = new Map();
+    for (let i = 0; i + 700 < segment.length; i++) {
+        if (isTag(segment, i, '457')) {
+            const component = components.get(view.getUint32(i + 7, true));
+            if (!component || component.section >= 0) continue;
+            component.section = i;
+            const name = readString(view, i + 612);
+            if (name && name.text && /^[\p{L}\p{N}\p{P}\p{Zs}\p{S}]+$/u.test(name.text) && !/^\d{4}-\d\d-\d\d/.test(name.text)) component.name = name.text;
+        } else if (isTag(segment, i, '478')) {
+            const id = view.getUint32(i + 7, true);
+            const component = view.getUint32(i + 25, true);
+            if (!components.has(component) || occurrences.has(id)) continue;
+            const offsets = [];
+            for (let k = i + 100; k + 128 < Math.min(segment.length, i + 1200); k++) {
+                const m = Array.from({ length: 16 }, (_, j) => view.getFloat64(k + j * 8, true));
+                if (m[12] || m[13] || m[14] || m[15] !== 1) continue;
+                if ([0, 4, 8].some((r) => Math.abs(Math.hypot(m[r], m[r + 1], m[r + 2]) - 1) > 1e-6)) continue;
+                offsets.push([m[3], m[7], m[11]]);
+                k += 127;
+            }
+            occurrences.set(id, { component, offsets });
+        }
+    }
+    const rootAt = findAscii(segment, 'rootInstance');
+    return { components, occurrences, root: rootAt >= 12 ? view.getUint32(rootAt - 12, true) : null };
+}
+
+// Regroups the drawn content by the design's components: the root first
+// (whatever its occurrence or none placed), then one entry per occurrence,
+// named after its component. The scene numbers some occurrences differently
+// from the design, so those are matched by where they are placed.
+function nameComponents(drawn, design) {
+    const root = { bodies: [], sketches: [], name: null, component: null };
+    const others = new Map();
+    for (const group of drawn) {
+        if (group.instance === null || group.instance === design.root) {
+            root.bodies.push(...group.bodies);
+            root.sketches.push(...group.sketches);
+            continue;
+        }
+        let occurrence = design.occurrences.get(group.instance);
+        if (!occurrence) {
+            const near = (t) => t.every((v, a) => Math.abs(v - group.offset[a]) < 1e-3);
+            occurrence = [...design.occurrences.values()].find((o) => o.offsets.some(near));
+        }
+        const component = occurrence ? design.components.get(occurrence.component) : null;
+        let entry = others.get(group.instance);
+        if (!entry) {
+            entry = { bodies: [], sketches: [], name: component?.name || null, component };
+            others.set(group.instance, entry);
+        }
+        entry.bodies.push(...group.bodies);
+        entry.sketches.push(...group.sketches);
+    }
+    return [root, ...others.values()];
+}
+
+// Within one component, its sketches are named by the sketch features in its
+// own part of the timeline, again only when the counts agree.
+function nameComponentSketches(components, timeline, design) {
+    const starts = [...design.components.values()].map((c) => c.section).filter((at) => at >= 0).sort((a, b) => a - b);
+    for (const component of components) {
+        if (!component.component || component.component.section < 0) continue;
+        const from = component.component.section;
+        const to = starts.find((at) => at > from) ?? Infinity;
+        const names = timeline.filter((f) => f.sketch && f.at > from && f.at < to && SKETCH.test(f.name.replace(/\d+$/, '')))
+            .sort((a, b) => a.target - b.target);
+        if (names.length !== component.sketches.length) continue;
+        component.sketches.forEach((sketch, k) => { sketch.name = names[k].name; });
+    }
+}
+
+// A sketch feature's name, in the languages Fusion ships in.
+const SKETCH = /sketch|schizzo|skizze|esquisse|croquis|boceto|esbo|szkic/i;
+
 // ---------- the design ----------
 
 function entryEnding(entries, suffix) {
@@ -631,14 +807,21 @@ async function readDesign(bytes, zstd) {
     const world = entryEnding(entries, 'OGS/DefaultScene/world');
     const stream = entryEnding(entries, 'OGS/DefaultScene/stream_mesh_000');
     const segment = entryEnding(entries, 'FusionDesignSegmentType1/BulkStream.dat');
-    const components = world && stream
+    let components = world && stream
         ? readScene(await unzipEntry(world, zstd), await unzipEntry(stream, zstd))
         : null;
     const bulk = segment ? await unzipEntry(segment, zstd) : null;
     const timeline = bulk ? readTimeline(bulk) : [];
     if (bulk) attachParameters(timeline, readParameters(bulk));
     let hiddenBodies = [];
-    if (components && bulk) {
+    const design = components && bulk ? readComponents(bulk) : null;
+    if (components && design && components.some((c) => c.instance !== null && c.instance !== design.root)) {
+        // Copies of one component share its definition, and the body list
+        // doesn't say which component a body is in, so bodies here keep
+        // their drawn order and hidden ones aren't listed.
+        components = nameComponents(components, design);
+        nameComponentSketches(components, timeline, design);
+    } else if (components && bulk) {
         hiddenBodies = nameBodies(components, readBodyRecords(bulk));
         nameSketches(components, timeline);
     }
