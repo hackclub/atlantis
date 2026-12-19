@@ -190,6 +190,9 @@
 {% if ship.project.freecad_preview_url %}
     {% include "root/_rv_freecad.html" %}
 {% endif %}
+{% if ship.project.solidworks_preview_url %}
+    {% include "root/_rv_solidworks.html" %}
+{% endif %}
 {% if ship.project.zip_preview_url %}
     {% include "root/_rv_zip.html" %}
 {% endif %}

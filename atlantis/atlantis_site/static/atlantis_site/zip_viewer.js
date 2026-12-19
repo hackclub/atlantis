@@ -3,11 +3,15 @@ import { listZip, unzipEntry } from './fusion_format.js';
 import { init as fusionViewer, download, FUSION } from './fusion_viewer.js';
 import { init as startFreeCAD, mesher } from './freecad_viewer.js';
 import { readStepFile, readStlFile } from './model_format.js';
+import { init as startSolidWorks } from './solidworks_viewer.js';
+import { readPreviewImage } from './solidworks_format.js';
 
 // The project files card on the review pages (root/_rv_zip.html), for a
 // project uploaded as a .zip: the archive's folders and files, read in the
-// browser, and a preview of any Fusion, FreeCAD, STEP or STL file in it, in
-// the same viewer as the Fusion and FreeCAD cards, or of a text file as text.
+// browser, and a preview of any Fusion, FreeCAD, SolidWorks, STEP or STL
+// file in it, in the same viewer as the CAD cards, or of a text file as
+// text. A SolidWorks assembly or drawing has no shapes of its own (they are
+// in its parts), so it shows the picture SolidWorks saved with it.
 
 // The Fusion viewer takes the whole description of the program, so the
 // zip's loader is added to Fusion's own (FreeCAD's init merges it itself).
@@ -60,6 +64,9 @@ const VIEWERS = {
     '.step': { label: 'STEP', ...MESH_LABELS, start: startStep },
     '.stp': { label: 'STEP', ...MESH_LABELS, start: startStep },
     '.stl': { label: 'STL', ...MESH_LABELS, start: startStl },
+    '.sldprt': { label: 'SolidWorks', pane: 'Model', up: 'Which axis points up (SolidWorks parts are Y up)', history: 'Features', start: startSolidWorks },
+    '.sldasm': { label: 'SolidWorks', image: 'assembly' },
+    '.slddrw': { label: 'SolidWorks', image: 'drawing' },
     '.txt': { label: 'Text', text: true },
 };
 // Above this the archive waits for a click: the whole file has to come down
@@ -131,6 +138,10 @@ export function init(card) {
             showText(file);
             return;
         }
+        if (kind.image) {
+            showImage(file, kind.image);
+            return;
+        }
         const host = el('div', 'rv-zip-viewer');
         host.dataset.occtBase = card.dataset.occtBase;
         const head = el('div', 'rv-zip-viewer-head');
@@ -177,6 +188,35 @@ export function init(card) {
         });
     }
 
+    // The picture saved in a SolidWorks assembly or drawing, under the list.
+    function showImage(file, what) {
+        const host = el('div', 'rv-zip-viewer');
+        const head = el('div', 'rv-zip-viewer-head');
+        const note = el('span', 'rv-zip-viewer-summary', 'Unpacking…');
+        head.append(el('span', 'rv-zip-viewer-name', file.path), note);
+        const body = el('div', 'rv-zip-image');
+        host.append(head, body);
+        preview.replaceChildren(host);
+        preview.hidden = false;
+        let url = null;
+        current = { destroy() { if (url) URL.revokeObjectURL(url); } };
+        unzipEntry(file.entry, decompress)
+            .then((bytes) => readPreviewImage(bytes.slice().buffer))
+            .then((png) => {
+                if (preview.firstChild !== host) return;
+                if (!png) throw new Error('it has no saved picture');
+                url = URL.createObjectURL(png);
+                const image = el('img');
+                image.src = url;
+                image.alt = `The picture SolidWorks saved with ${file.name}`;
+                body.append(image);
+                note.textContent = `the ${what}'s saved picture; its shapes are in its parts`;
+            })
+            .catch((error) => {
+                note.textContent = `Couldn't read this file: ${error.message}.`;
+            });
+    }
+
     function render(folder, into, depth) {
         for (const name of [...folder.folders.keys()].sort(byName)) {
             const item = el('li', 'rv-zip-node');
@@ -196,7 +236,7 @@ export function init(card) {
             const item = el('li', 'rv-zip-node');
             const kind = VIEWERS[extension(file.name)];
             const row = el(kind && !file.entry.encrypted ? 'button' : 'div', 'rv-zip-row rv-zip-file');
-            row.innerHTML = kind && !kind.text ? DESIGN : FILE;
+            row.innerHTML = kind && !kind.text && !kind.image ? DESIGN : FILE;
             row.append(el('span', 'rv-zip-name', file.name));
             if (kind && !file.entry.encrypted) {
                 row.type = 'button';
@@ -230,10 +270,10 @@ export function init(card) {
         list.replaceChildren();
         render(root, list, 0);
         status(files ? '' : 'The archive is empty.');
-        if (!designs.length && files) status('No Fusion, FreeCAD, STEP, STL or text files in here to preview. Download the archive to open the others.');
+        if (!designs.length && files) status('No Fusion, FreeCAD, SolidWorks, STEP, STL or text files in here to preview. Download the archive to open the others.');
         // One model is what the reviewer came for, so show it straight away;
-        // a text file beside it (a readme) doesn't change that.
-        const models = designs.filter(([path]) => !VIEWERS[extension(path)].text);
+        // a text file or a SolidWorks assembly beside it doesn't change that.
+        const models = designs.filter(([path]) => !VIEWERS[extension(path)].text && !VIEWERS[extension(path)].image);
         if (models.length === 1) {
             const [path] = models[0];
             [...list.querySelectorAll('button.rv-zip-file')].find((b) => b.dataset.path === path)?.click();
