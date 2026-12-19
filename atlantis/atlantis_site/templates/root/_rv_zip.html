@@ -1,0 +1,67 @@
+{% comment %}
+What is inside a project uploaded as a .zip: its folders and files, and a
+preview of any Fusion (.f3d, .f3z) or FreeCAD (.FCStd) file in it, in the
+viewer the Fusion and FreeCAD cards use. Clicking a file previews it; an
+archive with just one such file shows it straight away. The archive is
+fetched and read in the browser once the card is open and on screen, and a
+large one waits for a click. Needs the import map in _stl_loader.html.
+{% endcomment %}
+{% load static %}
+<details class="rv-card rv-card-fusion rv-card-zip" data-card="zipfiles" open
+         data-zip-url="{{ ship.project.zip_preview_url }}"
+         data-occt-base="https://cdn.jsdelivr.net/npm/occt-import-js@0.0.23/dist/">
+    <summary>
+        <span class="rv-card-title">Project files</span>
+        <span class="rv-card-summary" data-zip-summary>Loads when shown</span>
+        <span class="rv-card-key"></span>
+    </summary>
+    <div class="rv-zip">
+        <div class="rv-zip-files">
+            <p class="rv-zip-status" data-zip-status>Waiting to open the archive&hellip;</p>
+            <ul class="rv-zip-tree" data-zip-tree aria-label="Files in the archive"></ul>
+        </div>
+        <div class="rv-zip-preview" data-zip-preview hidden></div>
+    </div>
+    <template data-zip-viewer-template>
+        {% include "root/_rv_cad_viewer.html" with pane_title="Browser" up_title="Which axis points up" history_label="Timeline" %}
+    </template>
+</details>
+<script>
+    (function () {
+        const card = document.currentScript.previousElementSibling;
+        const src = "{% static 'atlantis_site/zip_viewer.js' %}";
+        let started = false;
+
+        function start() {
+            if (started || !card.open) return;
+            started = true;
+            import(src)
+                .then((viewer) => viewer.init(card))
+                .catch(() => {
+                    started = false;
+                    card.querySelector('[data-zip-status]').textContent = "Couldn't load the file list. Reopen this panel to try again.";
+                });
+        }
+
+        // As the CAD cards do: once the open card comes within 200px of the
+        // window, or when a closed one is opened, and after the page (and its
+        // import map) has parsed.
+        function watch() {
+            if ('IntersectionObserver' in window) {
+                const observer = new IntersectionObserver((entries) => {
+                    if (entries.some((entry) => entry.isIntersecting)) start();
+                }, { rootMargin: '200px' });
+                observer.observe(card);
+            } else {
+                start();
+            }
+            card.addEventListener('toggle', start);
+        }
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', watch);
+        } else {
+            watch();
+        }
+    })();
+</script>
