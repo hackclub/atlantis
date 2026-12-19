@@ -169,7 +169,10 @@ const KINDS = [
 const unescape = (text) => text.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
 
 // A dimension as SolidWorks shows it; <MOD-DIAM> is its diameter sign.
-const dimension = (text) => unescape(text).replace(/<MOD-DIAM>/g, '⌀').replace(/<[^>]*>/g, '').trim();
+// Other markup in the value is dropped by removing every angle bracket that
+// is left, so nothing tag-like survives however it was nested. The viewer
+// sets the result as text, never as HTML.
+const dimension = (text) => unescape(text).replace(/<MOD-DIAM>/g, '⌀').replace(/[<>]/g, '').trim();
 
 // The file gives each dimension a name (D1, D2…) and its value, so what it
 // measures is told from how SolidWorks writes the value.
