@@ -287,10 +287,50 @@ function placeComponent(component, m) {
     if (after >= before) sketches.forEach((sketch, k) => { sketch.lines = placed[k]; });
 }
 
+// Newer Fusion (late 2026 on) packs the display meshes of a body's faces and
+// edges into one buffer of their own, OGS/DefaultScene/Fusion_mesh_000, and
+// gives no mesh node to each face or edge. The face's or edge's record holds,
+// 49 bytes after its label: a layout (6: points with normals, as a line
+// strip; 7: points with normals and texture coordinates, then indexed
+// triangles), a zero, the byte offset in that buffer, and the number of
+// position, normal and (layout 7) texture values and indices. Each point is
+// written whole, its values one after another, and the indices (u32) follow
+// the points.
+const PACKED_AT = 49;
+function readPacked(view, at, packed) {
+    if (at + 28 > view.byteLength) return null;
+    const layout = view.getUint32(at, true);
+    if ((layout !== 6 && layout !== 7) || view.getUint32(at + 4, true) !== 0) return null;
+    const offset = view.getUint32(at + 8, true);
+    const position = view.getUint32(at + 12, true);
+    if (!position || position % 3 || view.getUint32(at + 16, true) !== position) return null;
+    const count = position / 3;
+    const texture = layout === 7 ? view.getUint32(at + 20, true) : 0;
+    const indexCount = layout === 7 ? view.getUint32(at + 24, true) : 0;
+    if (texture % count || (layout === 7 && (!indexCount || indexCount % 3))) return null;
+    const stride = 6 + texture / count;
+    const vertexBytes = count * stride * 4;
+    if (offset + vertexBytes + indexCount * 4 > packed.byteLength) return null;
+    const start = packed.byteOffset + offset;
+    const data = new Float32Array(packed.buffer.slice(start, start + vertexBytes));
+    const positions = new Float32Array(count * 3);
+    const normals = new Float32Array(count * 3);
+    for (let v = 0; v < count; v++) {
+        positions.set(data.subarray(v * stride, v * stride + 3), v * 3);
+        normals.set(data.subarray(v * stride + 3, v * stride + 6), v * 3);
+    }
+    let indices = null;
+    if (layout === 7) {
+        indices = new Uint32Array(packed.buffer.slice(start + vertexBytes, start + vertexBytes + indexCount * 4));
+        for (const index of indices) if (index >= count) return null;
+    }
+    return { primitive: layout === 7 ? TRIANGLE_LIST : LINE_STRIP, positions, normals, indices };
+}
+
 // Every body (faces as non-indexed triangles, plus its edges) and every sketch
 // (its curves), grouped into components. Each group placed by an occurrence
 // carries that occurrence's id as `instance`.
-function readScene(world, stream) {
+function readScene(world, stream, packed = null) {
     const view = new DataView(world.buffer, world.byteOffset, world.byteLength);
     const formats = new Map();
     const components = [];
@@ -305,6 +345,26 @@ function readScene(world, stream) {
     let faceAppearances = [];
     let placement = null;
     let unplaced = [];
+    // A face's mesh joins the body being collected, an edge's its edges, any
+    // other line the sketch's curves.
+    function take(kind, mesh) {
+        if (kind === 'Face') {
+            const order = asTriangles(mesh);
+            if (!order) return;
+            const triangles = new Float32Array(order.length * 3);
+            const normals = new Float32Array(order.length * 3);
+            order.forEach((index, k) => {
+                triangles.set(mesh.positions.subarray(index * 3, index * 3 + 3), k * 3);
+                if (mesh.normals) normals.set(mesh.normals.subarray(index * 3, index * 3 + 3), k * 3);
+            });
+            faces.push(triangles);
+            faceNormals.push(normals);
+            faceAppearances.push(faceAppearance);
+        } else {
+            const segments = asSegments(mesh);
+            if (segments) (kind === 'Edge' ? edges : curves).push(segments);
+        }
+    }
     const close = (root) => {
         if (current.bodies.length || current.sketches.length) {
             components.push(current);
@@ -346,6 +406,15 @@ function readScene(world, stream) {
             role = label;
             faceAppearance = label === 'Face' ? appearance : null;
             appearance = null;
+            // A newer file's face or edge carries its mesh in its record.
+            if (packed && (label === 'Face' || label === 'Edge' || label === 'ProfileEdge')) {
+                let mesh;
+                try { mesh = readPacked(view, end + PACKED_AT, packed); } catch { mesh = null; }
+                if (mesh) {
+                    take(label, mesh);
+                    role = null;
+                }
+            }
             continue;
         }
         if (label === 'Body') {
@@ -384,23 +453,7 @@ function readScene(world, stream) {
         const wanted = kind === 'Face' || kind === 'Edge' || kind === 'SketchCurve' || kind === 'ProfileEdge';
         let mesh;
         try { mesh = readMesh(view, end, formats, stream, wanted); } catch { mesh = null; }
-        if (!mesh) continue;
-        if (kind === 'Face') {
-            const order = asTriangles(mesh);
-            if (!order) continue;
-            const triangles = new Float32Array(order.length * 3);
-            const normals = new Float32Array(order.length * 3);
-            order.forEach((index, k) => {
-                triangles.set(mesh.positions.subarray(index * 3, index * 3 + 3), k * 3);
-                if (mesh.normals) normals.set(mesh.normals.subarray(index * 3, index * 3 + 3), k * 3);
-            });
-            faces.push(triangles);
-            faceNormals.push(normals);
-            faceAppearances.push(faceAppearance);
-        } else {
-            const segments = asSegments(mesh);
-            if (segments) (kind === 'Edge' ? edges : curves).push(segments);
-        }
+        if (mesh) take(kind, mesh);
     }
     close(true);
     return components;
@@ -413,7 +466,7 @@ function readScene(world, stream) {
 // Sketches carry -1 for both ids and sit outside that chain.
 function readTimeline(segment) {
     const view = new DataView(segment.buffer, segment.byteOffset, segment.byteLength);
-    const features = [];
+    let features = [];
     for (let i = 4; i + 80 < segment.length; i++) {
         const length = segment[i];
         if (!length || length > 48 || segment[i + 1] || segment[i + 2] || segment[i + 3]) continue;
@@ -428,9 +481,11 @@ function readTimeline(segment) {
         q += zeros + 1;
         // A sketch that came in with a pasted component is written with
         // 0x101; it belongs to that component, not to the design's timeline.
+        // Newer Fusion versions write every feature with 0x101, so a file
+        // with no 0x104 feature at all has its timeline in those.
         const flags = view.getUint32(q + 15, true);
-        const copied = flags === 0x101 && view.getInt32(i - 4, true) === -1;
-        if (flags !== 0x104 && !copied) continue;
+        if (flags !== 0x104 && flags !== 0x101) continue;
+        const copied = flags === 0x101;
         const name = utf16.decode(segment.subarray(i + 4, i + 4 + length * 2));
         if (/[\u0000-\u001f]/.test(name)) continue;
         features.push({
@@ -447,6 +502,11 @@ function readTimeline(segment) {
             operation: readOperation(segment, view, i),
         });
         i = q;
+    }
+    if (features.some((feature) => !feature.copied)) {
+        features = features.filter((feature) => !feature.copied || feature.sketch);
+    } else {
+        features.forEach((feature) => { feature.copied = false; });
     }
     // File order is nearly the timeline's order; features moved after the
     // fact are not, so lay the chained ones out by the chain, in the slots the
@@ -898,9 +958,10 @@ async function readDesign(bytes, zstd) {
     const entries = listZip(bytes);
     const world = entryEnding(entries, 'OGS/DefaultScene/world');
     const stream = entryEnding(entries, 'OGS/DefaultScene/stream_mesh_000');
+    const packed = entryEnding(entries, 'OGS/DefaultScene/Fusion_mesh_000');
     const segment = entryEnding(entries, 'FusionDesignSegmentType1/BulkStream.dat');
     let components = world && stream
-        ? readScene(await unzipEntry(world, zstd), await unzipEntry(stream, zstd))
+        ? readScene(await unzipEntry(world, zstd), await unzipEntry(stream, zstd), packed ? await unzipEntry(packed, zstd) : null)
         : null;
     const bulk = segment ? await unzipEntry(segment, zstd) : null;
     const features = bulk ? readTimeline(bulk) : [];
