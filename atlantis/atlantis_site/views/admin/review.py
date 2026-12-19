@@ -369,7 +369,7 @@ def can_roll_back(user):
 @staff_member_required
 @check_perms(T1_VIEW_PERMS)
 def review_dash(request):
-    ships = decorate_rows("t1", QUEUES["t1"].pending())
+    ships = decorate_rows("t1", QUEUES["t1"].pending(request.user))
     context = dash_context(request, "t1", ships)
     ships, filters = filter_rows(request, "t1", ships)
     context.update(filters, pending_count=len(ships))
@@ -675,7 +675,7 @@ def t2_rollback_block(t2):
 @staff_member_required
 @check_perms(T2_VIEW_PERMS)
 def ysws_review_dash(request):
-    ships = decorate_rows("t2", QUEUES["t2"].pending())
+    ships = decorate_rows("t2", QUEUES["t2"].pending(request.user))
     context = dash_context(request, "t2", ships)
     ships, filters = filter_rows(request, "t2", ships)
     context.update(filters, pending_count=len(ships))
