@@ -437,7 +437,7 @@ function sample(curve, first, last) {
 // used once within it, matched by position; a seam (a cylinder's, say) is
 // used twice and drops out. Outline pieces are grouped by the faces on either
 // side and chained, so each edge measures as one curve.
-function bodyFrom(meshes, matrix) {
+export function bodyFrom(meshes, matrix) {
     let triangleCount = 0;
     for (const mesh of meshes) triangleCount += mesh.index.length / 3;
     const triangles = new Float32Array(triangleCount * 9);
@@ -520,7 +520,7 @@ function bodyFrom(meshes, matrix) {
 }
 
 // Joins segments that share end points into runs, each oriented end to end.
-function chains(pieces) {
+export function chains(pieces) {
     const at = new Map();
     for (const piece of pieces) {
         for (const key of [piece.ka, piece.kb]) {
