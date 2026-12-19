@@ -364,6 +364,43 @@ class MetricsHoursTests(BaseTestCase):
 		self.assertEqual(ships["airtable_unsent"], 0)
 		self.assertEqual(ships["airtable_unsent_hours"], 0)
 
+	def test_average_hours_per_shipped_and_t3_approved_project(self):
+		reviewer = make_user("t3", slack_id="U-t3")
+		approved = make_project(make_user("builder1", slack_id="U1"))
+		# Three hours went out across its ships, the rejected one included,
+		# and T3 approved two and a half of them.
+		ship = make_ship(approved, status=Ship.ShipStatus.FINALIZED, journal_minutes=(120,))
+		make_ship(approved, status=Ship.ShipStatus.REJECTED, journal_minutes=(60,))
+		T3.objects.create(
+			ship=ship, reviewer=reviewer, decision=T3.Decision.APPROVE,
+			payout_time=150, airtable_time=150,
+		)
+		# Shipped once and still in review: shipped, not T3-approved.
+		make_ship(
+			make_project(make_user("builder2", slack_id="U2")),
+			status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(60,),
+		)
+		# Logged but never shipped: neither.
+		make_journal(make_project(make_user("builder3", slack_id="U3")), time_spent=600)
+
+		ships = self.client.get(reverse("metrics")).context["ships"]
+
+		self.assertEqual(ships["shipped_projects"], 2)
+		self.assertEqual(ships["avg_hours_per_shipped_project"], 2.0)
+		self.assertEqual(ships["t3_approved_projects"], 1)
+		self.assertEqual(ships["avg_hours_per_t3_approved_project"], 3.0)
+		self.assertEqual(ships["avg_finalized_hours_per_t3_approved_project"], 2.5)
+
+	def test_average_hours_per_project_are_blank_before_anything_ships(self):
+		make_journal(make_project(make_user("builder", slack_id="U1")), time_spent=60)
+
+		response = self.client.get(reverse("metrics"))
+		ships = response.context["ships"]
+
+		self.assertIsNone(ships["avg_hours_per_shipped_project"])
+		self.assertIsNone(ships["avg_hours_per_t3_approved_project"])
+		self.assertContains(response, "Avg hours per shipped project")
+
 	def test_queued_hours_sum_every_review_queue(self):
 		project = make_project(make_user("builder", slack_id="U1"))
 		make_ship(project, status=Ship.ShipStatus.T1_QUEUE, journal_minutes=(60,))
