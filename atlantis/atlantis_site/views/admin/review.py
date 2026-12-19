@@ -471,6 +471,11 @@ def t1_decision(request, ship_id):
         messages.error(request, "Say what needs changing in the feedback before requesting changes.")
         return redirect("review_project", ship_id=ship_id)
 
+    # An approval speaks for itself; any other verdict needs a reason on file.
+    if not approved and not internal_notes:
+        messages.error(request, "Write internal notes before rejecting or requesting changes.")
+        return redirect("review_project", ship_id=ship_id)
+
     with transaction.atomic():
         ship = get_object_or_404(Ship.objects.select_for_update(), id=ship_id)
 
@@ -1063,6 +1068,11 @@ def t3_decision(request, ship_id):
 
     if len(justification) > T3_JUSTIFICATION_MAX_LENGTH:
         messages.error(request, f"Justification too long (max {T3_JUSTIFICATION_MAX_LENGTH} char)")
+        return redirect("fraud_review_project", ship_id=ship_id)
+
+    # An approval speaks for itself; a return needs a reason on file.
+    if decision in (T3.Decision.RETURN_T1, T3.Decision.RETURN_T2) and not internal_notes:
+        messages.error(request, "Write internal notes before returning this ship.")
         return redirect("fraud_review_project", ship_id=ship_id)
 
     payout_time_raw = request.POST.get("payout_time", "0").strip()
