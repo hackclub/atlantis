@@ -313,8 +313,9 @@ export async function readSolidWorksFile(buffer, options = {}) {
         components: [{ name: null, bodies: [body], sketches: [], hidden: [] }],
         timeline: readFeatures(xml),
         hiddenBodies: [],
-        // SolidWorks' default views put Y up.
-        upAxis: 'y',
+        // Parts and assemblies start Z up. The up button switches to Y up,
+        // which is how SolidWorks itself shows them.
+        upAxis: 'z',
     };
 }
 
@@ -467,7 +468,8 @@ export async function readSolidWorksAssembly(buffer, { part = null, status = () 
         components,
         timeline: readFeatures(xml),
         hiddenBodies: [],
-        upAxis: 'y',
+        // Z up, like parts.
+        upAxis: 'z',
     };
 }
 

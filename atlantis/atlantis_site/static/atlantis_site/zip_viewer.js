@@ -64,8 +64,8 @@ const VIEWERS = {
     '.step': { label: 'STEP', ...MESH_LABELS, start: startStep },
     '.stp': { label: 'STEP', ...MESH_LABELS, start: startStep },
     '.stl': { label: 'STL', ...MESH_LABELS, start: startStl },
-    '.sldprt': { label: 'SolidWorks', pane: 'Model', up: 'Which axis points up (SolidWorks designs are Y up)', history: 'Features', start: startSolidWorks },
-    '.sldasm': { label: 'SolidWorks', pane: 'Model', up: 'Which axis points up (SolidWorks designs are Y up)', history: 'Features', start: startSolidWorks },
+    '.sldprt': { label: 'SolidWorks', pane: 'Model', up: 'Which axis points up (Z up to start; SolidWorks itself shows designs Y up)', history: 'Features', start: startSolidWorks },
+    '.sldasm': { label: 'SolidWorks', pane: 'Model', up: 'Which axis points up (Z up to start; SolidWorks itself shows designs Y up)', history: 'Features', start: startSolidWorks },
     '.slddrw': { label: 'SolidWorks', image: 'drawing' },
     '.txt': { label: 'Text', text: true },
 };
