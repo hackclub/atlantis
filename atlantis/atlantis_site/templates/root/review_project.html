@@ -47,8 +47,9 @@
 
     <label class="rv-field">
         <span class="rv-field-label">Internal reason <em>(not shown to user)</em><kbd>&#8984;J</kbd></span>
-        <textarea name="internal_notes" id="rv-internal" data-mod-focus="j" rows="4" maxlength="1000" required
-                  placeholder="Justify your decision, for whoever picks this up next."></textarea>
+        <textarea name="internal_notes" id="rv-internal" data-mod-focus="j" rows="4" maxlength="1000"
+                  data-missing-message="Write the internal reason first. Only an approval can go without one."
+                  placeholder="Justify your decision, for whoever picks this up next. Optional when approving."></textarea>
         <span class="rv-counter" data-counter-for="rv-internal" data-max="1000"></span>
     </label>
 
@@ -93,7 +94,7 @@
             Approve<kbd>&#8984;P</kbd>
         </button>
         <button type="submit" name="approved" value="changes" class="rv-verdict rv-verdict-warn"
-                data-mod-key="k" data-requires="#rv-feedback"
+                data-mod-key="k" data-requires="#rv-feedback, #rv-internal"
                 data-confirm="Request changes? The shipper is pinged with your feedback and can resubmit the same ship once it's fixed."
                 {% if ship.project.locked %}disabled title="Can't review a locked project."{% endif %}>
             Request changes<kbd>&#8984;K</kbd>

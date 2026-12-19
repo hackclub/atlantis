@@ -89,7 +89,8 @@ class T3UndoTests(BaseTestCase):
 
 	def test_returns_cannot_be_undone(self):
 		self.client.post(reverse("t3_decision", args=[self.ship.id]), {
-			"decision": T3.Decision.RETURN_T2, "payout_time": "0", "airtable_time": "0",
+			"decision": T3.Decision.RETURN_T2, "internal_notes": "hours need another look",
+			"payout_time": "0", "airtable_time": "0",
 		})
 		t3 = T3.objects.get()
 		response = self._undo(t3)

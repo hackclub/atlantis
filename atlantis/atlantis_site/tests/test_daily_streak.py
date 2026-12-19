@@ -186,7 +186,7 @@ class DailyStreakPageTests(BaseTestCase):
 		self.ships = [make_ship(project) for _ in range(2)]
 
 	def _decide(self, ship):
-		data = {"feedback": "nice", "internal_notes": "", "approved": "denied"}
+		data = {"feedback": "nice", "internal_notes": "not a fit", "approved": "denied"}
 		return self.client.post(reverse("t1_decision", args=[ship.id]), data, follow=True)
 
 	def test_meeting_the_goal_is_celebrated(self):

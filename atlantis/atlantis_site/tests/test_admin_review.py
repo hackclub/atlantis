@@ -177,7 +177,7 @@ class T1DecisionTests(BaseTestCase):
 		)
 
 	def test_request_changes_is_not_held_to_the_checklist(self):
-		data = {"feedback": "fix the tolerances", "internal_notes": "", "approved": "changes"}
+		data = {"feedback": "fix the tolerances", "internal_notes": "tolerances too tight", "approved": "changes"}
 		self.client.post(reverse("t1_decision", args=[self.ship.id]), data)
 		self.ship.refresh_from_db()
 		self.assertEqual(self.ship.status, Ship.ShipStatus.CHANGES_REQUESTED)
@@ -226,6 +226,24 @@ class T1DecisionTests(BaseTestCase):
 	def test_internal_notes_length_limit(self):
 		self._decide(internal_notes="x" * 1001)
 		self.assertEqual(T1.objects.count(), 0)
+
+	def test_approval_needs_no_internal_notes(self):
+		self._decide(internal_notes="")
+		self.ship.refresh_from_db()
+		self.assertEqual(self.ship.status, Ship.ShipStatus.T2_QUEUE)
+		self.assertEqual(T1.objects.get().internal_notes, "")
+
+	def test_other_verdicts_need_internal_notes(self):
+		for verdict in ("denied", "changes"):
+			with self.subTest(verdict=verdict):
+				response = self._decide(approved=verdict, feedback="needs work", internal_notes="  ")
+				self.ship.refresh_from_db()
+				self.assertEqual(self.ship.status, Ship.ShipStatus.T1_QUEUE)
+				self.assertEqual(T1.objects.count(), 0)
+				self.assertIn(
+					"Write internal notes before rejecting or requesting changes.",
+					message_texts(response),
+				)
 
 	def test_feedback_length_limit(self):
 		# Long enough for a thorough write-up, short enough for one Slack message.
@@ -665,6 +683,21 @@ class T3DecisionTests(BaseTestCase):
 	def _author_layers(self):
 		self.author.hackclub_profile.refresh_from_db()
 		return self.author.hackclub_profile.layers
+
+	def test_approval_needs_no_internal_notes(self):
+		self._decide(internal_notes="")
+		self.ship.refresh_from_db()
+		self.assertEqual(self.ship.status, Ship.ShipStatus.FINALIZED)
+		self.assertEqual(T3.objects.get().internal_notes, "")
+
+	def test_returns_need_internal_notes(self):
+		for decision in (T3.Decision.RETURN_T1, T3.Decision.RETURN_T2):
+			with self.subTest(decision=decision):
+				response = self._decide(decision=decision, internal_notes="  ")
+				self.ship.refresh_from_db()
+				self.assertEqual(self.ship.status, Ship.ShipStatus.T3_QUEUE)
+				self.assertFalse(T3.objects.exists())
+				self.assertIn("Write internal notes before returning this ship.", message_texts(response))
 
 	def test_approve_finalizes_and_pays_out(self):
 		self._decide(payout_time="120")
