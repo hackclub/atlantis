@@ -1,0 +1,97 @@
+import { init as start } from './fusion_viewer.js';
+import { readFreeCADFile } from './freecad_format.js';
+
+// The FreeCAD preview card on the review pages (root/_rv_freecad.html). It is
+// the Fusion viewer (fusion_viewer.js) fed by a FreeCAD reader: the same
+// browser, timeline, measuring, move gizmo and ViewCube.
+//
+// A .FCStd holds exact shapes (OpenCascade BREP) and no display meshes, so
+// the faces are triangulated in the browser by OpenCascade itself, compiled
+// to WebAssembly (occt-import-js). It runs in a worker so the page stays
+// responsive, and it is only fetched (about 7.6 MB, cached after) once a
+// reviewer opens a FreeCAD card.
+
+// A worker built from text, since a worker's script must be same-origin; it
+// loads occt-import-js from `base` (the card's data-occt-base) and meshes one
+// BREP file per message.
+function mesher(base) {
+    const source = `
+        importScripts(${JSON.stringify(`${base}occt-import-js.js`)});
+        const ready = occtimportjs({ locateFile: (name) => ${JSON.stringify(base)} + name });
+        // FreeCAD's own defaults: 0.2% of the size, and about 28 degrees.
+        const params = { linearDeflectionType: 'bounding_box_ratio', linearDeflection: 0.002, angularDeflection: 0.5 };
+        onmessage = async ({ data }) => {
+            try {
+                const occt = await ready;
+                const result = occt.ReadBrepFile(new Uint8Array(data.bytes), params);
+                if (!result.success) throw new Error("OpenCascade couldn't read a shape");
+                const meshes = result.meshes.map((mesh) => ({
+                    position: Float32Array.from(mesh.attributes.position.array),
+                    normal: mesh.attributes.normal ? Float32Array.from(mesh.attributes.normal.array) : null,
+                    index: Uint32Array.from(mesh.index.array),
+                    faces: mesh.brep_faces.map((face) => [face.first, face.last]),
+                }));
+                const buffers = meshes.flatMap((m) => [m.position.buffer, m.index.buffer, ...(m.normal ? [m.normal.buffer] : [])]);
+                postMessage({ id: data.id, meshes }, buffers);
+            } catch (error) {
+                postMessage({ id: data.id, error: String((error && error.message) || error) });
+            }
+        };`;
+    const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+    const worker = new Worker(url);
+    URL.revokeObjectURL(url);
+    const waiting = new Map();
+    let next = 0;
+    let broken = null;
+    const fail = (error) => {
+        broken = error;
+        for (const { reject } of waiting.values()) reject(error);
+        waiting.clear();
+    };
+    worker.onmessage = ({ data }) => {
+        const job = waiting.get(data.id);
+        waiting.delete(data.id);
+        if (!job) return;
+        if (data.error) job.reject(new Error(data.error));
+        else job.resolve(data.meshes);
+    };
+    // A script or WebAssembly file that won't load stops every job.
+    worker.onerror = (event) => { event.preventDefault(); fail(new Error("the shape reader couldn't load")); };
+    return {
+        mesh(bytes) {
+            if (broken) return Promise.reject(broken);
+            const id = next++;
+            const copy = bytes.slice().buffer;
+            return new Promise((resolve, reject) => {
+                waiting.set(id, { resolve, reject });
+                worker.postMessage({ id, bytes: copy }, [copy]);
+            });
+        },
+        stop() { worker.terminate(); },
+    };
+}
+
+const FREECAD = {
+    name: 'FreeCAD',
+    // FreeCAD saves every shape exactly, so all of it can be drawn; only a
+    // body left out to save time, or saved in binary, has no preview.
+    hiddenNote: (label) => `${label} was hidden when the design was saved and is too large to prepare as well, or is stored in a form this preview can't read. Open the file in FreeCAD to see it.`,
+    noTimeline: 'No features: this document has no modelling history to show.',
+    history: (count) => (count ? `${count} feature${count === 1 ? '' : 's'}` : 'no features'),
+    featureNote: () => 'Read-only, as saved in the file.',
+};
+
+export function init(card) {
+    let worker = null;
+    start(card, {
+        ...FREECAD,
+        async read(buffer, status) {
+            worker = mesher(card.dataset.occtBase);
+            try {
+                return await readFreeCADFile(buffer, (bytes) => worker.mesh(bytes), { status });
+            } finally {
+                worker.stop();
+            }
+        },
+    });
+}

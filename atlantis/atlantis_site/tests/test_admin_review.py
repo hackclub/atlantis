@@ -1279,6 +1279,29 @@ class ReviewPageEvidenceTests(BaseTestCase):
 				else:
 					self.assertNotContains(response, "data-fusion-url")
 
+	def test_only_an_uploaded_freecad_document_gets_a_preview(self):
+		"""As with Fusion: the page reads the file itself, so only a stored
+		.FCStd is previewed, and it never also gets the Fusion card."""
+		for value, previewed in (
+			("editor_models/abc.fcstd", True),
+			("editor_models/abc.FCStd", True),
+			("editor_models/abc.f3d", False),
+			("editor_models/abc.zip", False),
+			("https://example.com/abc.FCStd", False),
+		):
+			with self.subTest(value=value):
+				self.project.editor_model_url = value
+				self.project.save()
+				response = self._page()
+				url = reverse("serve_media", args=[value])
+				if previewed:
+					self.assertContains(response, 'data-card="freecad"')
+					self.assertContains(response, f'data-fusion-url="{url}"', count=1)
+					self.assertContains(response, "atlantis_site/freecad_viewer.js")
+					self.assertContains(response, 'data-occt-base="https://cdn.jsdelivr.net/npm/occt-import-js@')
+				else:
+					self.assertNotContains(response, 'data-card="freecad"')
+
 	def test_a_recording_nobody_described_says_so(self):
 		self.assertContains(self._page(), "No description from Lookout review")
 

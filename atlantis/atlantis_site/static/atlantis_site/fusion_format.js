@@ -20,7 +20,7 @@ const utf8 = new TextDecoder();
 
 // The archive's entries by name. Fusion writes small archives (no zip64), and
 // only the central directory is trusted for sizes.
-function listZip(bytes) {
+export function listZip(bytes) {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let end = -1;
     for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) {
@@ -46,7 +46,7 @@ function listZip(bytes) {
     return entries;
 }
 
-async function unzipEntry(entry, zstd) {
+export async function unzipEntry(entry, zstd) {
     if (entry.method === 0) return entry.raw;
     if (entry.method === 8) {
         const stream = new Blob([entry.raw]).stream().pipeThrough(new DecompressionStream('deflate-raw'));

@@ -48,6 +48,14 @@ class ProjectModelTests(TestCase):
 		project = make_project(make_user(), editor_model_url="https://cdn.example.com/editor_models/abc.f3d")
 		self.assertEqual(project.editor_name, "Fusion 360")
 
+	def test_freecad_preview_url_only_for_stored_freecad_documents(self):
+		project = make_project(make_user(), editor_model_url="editor_models/abc.fcstd")
+		self.assertTrue(project.freecad_preview_url.endswith("editor_models/abc.fcstd"))
+		self.assertEqual(project.fusion_preview_url, "")
+		for value in ("editor_models/abc.f3d", "https://example.com/abc.FCStd", ""):
+			project.editor_model_url = value
+			self.assertEqual(project.freecad_preview_url, "")
+
 	def test_editor_name_none_when_unset(self):
 		project = make_project(make_user())
 		self.assertIsNone(project.editor_name)

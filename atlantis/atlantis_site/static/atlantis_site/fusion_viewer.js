@@ -85,6 +85,23 @@ const BETWEEN = 0xff3d7f;
 
 const mounted = new WeakSet();
 
+// What the viewer says about the program a file comes from, and how it reads
+// one. Fusion's by default; freecad_viewer.js passes FreeCAD's, whose reader
+// returns the same shape of design.
+const FUSION = {
+    name: 'Fusion',
+    read: (buffer) => readFusionFile(buffer, decompress),
+    // Fusion only saves display meshes for what was shown when the file was
+    // saved; a hidden body exists only as exact geometry, which this preview
+    // doesn't draw.
+    hiddenNote: (label) => `${label} was hidden when the design was saved, so the file has no preview of it. Open the file in Fusion to see it.`,
+    noTimeline: 'No timeline: this design has no recorded history, so it was most likely direct-modelled.',
+    history: (count) => (count ? `${count} timeline steps` : 'no timeline'),
+    featureNote: (step) => (step.operation
+        ? 'Read-only, as saved. The operation is read from the file; the other settings follow from the saved parameters.'
+        : 'Read-only, as saved. Settings follow from the parameters the feature saved.'),
+};
+
 // Small icons in the spirit of Fusion's own. Fixed markup, never file data.
 const SVG = (inner) => `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">${inner}</svg>`;
 const BLOCK = '<path d="M2.5 6.5L8 4l5.5 2.5v5L8 14l-5.5-2.5z" fill="#d9b36c" stroke="#7a5a22" stroke-width=".8"/><path d="M2.5 6.5L8 9l5.5-2.5M8 9v5" fill="none" stroke="#7a5a22" stroke-width=".8"/>';
@@ -418,7 +435,7 @@ function byNumber(a, b) {
 // One browser entry: a caret when it has children, a light bulb when it can
 // be shown and hidden, its icon and its name. Returns the entry and the list
 // its children go in.
-function entry({ label, icon, object = null, onChange = null, onSelect = null, selectTitle = null, open = true, off = false, note = null }) {
+function entry({ label, icon, object = null, onChange = null, onSelect = null, selectTitle = null, open = true, off = false, offTitle = '', note = null }) {
     const item = el('li', 'rv-fusion-node');
     const row = el('div', 'rv-fusion-row');
     const children = el('ul', 'rv-fusion-children');
@@ -443,11 +460,10 @@ function entry({ label, icon, object = null, onChange = null, onSelect = null, s
         sync();
         row.append(bulb);
     } else if (off) {
-        // Fusion only saves display meshes for what was shown when the file
-        // was saved; a hidden body exists only as exact geometry, which this
-        // preview doesn't draw. Say so instead of offering a dead bulb.
+        // A body the file has no preview of (see FUSION.hiddenNote). Say so
+        // instead of offering a dead bulb.
         item.classList.add('is-off', 'is-unavailable');
-        row.title = `${label} was hidden when the design was saved, so the file has no preview of it. Open the file in Fusion to see it.`;
+        row.title = offTitle;
         row.append(el('span', 'rv-fusion-bulb-gap'));
         note = 'hidden in file';
     } else {
@@ -472,7 +488,7 @@ function setLeaf(node) {
     return node;
 }
 
-export function init(card) {
+export function init(card, app = FUSION) {
     if (mounted.has(card)) return;
     mounted.add(card);
 
@@ -521,22 +537,25 @@ export function init(card) {
 
     status('Downloading…');
     download(card.dataset.fusionUrl, status)
-        .then((buffer) => { status('Reading the design…'); return readFusionFile(buffer, decompress); })
+        .then((buffer) => { status('Reading the design…'); return app.read(buffer, status); })
         .then((design) => show(design))
         .catch((error) => {
-            status(`Couldn't preview this file: ${error.message}. Download it to open it in Fusion.`);
+            status(`Couldn't preview this file: ${error.message}. Download it to open it in ${app.name}.`);
             summary.textContent = 'Preview failed';
         });
 
     function show(design) {
         const components = design.components || [];
         const bodyCount = components.reduce((total, c) => total + c.bodies.length, 0) + design.hiddenBodies.length;
+        // Hidden bodies the file has no preview of, and (FreeCAD) hidden ones
+        // that are drawn but start switched off.
+        const hiddenCount = design.hiddenBodies.length + components.reduce((total, c) => total + c.bodies.filter((b) => b.hidden).length, 0);
         const sketchCount = components.reduce((total, c) => total + c.sketches.length, 0);
         summary.textContent = [
             `${bodyCount} bod${bodyCount === 1 ? 'y' : 'ies'}`,
-            design.hiddenBodies.length ? `${design.hiddenBodies.length} hidden` : null,
+            hiddenCount ? `${hiddenCount} hidden` : null,
             `${sketchCount} sketch${sketchCount === 1 ? '' : 'es'}`,
-            design.timeline.length ? `${design.timeline.length} timeline steps` : 'no timeline',
+            app.history(design.timeline.length),
             components.length > 1 ? `${components.length} components` : null,
             design.references.length ? `${design.references.length} referenced designs` : null,
         ].filter(Boolean).join(' · ');
@@ -1002,7 +1021,8 @@ export function init(card) {
                 // component as its name and the copy's number.
                 const name = component.name || `Component${index}`;
                 copies.set(name, (copies.get(name) || 0) + 1);
-                const node = entry({ label: `${name}:${copies.get(name)}`, icon: COMPONENT_ICON, object: group, onChange: changed,
+                // A FreeCAD part has a label of its own and no copies.
+                const node = entry({ label: component.label || `${name}:${copies.get(name)}`, icon: COMPONENT_ICON, object: group, onChange: changed,
                     onSelect: () => select(group), open: false });
                 rows.set(group, node.row);
                 root.children.append(node.item);
@@ -1025,10 +1045,12 @@ export function init(card) {
                     let object = null;
                     if (body) {
                         object = bodyObject(body, name);
+                        // Drawn, but hidden as it was when the file was saved.
+                        if (body.hidden) object.visible = false;
                         bodies.add(object);
                         meshes.push(object.children[0]);
                     }
-                    const node = setLeaf(entry({ label: name, icon: BODY_ICON, object, onChange: changed, off: !body,
+                    const node = setLeaf(entry({ label: name, icon: BODY_ICON, object, onChange: changed, off: !body, offTitle: app.hiddenNote(name),
                         onSelect: object ? () => select(object) : null }));
                     if (object) rows.set(object, node.row);
                     folder.children.append(node.item);
@@ -1463,17 +1485,19 @@ export function init(card) {
 
     // A read-only take on Fusion's Edit Feature dialog.
     function showFeature(step, lit) {
-        const kind = kindOf(step.name);
+        const kind = step.kind || kindOf(step.name);
         const head = el('div', 'rv-fusion-dialog-head');
         const title = el('span', 'rv-fusion-dialog-title');
         title.innerHTML = ICONS[kind];
-        title.append(el('span', '', TITLES[kind].toUpperCase()), el('span', 'rv-fusion-dialog-name', step.name));
+        title.append(el('span', '', (step.title || TITLES[kind]).toUpperCase()), el('span', 'rv-fusion-dialog-name', step.name));
         const close = button('rv-fusion-dialog-close', '&times;', 'Close');
         close.addEventListener('click', () => hideFeature());
         head.append(title, close);
 
         const body = el('div', 'rv-fusion-dialog-body');
-        const settings = settingsOf(step, kind);
+        // FreeCAD saves each setting, so its steps carry them; Fusion's are
+        // worked out from the parameters.
+        const settings = step.settings || settingsOf(step, kind);
         if (settings.length) {
             const list = el('dl', 'rv-fusion-params rv-fusion-settings');
             for (const [label, value] of settings) {
@@ -1502,9 +1526,7 @@ export function init(card) {
         }
         const notes = [];
         if (lit) notes.push('Shown in orange in the canvas.');
-        notes.push(step.operation
-            ? 'Read-only, as saved. The operation is read from the file; the other settings follow from the saved parameters.'
-            : 'Read-only, as saved. Settings follow from the parameters the feature saved.');
+        notes.push(app.featureNote(step));
         body.append(el('p', 'rv-fusion-dialog-note', notes.join(' ')));
         dialog.replaceChildren(head, body);
         dialog.hidden = false;
@@ -1524,7 +1546,7 @@ export function init(card) {
         const track = bar.querySelector('[data-fusion-steps]');
         const label = bar.querySelector('[data-fusion-step]');
         if (!steps.length) {
-            label.textContent = 'No timeline: this design has no recorded history, so it was most likely direct-modelled.';
+            label.textContent = app.noTimeline;
             label.hidden = false;
             return;
         }
@@ -1535,14 +1557,16 @@ export function init(card) {
             viewer?.pick(null);
         };
         steps.forEach((step, k) => {
-            const item = button(`rv-fusion-step is-${kindOf(step.name)}`, ICONS[kindOf(step.name)], `${step.name} (step ${k + 1} of ${steps.length})`);
+            const kind = step.kind || kindOf(step.name);
+            const item = button(`rv-fusion-step is-${kind}`, ICONS[kind], `${step.name} (step ${k + 1} of ${steps.length})`);
             item.addEventListener('click', () => {
                 if (current === item) { hideFeature(); return; }
                 current?.classList.remove('is-current');
                 current = item;
                 item.classList.add('is-current');
                 item.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-                const lit = viewer ? viewer.pick(step.sketch ? step.name : null) : false;
+                // A sketch lights itself up; a FreeCAD feature its profile.
+                const lit = viewer ? viewer.pick(step.sketch ? step.name : step.profile || null) : false;
                 showFeature(step, lit);
             });
             track.append(item);
