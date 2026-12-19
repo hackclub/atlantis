@@ -1302,6 +1302,41 @@ class ReviewPageEvidenceTests(BaseTestCase):
 				else:
 					self.assertNotContains(response, 'data-card="freecad"')
 
+	def test_an_uploaded_zip_gets_a_file_list(self):
+		"""A zip is read in the page too, so only a stored one gets the card,
+		and the viewer for the designs inside comes with it."""
+		for value, listed in (
+			("editor_models/abc.zip", True),
+			("editor_models/abc.ZIP", True),
+			("editor_models/abc.fcstd", False),
+			("https://example.com/abc.zip", False),
+		):
+			with self.subTest(value=value):
+				self.project.editor_model_url = value
+				self.project.save()
+				response = self._page()
+				if listed:
+					self.assertContains(response, 'data-card="zipfiles"')
+					self.assertContains(response, f'data-zip-url="{reverse("serve_media", args=[value])}"')
+					self.assertContains(response, "atlantis_site/zip_viewer.js")
+					self.assertContains(response, "data-zip-viewer-template")
+					# The designs inside are previewed in the pane, not in
+					# cards of their own.
+					self.assertNotContains(response, 'data-card="freecad"')
+					self.assertNotContains(response, 'data-card="fusion"')
+				else:
+					self.assertNotContains(response, 'data-card="zipfiles"')
+
+	def test_the_cad_cards_share_one_viewer_markup(self):
+		for value, card in (("editor_models/abc.f3d", "fusion"), ("editor_models/abc.fcstd", "freecad")):
+			with self.subTest(value=value):
+				self.project.editor_model_url = value
+				self.project.save()
+				response = self._page()
+				self.assertContains(response, f'data-card="{card}"')
+				self.assertContains(response, "data-fusion-stage", count=1)
+				self.assertContains(response, "data-fusion-pane-title", count=1)
+
 	def test_a_recording_nobody_described_says_so(self):
 		self.assertContains(self._page(), "No description from Lookout review")
 

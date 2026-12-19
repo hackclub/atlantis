@@ -3135,6 +3135,95 @@ html.rv-fusion-locked { overflow: hidden; }
     .root-page .rv-fusion-tools { max-width: calc(100% - 200px); }
 }
 
+/* ---------- Project files (a project uploaded as a .zip) ---------- */
+
+/* The archive's folders and files as a tree, in the CAD cards' colours, with
+   the viewer for a picked design underneath. */
+.root-page .rv-zip { border-top: 1px solid var(--oc-line); color: var(--fu-ink); }
+
+.root-page .rv-zip-files {
+    max-height: 260px;
+    overflow: auto;
+    padding: 6px 0;
+    background: var(--fu-panel-solid);
+}
+
+.root-page .rv-zip-status {
+    margin: 6px 12px;
+    font-size: 13px;
+    color: var(--fu-ink-2);
+}
+.root-page .rv-zip-status[hidden] { display: none; }
+
+.root-page .rv-zip-load {
+    margin: 4px 12px 8px;
+    padding: 5px 12px;
+    font: inherit;
+    font-size: 12.5px;
+    color: var(--fu-ink);
+    background: var(--fu-head);
+    border: 1px solid var(--fu-line);
+    border-radius: 4px;
+    cursor: pointer;
+}
+.root-page .rv-zip-load:hover { background: var(--fu-hover); }
+
+.root-page .rv-zip-tree,
+.root-page .rv-zip-children { list-style: none; margin: 0; padding: 0; }
+.root-page .rv-zip-children { padding-left: 18px; }
+
+.root-page .rv-zip-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-height: 24px;
+    padding: 0 12px;
+    font: inherit;
+    font-size: 12.5px;
+    color: inherit;
+    text-align: left;
+    background: none;
+    border: 0;
+    white-space: nowrap;
+}
+.root-page summary.rv-zip-row { cursor: pointer; list-style: none; }
+.root-page summary.rv-zip-row::-webkit-details-marker { display: none; }
+.root-page summary.rv-zip-row::before { content: "\25B8"; width: 10px; color: var(--fu-ink-3); }
+.root-page .rv-zip-folder[open] > summary.rv-zip-row::before { content: "\25BE"; }
+.root-page .rv-zip-row svg { flex-shrink: 0; }
+.root-page button.rv-zip-row { cursor: pointer; }
+.root-page .rv-zip-row:hover { background: var(--fu-hover); }
+.root-page .rv-zip-row:focus-visible { outline: 2px solid var(--fu-pick-line); outline-offset: -2px; }
+.root-page .rv-zip-row.is-selected { background: var(--fu-pick); box-shadow: inset 2px 0 var(--fu-pick-line); }
+/* Files line up with the names of the folders beside them. */
+.root-page .rv-zip-file { padding-left: 28px; }
+
+.root-page .rv-zip-name { overflow: hidden; text-overflow: ellipsis; }
+.root-page .rv-zip-tag {
+    padding: 0 6px;
+    font-size: 10.5px;
+    line-height: 16px;
+    color: var(--fu-pick-line);
+    border: 1px solid var(--fu-pick-line);
+    border-radius: 8px;
+}
+.root-page .rv-zip-tag.is-muted { color: var(--fu-ink-3); border-color: var(--fu-line); }
+.root-page .rv-zip-size { margin-left: auto; padding-left: 12px; font-size: 11px; color: var(--fu-ink-3); }
+
+.root-page .rv-zip-preview[hidden] { display: none; }
+.root-page .rv-zip-viewer-head {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 6px 12px;
+    font-size: 12.5px;
+    background: var(--fu-head);
+    border-top: 1px solid var(--oc-line);
+}
+.root-page .rv-zip-viewer-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.root-page .rv-zip-viewer-summary { color: var(--fu-ink-3); white-space: nowrap; }
+
 /* ============================================================
    Narrow screens
 

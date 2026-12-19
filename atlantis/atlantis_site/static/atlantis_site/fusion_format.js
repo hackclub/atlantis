@@ -18,7 +18,8 @@ const utf8 = new TextDecoder();
 
 // ---------- zip ----------
 
-// The archive's entries by name. Fusion writes small archives (no zip64), and
+// The archive's entries by name. Fusion writes small archives, and so do most
+// people zipping a project; ZIP64 (over 4 GB or 65535 entries) is refused, and
 // only the central directory is trusted for sizes.
 export function listZip(bytes) {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -29,8 +30,11 @@ export function listZip(bytes) {
     if (end < 0) throw new Error('not a zip archive');
     const count = view.getUint16(end + 10, true);
     let at = view.getUint32(end + 16, true);
+    // Past 65535 entries or 4 GB the real numbers are in a ZIP64 record.
+    if (count === 0xffff || at === 0xffffffff) throw new Error("it's a ZIP64 archive, which this preview can't read");
     const entries = new Map();
     for (let n = 0; n < count && view.getUint32(at, true) === 0x02014b50; n++) {
+        const flags = view.getUint16(at + 8, true);
         const method = view.getUint16(at + 10, true);
         const packed = view.getUint32(at + 20, true);
         const size = view.getUint32(at + 24, true);
@@ -41,7 +45,7 @@ export function listZip(bytes) {
         at += 46 + skip;
         if (name.endsWith('/')) continue;
         const data = header + 30 + view.getUint16(header + 26, true) + view.getUint16(header + 28, true);
-        entries.set(name, { method, size, raw: bytes.subarray(data, data + packed) });
+        entries.set(name, { method, size, encrypted: Boolean(flags & 1), raw: bytes.subarray(data, data + packed) });
     }
     return entries;
 }
