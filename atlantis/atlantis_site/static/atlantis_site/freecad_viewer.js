@@ -81,9 +81,10 @@ const FREECAD = {
     featureNote: () => 'Read-only, as saved in the file.',
 };
 
-export function init(card) {
+// `extra` overrides any of FREECAD's fields, as the zip pane does with load.
+export function init(card, extra = {}) {
     let worker = null;
-    start(card, {
+    return start(card, {
         ...FREECAD,
         async read(buffer, status) {
             worker = mesher(card.dataset.occtBase);
@@ -93,5 +94,6 @@ export function init(card) {
                 worker.stop();
             }
         },
+        ...extra,
     });
 }

@@ -56,6 +56,13 @@ class ProjectModelTests(TestCase):
 			project.editor_model_url = value
 			self.assertEqual(project.freecad_preview_url, "")
 
+	def test_zip_preview_url_only_for_stored_zips(self):
+		project = make_project(make_user(), editor_model_url="editor_models/abc.zip")
+		self.assertTrue(project.zip_preview_url.endswith("editor_models/abc.zip"))
+		for value in ("editor_models/abc.fcstd", "https://example.com/abc.zip", ""):
+			project.editor_model_url = value
+			self.assertEqual(project.zip_preview_url, "")
+
 	def test_editor_name_none_when_unset(self):
 		project = make_project(make_user())
 		self.assertIsNone(project.editor_name)

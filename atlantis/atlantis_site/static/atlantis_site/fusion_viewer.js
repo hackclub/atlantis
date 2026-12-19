@@ -88,7 +88,7 @@ const mounted = new WeakSet();
 // What the viewer says about the program a file comes from, and how it reads
 // one. Fusion's by default; freecad_viewer.js passes FreeCAD's, whose reader
 // returns the same shape of design.
-const FUSION = {
+export const FUSION = {
     name: 'Fusion',
     read: (buffer) => readFusionFile(buffer, decompress),
     // Fusion only saves display meshes for what was shown when the file was
@@ -197,7 +197,7 @@ function megabytes(bytes) {
     return `${(bytes / 1048576).toFixed(1)} MB`;
 }
 
-async function download(url, status) {
+export async function download(url, status) {
     const response = await fetch(url, { credentials: 'same-origin' });
     if (!response.ok) throw new Error(`the file couldn't be fetched (${response.status})`);
     const total = Number(response.headers.get('Content-Length')) || 0;
@@ -488,9 +488,28 @@ function setLeaf(node) {
     return node;
 }
 
+// Starts the viewer in `card`. `app` says what program the file is from and
+// how to read it (Fusion's by default); `app.load` fetches the file, the
+// card's data-fusion-url unless it says otherwise. Returns a handle whose
+// destroy() takes the viewer down again, for a card that shows one file
+// after another (the zip pane).
 export function init(card, app = FUSION) {
-    if (mounted.has(card)) return;
+    if (mounted.has(card)) return null;
     mounted.add(card);
+    // Everything to undo when the viewer goes: listeners on the document,
+    // renderers (browsers allow only a few WebGL contexts), observers.
+    const stop = new AbortController();
+    const cleanups = [];
+    let destroyed = false;
+    const handle = {
+        destroy() {
+            if (destroyed) return;
+            destroyed = true;
+            stop.abort();
+            cleanups.forEach((step) => step());
+            document.documentElement.classList.remove('rv-fusion-locked');
+        },
+    };
 
     const frame = card.querySelector('.rv-fusion');
     const stage = card.querySelector('[data-fusion-stage]');
@@ -522,7 +541,7 @@ export function init(card, app = FUSION) {
         event.preventDefault();
         event.stopPropagation();
         setFull(!frame.classList.contains('is-fullpage'));
-    }, true);
+    }, { capture: true, signal: stop.signal });
     escapes.push(() => {
         if (!frame.classList.contains('is-fullpage')) return false;
         setFull(false);
@@ -533,13 +552,14 @@ export function init(card, app = FUSION) {
         for (let k = escapes.length - 1; k >= 0; k--) {
             if (escapes[k]()) { event.preventDefault(); event.stopPropagation(); return; }
         }
-    }, true);
+    }, { capture: true, signal: stop.signal });
 
     status('Downloading…');
-    download(card.dataset.fusionUrl, status)
+    (app.load ? app.load(status) : download(card.dataset.fusionUrl, status))
         .then((buffer) => { status('Reading the design…'); return app.read(buffer, status); })
-        .then((design) => show(design))
+        .then((design) => { if (!destroyed) show(design); })
         .catch((error) => {
+            if (destroyed) return;
             status(`Couldn't preview this file: ${error.message}. Download it to open it in ${app.name}.`);
             summary.textContent = 'Preview failed';
         });
@@ -582,6 +602,7 @@ export function init(card, app = FUSION) {
         let camera = orthographic;
         const halfFov = THREE.MathUtils.degToRad(perspective.fov) / 2;
         const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        cleanups.push(() => { renderer.dispose(); renderer.forceContextLoss(); });
         renderer.setClearColor(0x000000, 0);
         renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
         stage.prepend(renderer.domElement);
@@ -1215,6 +1236,7 @@ export function init(card, app = FUSION) {
         // the design calls up), the same ones the Named Views use.
         const cubeBox = el('div', 'rv-fusion-cube');
         const cubeRenderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        cleanups.push(() => { cubeRenderer.dispose(); cubeRenderer.forceContextLoss(); });
         cubeRenderer.setClearColor(0x000000, 0);
         cubeRenderer.setPixelRatio(Math.min(devicePixelRatio, 2));
         cubeRenderer.setSize(104, 104);
@@ -1308,7 +1330,7 @@ export function init(card, app = FUSION) {
         // The page's colour scheme, as the rest of the card follows it.
         const scheme = matchMedia('(prefers-color-scheme: dark)');
         paintCube(scheme.matches);
-        scheme.addEventListener('change', () => { paintCube(scheme.matches); render(); });
+        scheme.addEventListener('change', () => { paintCube(scheme.matches); render(); }, { signal: stop.signal });
 
         // The face, edge or corner under the pointer, as the direction to
         // look from: one axis for a face, two for an edge, three for a corner.
@@ -1462,7 +1484,9 @@ export function init(card, app = FUSION) {
             sizeOrthographic(orthographic.top);
             render();
         }
-        new ResizeObserver(resize).observe(stage);
+        const observer = new ResizeObserver(resize);
+        observer.observe(stage);
+        cleanups.push(() => observer.disconnect());
         resize();
         fit();
 
@@ -1579,4 +1603,6 @@ export function init(card, app = FUSION) {
             track.scrollLeft += event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
         }, { passive: false });
     }
+
+    return handle;
 }
