@@ -415,9 +415,22 @@ class Project(models.Model):
 		return media_url(key)
 
 	@property
+	def solidworks_preview_url(self):
+		"""Where the review pages fetch an uploaded SolidWorks part to preview
+		it. Only parts: an assembly or drawing keeps its shapes in its parts.
+		Like the other previews, only for files stored here.
+		"""
+		key = self.editor_model_url
+		if not key or key.startswith(("http://", "https://")):
+			return ""
+		if os.path.splitext(key)[1].lower() != ".sldprt":
+			return ""
+		return media_url(key)
+
+	@property
 	def zip_preview_url(self):
 		"""Where the review pages fetch a project uploaded as a .zip, to list
-		what is in it and preview the Fusion and FreeCAD files there. Only for
+		what is in it and preview the CAD files there. Only for
 		files stored here, as with the CAD previews.
 		"""
 		key = self.editor_model_url
