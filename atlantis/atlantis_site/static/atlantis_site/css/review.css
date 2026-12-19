@@ -3224,6 +3224,20 @@ html.rv-fusion-locked { overflow: hidden; }
 .root-page .rv-zip-viewer-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .root-page .rv-zip-viewer-summary { color: var(--fu-ink-3); white-space: nowrap; }
 
+/* A text file from the archive, as it is. */
+.root-page .rv-zip-text {
+    max-height: 440px;
+    margin: 0;
+    padding: 10px 12px;
+    overflow: auto;
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--fu-ink);
+    background: var(--fu-panel-solid);
+}
+
 /* ============================================================
    Narrow screens
 

@@ -13,8 +13,8 @@ import { readFreeCADFile } from './freecad_format.js';
 
 // A worker built from text, since a worker's script must be same-origin; it
 // loads occt-import-js from `base` (the card's data-occt-base) and meshes one
-// BREP file per message.
-function mesher(base) {
+// BREP or STEP file per message. Also used for STEP files in the zip pane.
+export function mesher(base) {
     const source = `
         importScripts(${JSON.stringify(`${base}occt-import-js.js`)});
         const ready = occtimportjs({ locateFile: (name) => ${JSON.stringify(base)} + name });
@@ -23,13 +23,18 @@ function mesher(base) {
         onmessage = async ({ data }) => {
             try {
                 const occt = await ready;
-                const result = occt.ReadBrepFile(new Uint8Array(data.bytes), params);
+                const read = data.format === 'step' ? occt.ReadStepFile : occt.ReadBrepFile;
+                const result = read(new Uint8Array(data.bytes), params);
                 if (!result.success) throw new Error("OpenCascade couldn't read a shape");
                 const meshes = result.meshes.map((mesh) => ({
                     position: Float32Array.from(mesh.attributes.position.array),
                     normal: mesh.attributes.normal ? Float32Array.from(mesh.attributes.normal.array) : null,
                     index: Uint32Array.from(mesh.index.array),
                     faces: mesh.brep_faces.map((face) => [face.first, face.last]),
+                    // A STEP file names its parts and may colour them.
+                    name: mesh.name || '',
+                    color: mesh.color || null,
+                    faceColors: mesh.brep_faces.map((face) => face.color || null),
                 }));
                 const buffers = meshes.flatMap((m) => [m.position.buffer, m.index.buffer, ...(m.normal ? [m.normal.buffer] : [])]);
                 postMessage({ id: data.id, meshes }, buffers);
@@ -58,13 +63,14 @@ function mesher(base) {
     // A script or WebAssembly file that won't load stops every job.
     worker.onerror = (event) => { event.preventDefault(); fail(new Error("the shape reader couldn't load")); };
     return {
-        mesh(bytes) {
+        // `format` is 'brep' (FreeCAD's shapes) or 'step'.
+        mesh(bytes, format = 'brep') {
             if (broken) return Promise.reject(broken);
             const id = next++;
             const copy = bytes.slice().buffer;
             return new Promise((resolve, reject) => {
                 waiting.set(id, { resolve, reject });
-                worker.postMessage({ id, bytes: copy }, [copy]);
+                worker.postMessage({ id, bytes: copy, format }, [copy]);
             });
         },
         stop() { worker.terminate(); },

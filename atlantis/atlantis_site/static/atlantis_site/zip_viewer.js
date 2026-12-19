@@ -1,18 +1,66 @@
 import { decompress } from 'fzstd';
 import { listZip, unzipEntry } from './fusion_format.js';
-import { init as startFusion, download } from './fusion_viewer.js';
-import { init as startFreeCAD } from './freecad_viewer.js';
+import { init as fusionViewer, download, FUSION } from './fusion_viewer.js';
+import { init as startFreeCAD, mesher } from './freecad_viewer.js';
+import { readStepFile, readStlFile } from './model_format.js';
 
 // The project files card on the review pages (root/_rv_zip.html), for a
 // project uploaded as a .zip: the archive's folders and files, read in the
-// browser, and a preview of any Fusion or FreeCAD file in it, in the same
-// viewer as the Fusion and FreeCAD cards.
+// browser, and a preview of any Fusion, FreeCAD, STEP or STL file in it, in
+// the same viewer as the Fusion and FreeCAD cards, or of a text file as text.
+
+// The Fusion viewer takes the whole description of the program, so the
+// zip's loader is added to Fusion's own (FreeCAD's init merges it itself).
+const startFusion = (host, extra) => fusionViewer(host, { ...FUSION, ...extra });
+
+// STEP and STL in the same viewer: neither has a history or sketches. A
+// STEP file is meshed by OpenCascade, in the worker the FreeCAD viewer uses.
+const NO_HISTORY = {
+    hiddenNote: (label) => `${label} isn't in the file's display data.`,
+    history: () => 'no history',
+    featureNote: () => 'Read-only, as saved in the file.',
+};
+// Neither format names the design, so the browser's top entry takes the
+// file's name.
+const named = (design, fileName) => ({ ...design, name: (fileName || '').replace(/\.[^.]+$/, '') || null });
+const startStep = (host, extra) => {
+    const worker = mesher(host.dataset.occtBase);
+    const handle = fusionViewer(host, {
+        ...NO_HISTORY,
+        name: 'a CAD program',
+        noTimeline: 'No history: a STEP file holds only the finished shapes.',
+        async read(buffer) {
+            try {
+                return named(await readStepFile(buffer, (bytes, format) => worker.mesh(bytes, format)), extra.fileName);
+            } finally {
+                worker.stop();
+            }
+        },
+        ...extra,
+    });
+    return { destroy() { worker.stop(); handle?.destroy(); } };
+};
+const startStl = (host, extra) => fusionViewer(host, {
+    ...NO_HISTORY,
+    name: 'a slicer or CAD program',
+    noTimeline: 'No history: an STL file is only a mesh of triangles.',
+    read: async (buffer) => named(readStlFile(buffer), extra.fileName),
+    ...extra,
+});
+const MESH_LABELS = { pane: 'Browser', up: 'Which axis points up (Z unless you switch it)', history: 'History' };
+
+// Text is shown as it is, up to this much; past it, the start of it.
+const TEXT_LIMIT = 512 * 1024;
 
 // What can be previewed, by extension, and how.
 const VIEWERS = {
     '.f3d': { label: 'Fusion', pane: 'Browser', up: "Which axis points up (read from the design, Z up if it doesn't say)", history: 'Timeline', start: startFusion },
     '.f3z': { label: 'Fusion', pane: 'Browser', up: "Which axis points up (read from the design, Z up if it doesn't say)", history: 'Timeline', start: startFusion },
     '.fcstd': { label: 'FreeCAD', pane: 'Model', up: 'Which axis points up (FreeCAD designs are Z up)', history: 'Features', start: startFreeCAD },
+    '.step': { label: 'STEP', ...MESH_LABELS, start: startStep },
+    '.stp': { label: 'STEP', ...MESH_LABELS, start: startStep },
+    '.stl': { label: 'STL', ...MESH_LABELS, start: startStl },
+    '.txt': { label: 'Text', text: true },
 };
 // Above this the archive waits for a click: the whole file has to come down
 // to read even its list of contents.
@@ -77,7 +125,12 @@ export function init(card) {
         picked = row;
         row.classList.add('is-selected');
         current?.destroy();
+        current = null;
         const kind = VIEWERS[extension(file.name)];
+        if (kind.text) {
+            showText(file);
+            return;
+        }
         const host = el('div', 'rv-zip-viewer');
         host.dataset.occtBase = card.dataset.occtBase;
         const head = el('div', 'rv-zip-viewer-head');
@@ -91,12 +144,36 @@ export function init(card) {
         preview.replaceChildren(host);
         preview.hidden = false;
         current = kind.start(host, {
+            fileName: file.name,
             async load(update) {
                 update('Unpacking…');
                 const bytes = await unzipEntry(file.entry, decompress);
                 // The readers take a buffer of their own.
                 return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer;
             },
+        });
+    }
+
+    // A text file as text, in a box of its own under the list.
+    function showText(file) {
+        const host = el('div', 'rv-zip-viewer');
+        const head = el('div', 'rv-zip-viewer-head');
+        const note = el('span', 'rv-zip-viewer-summary', 'Unpacking…');
+        head.append(el('span', 'rv-zip-viewer-name', file.path), note);
+        const body = el('pre', 'rv-zip-text');
+        host.append(head, body);
+        preview.replaceChildren(host);
+        preview.hidden = false;
+        unzipEntry(file.entry, decompress).then((bytes) => {
+            if (preview.firstChild !== host) return;
+            const cut = bytes.length > TEXT_LIMIT;
+            body.textContent = new TextDecoder().decode(cut ? bytes.subarray(0, TEXT_LIMIT) : bytes);
+            const lines = body.textContent.split('\n').length;
+            note.textContent = cut
+                ? `the first ${size(TEXT_LIMIT)} of ${size(bytes.length)}`
+                : `${lines} line${lines === 1 ? '' : 's'}`;
+        }).catch((error) => {
+            note.textContent = `Couldn't read this file: ${error.message}.`;
         });
     }
 
@@ -119,12 +196,13 @@ export function init(card) {
             const item = el('li', 'rv-zip-node');
             const kind = VIEWERS[extension(file.name)];
             const row = el(kind && !file.entry.encrypted ? 'button' : 'div', 'rv-zip-row rv-zip-file');
-            row.innerHTML = kind ? DESIGN : FILE;
+            row.innerHTML = kind && !kind.text ? DESIGN : FILE;
             row.append(el('span', 'rv-zip-name', file.name));
             if (kind && !file.entry.encrypted) {
                 row.type = 'button';
                 row.title = `Preview ${file.name}`;
                 row.append(el('span', 'rv-zip-tag', kind.label));
+                row.dataset.path = file.path;
                 row.addEventListener('click', () => show(file, row));
                 file.row = row;
             } else if (file.entry.encrypted) {
@@ -152,11 +230,13 @@ export function init(card) {
         list.replaceChildren();
         render(root, list, 0);
         status(files ? '' : 'The archive is empty.');
-        if (!designs.length && files) status('No Fusion or FreeCAD files in here to preview. Download the archive to open the others.');
-        // One design is what the reviewer came for, so show it straight away.
-        if (designs.length === 1) {
-            const only = list.querySelector('button.rv-zip-file');
-            only?.click();
+        if (!designs.length && files) status('No Fusion, FreeCAD, STEP, STL or text files in here to preview. Download the archive to open the others.');
+        // One model is what the reviewer came for, so show it straight away;
+        // a text file beside it (a readme) doesn't change that.
+        const models = designs.filter(([path]) => !VIEWERS[extension(path)].text);
+        if (models.length === 1) {
+            const [path] = models[0];
+            [...list.querySelectorAll('button.rv-zip-file')].find((b) => b.dataset.path === path)?.click();
         }
     }
 
