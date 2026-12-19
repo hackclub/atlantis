@@ -175,6 +175,28 @@ def send_backs(project_path):
     )
 
 
+# The ship desks a reviewer's own rejections come back to the top of, and how
+# many of them do.
+REJECTED_FIRST_DESKS = {"t1", "t2"}
+REJECTED_FIRST_LIMIT = 15
+
+
+def rejected_by(user, project_path):
+    """Whether `user` has rejected the item's project at T1, on any of its
+    ships. A request for changes isn't a rejection (T1.verdict), and T2 has
+    no rejection of its own, so a T1 rejection is the only kind there is. A
+    rolled-back review has had its row deleted, so it doesn't count.
+
+    `project_path` is the lookup from the queued item to its project.
+    """
+    return Exists(T1.objects.filter(
+        ship__project=OuterRef(project_path),
+        reviewer=user,
+        approved=False,
+        changes_requested=False,
+    ))
+
+
 @dataclass(frozen=True)
 class Queue:
     """One review desk: what's in it, and the URLs for moving through it."""
@@ -202,7 +224,7 @@ class Queue:
     def detail_url(self, item_id):
         return reverse(self.detail, args=[item_id])
 
-    def pending(self):
+    def pending(self, user=None):
         """The queue itself, in the order it should be worked: owners in
         debt first, then oldest first.
 
@@ -217,6 +239,12 @@ class Queue:
 
         On the ship desks, a project sent back to its owner more than
         SEND_BACK_LIMIT times goes below all of that (send_backs).
+
+        Given the reviewer looking at it, the T1 and T2 desks then put up to
+        REJECTED_FIRST_LIMIT projects that reviewer rejected before at the
+        very top (rejected_first), in the order above, and everything else
+        after them as it was. Without a reviewer, as for counts and hours,
+        the order is everyone's.
         """
         if self.key == "lookout":
             # A project, not a lapse. Every lapse on a project is the same
@@ -250,7 +278,8 @@ class Queue:
             base = timelapse_cleared_ships(base)
         # A project sent back more than SEND_BACK_LIMIT times waits behind
         # everything else, debt and long waits included.
-        return (
+        order = ("sent_back_often", "priority", "created_at", "id")
+        items = (
             base
             .annotate(in_debt=owner_in_debt("project__owner"))
             .annotate(priority=queue_priority("created_at"))
@@ -259,8 +288,36 @@ class Queue:
                 Q(send_backs__gt=SEND_BACK_LIMIT), output_field=BooleanField(),
             ))
             .select_related("project", "project__owner", "project__owner__hackclub_profile")
-            .order_by("sent_back_often", "priority", "created_at", "id")
+            .order_by(*order)
         )
+        return self.rejected_first(items, user, order)
+
+    def rejected_first(self, items, user, order):
+        """`items` with up to REJECTED_FIRST_LIMIT ships whose projects `user`
+        rejected before moved to the top, keeping their order among
+        themselves, and every other ship where it was.
+
+        The ships picked are the first ones this reviewer would be handed:
+        their own, flagged and locked projects, and on T2 the ships whose
+        latest T1 review was theirs, are passed over by "next" and don't take
+        up a place. Each row carries `rejected_by_you`.
+        """
+        if self.key not in REJECTED_FIRST_DESKS or user is None or not user.is_authenticated:
+            return items
+        workable = exclude_t1_reviewed(
+            self.key, exclude_own(self.key, exclude_held_back(self.key, items), user), user
+        )
+        picked = list(
+            workable.filter(rejected_by(user, "project"))
+            .values_list("id", flat=True)[:REJECTED_FIRST_LIMIT]
+        )
+        if not picked:
+            return items.annotate(rejected_by_you=Value(False, output_field=BooleanField()))
+        return items.annotate(rejected_by_you=Case(
+            When(id__in=picked, then=Value(True)),
+            default=Value(False),
+            output_field=BooleanField(),
+        )).order_by("-rejected_by_you", *order)
 
 
 QUEUES = {
@@ -553,7 +610,7 @@ def session_dash_url(queue_key, narrowing):
 
 def session_ids(queue_key, narrowing, user=None):
     """The ids of the desk's table under `narrowing`, in the table's order."""
-    rows = decorate_rows(queue_key, QUEUES[queue_key].pending())
+    rows = decorate_rows(queue_key, QUEUES[queue_key].pending(user))
     if user is not None:
         for row in rows:
             # The reviewer's own lease is on the item they're looking at, which
@@ -571,7 +628,7 @@ def next_item_id(queue_key, skip_ids=(), user=None, items=None, narrowing=None):
     """
     queue = QUEUES[queue_key]
     if items is None:
-        items = queue.pending()
+        items = queue.pending(user)
     if narrowing is None:
         items = exclude_held_back(queue_key, items)
     items = exclude_t1_reviewed(queue_key, exclude_own(queue_key, items, user), user)
@@ -1137,7 +1194,7 @@ def review_context(request, queue_key, item, claimable=True, waiting_since=None,
     narrowing = session_narrowing(request, queue_key)
     # Placed in the table the session is walking, when it's walking one.
     if narrowing is None:
-        ids = list(exclude_held_back(queue_key, queue.pending()).values_list("id", flat=True))
+        ids = list(exclude_held_back(queue_key, queue.pending(request.user)).values_list("id", flat=True))
     else:
         ids = session_ids(queue_key, narrowing, request.user)
 

@@ -15,7 +15,7 @@ from django.core.cache import cache
 
 from ..models import Journal, Timelapse, Ship, T1, T2, T3, TimelapseReview
 from ..views.admin.queue import (
-	REVIEW_STAT_KEYS, SEND_BACK_CUTOFF, age_bucket, age_display, all_reviews_page, claim_holder,
+	REJECTED_FIRST_LIMIT, REVIEW_STAT_KEYS, SEND_BACK_CUTOFF, age_bucket, age_display, all_reviews_page, claim_holder,
 	claim_review, next_item_id, percentile, release_claim, review_stats,
 )
 from ..views.helpers import payable_minutes_by_ship, payable_minutes_for_ship
@@ -183,6 +183,97 @@ class QueueOrderTests(BaseTestCase):
 		self.assertEqual(age_bucket(now - timedelta(days=5), 4), "overdue")
 		self.assertEqual(age_bucket(now - timedelta(days=3), 4), "aging")
 		self.assertEqual(age_bucket(now - timedelta(hours=2), 4), "fresh")
+
+
+class RejectedFirstTests(BaseTestCase):
+	"""On T1 and T2, a reviewer's own rejections come back to them first: up
+	to REJECTED_FIRST_LIMIT projects they rejected at T1, in queue order, then
+	the rest of the queue as everyone sees it."""
+
+	def setUp(self):
+		super().setUp()
+		self.reviewer = grant_perms(make_user("both-tiers"), "t1_review", "t2_review")
+		self.other = grant_perms(make_user("other"), "t1_review", "t2_review")
+		self.client.force_login(self.reviewer)
+
+	def project(self, name, reviewer=None, changes=False):
+		"""A project with an earlier ship that `reviewer` rejected (or, with
+		`changes`, asked changes on) at T1."""
+		project = make_project(make_user(name), shippable=True)
+		if reviewer is not None:
+			ship = make_ship(project, status=Ship.ShipStatus.REJECTED, journal_minutes=(60,))
+			T1.objects.create(
+				ship=ship, reviewer=reviewer, approved=False, changes_requested=changes,
+				feedback="no", internal_notes="no",
+			)
+		return project
+
+	def desk(self, name="review_dash"):
+		return [row.id for row in self.client.get(reverse(name)).context["ships"]]
+
+	def test_your_rejection_comes_first_on_t1(self):
+		oldest = ages(make_ship(self.project("plain")), days=9)
+		theirs = ages(make_ship(self.project("theirs", reviewer=self.other)), days=5)
+		mine = make_ship(self.project("mine", reviewer=self.reviewer))
+
+		self.assertEqual(self.desk(), [mine.id, oldest.id, theirs.id])
+		rows = self.client.get(reverse("review_dash")).context["ships"]
+		self.assertEqual([row.rejected_by_you for row in rows], [True, False, False])
+		self.assertEqual(rows[0].queue_index, 1)
+		self.assertRedirects(
+			self.client.get(reverse("review_next")),
+			reverse("review_project", args=[mine.id]), fetch_redirect_response=False,
+		)
+		# Everyone else sees the queue in its usual order.
+		self.client.force_login(self.other)
+		self.assertEqual(self.desk(), [theirs.id, oldest.id, mine.id])
+
+	def test_a_request_for_changes_is_not_a_rejection(self):
+		oldest = ages(make_ship(self.project("plain")), days=9)
+		changed = make_ship(self.project("changed", reviewer=self.reviewer, changes=True))
+		self.assertEqual(self.desk(), [oldest.id, changed.id])
+
+	def test_only_the_first_fifteen_jump(self):
+		plain = ages(make_ship(self.project("plain")), days=40)
+		mine = [
+			ages(make_ship(self.project(f"mine{n}", reviewer=self.reviewer)), days=30 - n)
+			for n in range(REJECTED_FIRST_LIMIT + 2)
+		]
+		self.assertEqual(REJECTED_FIRST_LIMIT, 15)
+		# The first fifteen of yours in queue order, then everything else in
+		# queue order, the two left over among them.
+		self.assertEqual(
+			self.desk(),
+			[ship.id for ship in mine[:15]] + [plain.id] + [ship.id for ship in mine[15:]],
+		)
+
+	def test_ones_you_would_be_passed_over_do_not_take_a_place(self):
+		flagged = self.project("flagged", reviewer=self.reviewer)
+		flagged.flagged = True
+		flagged.save()
+		ages(make_ship(flagged), days=20)
+		plain = ages(make_ship(self.project("plain")), days=9)
+		mine = make_ship(self.project("mine", reviewer=self.reviewer))
+		self.assertEqual(self.desk(), [mine.id, plain.id])
+
+	def test_your_rejection_comes_first_on_t2(self):
+		oldest = ages(make_ship(self.project("plain"), status=Ship.ShipStatus.T2_QUEUE), days=9)
+		mine = make_ship(self.project("mine", reviewer=self.reviewer), status=Ship.ShipStatus.T2_QUEUE)
+		# Rejected by you, then approved at T1 by someone else on its reship.
+		T1.objects.create(ship=mine, reviewer=self.other, approved=True, feedback="", internal_notes="")
+
+		self.assertEqual(self.desk("ysws_review_dash"), [mine.id, oldest.id])
+		self.assertRedirects(
+			self.client.get(reverse("ysws_review_next")),
+			reverse("ysws_review_project", args=[mine.id]), fetch_redirect_response=False,
+		)
+		response = self.client.get(reverse("ysws_review_project", args=[mine.id]))
+		self.assertEqual(response.context["queue_position"], 1)
+
+	def test_t3_is_unchanged(self):
+		oldest = ages(make_ship(self.project("plain"), status=Ship.ShipStatus.T3_QUEUE), days=9)
+		mine = make_ship(self.project("mine", reviewer=self.reviewer), status=Ship.ShipStatus.T3_QUEUE)
+		self.assertEqual(next_item_id("t3", user=self.reviewer), oldest.id)
 
 
 class NextTests(BaseTestCase):
