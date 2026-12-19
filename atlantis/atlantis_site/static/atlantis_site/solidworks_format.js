@@ -7,15 +7,27 @@
 // starts with the bytes 14 00 06 00 08 00, then a checksum, a u32 nobody
 // needs here, the compressed size, the unpacked size and the length of the
 // name, then the name (each byte with its two halves swapped) and the data.
-// Three sections are read:
+// For a part, three sections are read:
 //
 // - Contents/DisplayLists: the meshes SolidWorks draws the part with, kept
 //   so the file opens quickly. Each face is a list of triangle-strip lengths
-//   followed by its corners and their normals, in metres.
+//   followed by its corners and their normals, in metres. The appearances
+//   (colours and finishes) applied to the part come before the faces, and
+//   those applied to faces after the faces they cover.
 // - swXmlContents/KeyWords: an XML list of the part's features and sketches,
 //   with each one's dimensions, which becomes the history.
 // - PreviewPNG: the picture SolidWorks shows in Windows Explorer, used for
-//   assemblies and drawings, whose display data lives in their parts.
+//   drawings, which hold no shapes of their own.
+//
+// An assembly keeps a copy of each of its parts' meshes, in the same form,
+// in FaceTessellations/…, with FaceTessellations/Directory saying which
+// component's are where. swXmlContents/COMPINSTANCETREE gives each
+// component's part, position and whether it is hidden, and the assembly's
+// own DisplayLists names each component's appearance.
+//
+// An appearance is named by the file of SolidWorks' library it comes from
+// ("polished bronze.p2m"), which is on the computer that made the part, not
+// in the file. So its colour is an approximation, from the name.
 //
 // Older files (SolidWorks 2014 and before) are OLE compound documents laid
 // out quite differently, and aren't read.
@@ -73,6 +85,47 @@ async function section(sections, name) {
     return null;
 }
 
+// ---------- appearances ----------
+
+// Approximate colours of SolidWorks' library appearances, as they render.
+const LIBRARY = [
+    [/gold/, [0.85, 0.68, 0.32]], [/brass/, [0.79, 0.64, 0.36]], [/bronze/, [0.69, 0.48, 0.27]],
+    [/copper/, [0.78, 0.47, 0.31]], [/platinum/, [0.85, 0.85, 0.83]], [/silver/, [0.82, 0.82, 0.82]],
+    [/chrome/, [0.84, 0.86, 0.87]], [/nickel/, [0.71, 0.69, 0.66]], [/titanium/, [0.73, 0.71, 0.68]],
+    [/powder ?coat/, [0.85, 0.87, 0.88]], [/alumin/, [0.79, 0.8, 0.82]], [/zinc/, [0.73, 0.75, 0.77]],
+    [/lead/, [0.43, 0.44, 0.46]], [/wrought iron|cast iron/, [0.36, 0.36, 0.36]], [/iron/, [0.45, 0.45, 0.45]],
+    [/stainless|steel/, [0.66, 0.68, 0.7]], [/rubber/, [0.15, 0.15, 0.15]], [/glass/, [0.75, 0.85, 0.9]],
+    [/wood|oak|maple|pine|walnut/, [0.6, 0.44, 0.27]],
+    [/red/, [0.75, 0.22, 0.17]], [/orange/, [0.9, 0.49, 0.13]], [/yellow/, [0.88, 0.69, 0.17]],
+    [/green/, [0.23, 0.56, 0.29]], [/blue/, [0.18, 0.44, 0.71]], [/purple|violet/, [0.5, 0.3, 0.6]],
+    [/pink/, [0.9, 0.55, 0.65]], [/brown/, [0.45, 0.3, 0.18]], [/black/, [0.17, 0.17, 0.17]],
+    [/white/, [0.95, 0.95, 0.95]], [/light grey|light gray/, [0.81, 0.82, 0.83]], [/dark grey|dark gray/, [0.35, 0.36, 0.37]],
+    [/grey|gray/, [0.6, 0.61, 0.63]],
+];
+
+// Every appearance in `bytes` between `from` and `to`, in order: where it
+// is and its colour. Each is a length-prefixed UTF-16 path ending in .p2m,
+// followed by an RGB colour, which is the one used for a plain colour
+// (color.p2m) and a tint otherwise.
+function appearances(bytes, from = 0, to = bytes.length) {
+    const out = [];
+    for (let at = from; at + 8 <= to; at++) {
+        if (bytes[at] !== 0x2e || bytes[at + 2] !== 0x70 || bytes[at + 4] !== 0x32 || bytes[at + 6] !== 0x6d
+            || bytes[at + 1] || bytes[at + 3] || bytes[at + 5] || bytes[at + 7]) continue;
+        const end = at + 8;
+        // Walk back over the path to its start.
+        let start = at;
+        while (start >= 2 && bytes[start - 1] === 0 && bytes[start - 2] >= 0x20 && bytes[start - 2] < 0x7f) start -= 2;
+        let path = '';
+        for (let k = start; k < end; k += 2) path += String.fromCharCode(bytes[k]);
+        const name = path.split(/[\\/]/).pop().replace(/\.p2m$/i, '').toLowerCase();
+        const tint = end + 3 <= bytes.length ? [bytes[end] / 255, bytes[end + 1] / 255, bytes[end + 2] / 255] : null;
+        const known = LIBRARY.find(([test]) => test.test(name));
+        out.push({ at: start, name, rgb: name === 'color' && tint ? tint : known ? known[1] : null });
+        at = end - 1;
+    }
+    return out;
+}
 // ---------- display meshes ----------
 
 // A block: u32 bytes per item, u32 type (8 for whole numbers, 100 for
@@ -107,6 +160,7 @@ function readFaces(lists) {
         if (corners < 3 || !points || points.stride !== 12 || points.type !== 100 || points.count !== corners
             || !normals || normals.stride !== 12 || normals.type !== 100 || normals.count !== corners) { at++; continue; }
         faces.push({
+            at,
             lengths,
             position: new Float32Array(lists.buffer.slice(lists.byteOffset + points.start, lists.byteOffset + points.end)),
             normal: new Float32Array(lists.buffer.slice(lists.byteOffset + normals.start, lists.byteOffset + normals.end)),
@@ -116,8 +170,38 @@ function readFaces(lists) {
     return faces;
 }
 
-// The faces as one mesh, each strip turned into triangles.
-function meshOf(faces) {
+// Each face's colour. The part's own appearance comes first, before any
+// face; after that, an appearance is written after the faces it covers, so
+// a face takes the first one after it, and the part's where none follows.
+function faceColours(lists, faces) {
+    const marks = appearances(lists).filter((mark) => mark.rgb);
+    const first = faces.length ? faces[0].at : 0;
+    const own = marks.find((mark) => mark.at < first)?.rgb || null;
+    return faces.map((face) => marks.find((mark) => mark.at > face.at)?.rgb || own);
+}
+
+// Puts the faces' colours on a body built by bodyFrom from those faces:
+// one colour for all of it, or one per corner where they differ.
+function paint(body, colours) {
+    const used = colours.filter(Boolean);
+    if (!used.length) return body;
+    if (new Set(colours.map(String)).size === 1) {
+        body.color = used[0];
+        return body;
+    }
+    const fallback = used[0];
+    body.colors = new Float32Array(body.triangles.length);
+    body.faceStarts.forEach((start, f) => {
+        const end = f + 1 < body.faceStarts.length ? body.faceStarts[f + 1] : body.triangles.length / 9;
+        const rgb = colours[f] || fallback;
+        for (let v = start * 3; v < end * 3; v++) body.colors.set(rgb, v * 3);
+    });
+    return body;
+}
+
+// The faces as one mesh, each strip turned into triangles. A face too small
+// to hold a triangle is left out, and so is its colour.
+function meshOf(faces, colours = null) {
     let corners = 0;
     let triangles = 0;
     for (const face of faces) {
@@ -128,9 +212,10 @@ function meshOf(faces) {
     const normal = new Float32Array(corners * 3);
     const index = new Uint32Array(triangles * 3);
     const ranges = [];
+    const kept = [];
     let base = 0;
     let t = 0;
-    for (const face of faces) {
+    faces.forEach((face, f) => {
         position.set(face.position, base * 3);
         normal.set(face.normal, base * 3);
         const first = t;
@@ -144,10 +229,13 @@ function meshOf(faces) {
             }
             start += length;
         }
-        if (t > first) ranges.push([first, t - 1]);
+        if (t > first) {
+            ranges.push([first, t - 1]);
+            kept.push(colours ? colours[f] : null);
+        }
         base += face.position.length / 3;
-    }
-    return { position, normal, index, faces: ranges };
+    });
+    return { position, normal, index, faces: ranges, colours: kept };
 }
 
 // ---------- features ----------
@@ -204,12 +292,16 @@ export function readFeatures(xml) {
 
 // ---------- the part ----------
 
-export async function readSolidWorksFile(buffer) {
+// A part or, where the file is one, an assembly (see readSolidWorksAssembly
+// for `options`).
+export async function readSolidWorksFile(buffer, options = {}) {
     const sections = listSections(new Uint8Array(buffer));
+    if (sections.has('swXmlContents/COMPINSTANCETREE')) return readSolidWorksAssembly(buffer, options);
     const lists = await section(sections, 'Contents/DisplayLists');
     const faces = lists ? readFaces(lists) : [];
     if (!faces.length) throw new Error('it was saved without display data, so there is nothing to draw. Open it in SolidWorks and save it again');
-    const body = bodyFrom([meshOf(faces)], TO_CM);
+    const mesh = meshOf(faces, faceColours(lists, faces));
+    const body = paint(bodyFrom([mesh], TO_CM), mesh.colours);
     body.name = 'Body1';
     const keywords = await section(sections, 'swXmlContents/KeyWords');
     const xml = keywords ? new TextDecoder().decode(keywords) : '';
@@ -222,6 +314,159 @@ export async function readSolidWorksFile(buffer) {
         timeline: readFeatures(xml),
         hiddenBodies: [],
         // SolidWorks' default views put Y up.
+        upAxis: 'y',
+    };
+}
+
+// ---------- the assembly ----------
+
+const attributes = (text) => Object.fromEntries([...text.matchAll(/(\w+)="([^"]*)"/g)].map(([, key, value]) => [key, unescape(value)]));
+
+// Length-prefixed UTF-16 strings (ff fe ff, a length byte, the text), each
+// with where it starts.
+function strings(bytes) {
+    const out = [];
+    for (let at = 0; at + 4 < bytes.length; at++) {
+        if (bytes[at] !== 0xff || bytes[at + 1] !== 0xfe || bytes[at + 2] !== 0xff) continue;
+        const length = bytes[at + 3];
+        if (!length || at + 4 + length * 2 > bytes.length) continue;
+        let text = '';
+        for (let k = 0; k < length; k++) text += String.fromCharCode(bytes[at + 4 + k * 2] | (bytes[at + 5 + k * 2] << 8));
+        out.push({ at, text });
+        at += 3 + length * 2;
+    }
+    return out;
+}
+
+function find(bytes, needle, from = 0) {
+    outer: for (let at = from; at + needle.length <= bytes.length; at++) {
+        for (let k = 0; k < needle.length; k++) if (bytes[at + k] !== needle[k]) continue outer;
+        return at;
+    }
+    return -1;
+}
+
+
+// A component's place as SolidWorks writes it: a 4×4 matrix by rows, its
+// rotation in the first three rows and its offset in the last, in metres.
+// As the viewer's 3×4 (column vectors, centimetres).
+function placement(text) {
+    const m = (text || '').trim().split(/\s+/).map(Number);
+    if (m.length !== 16 || m.some((v) => !Number.isFinite(v))) return null;
+    return [
+        m[0] * 100, m[4] * 100, m[8] * 100, m[12] * 100,
+        m[1] * 100, m[5] * 100, m[9] * 100, m[13] * 100,
+        m[2] * 100, m[6] * 100, m[10] * 100, m[14] * 100,
+    ];
+}
+
+// `part(fileName)`, where given, returns a part file from beside the
+// assembly (as in a zip) or null. A part's own file says which of its
+// faces have which appearance; the assembly only names one per component.
+export async function readSolidWorksAssembly(buffer, { part = null, status = () => {} } = {}) {
+    const sections = listSections(new Uint8Array(buffer));
+    status('Reading the assembly…');
+    const treeBytes = await section(sections, 'swXmlContents/COMPINSTANCETREE');
+    const tree = treeBytes ? new TextDecoder().decode(treeBytes) : '';
+    const directoryBytes = await section(sections, 'FaceTessellations/Directory');
+    if (!tree || !directoryBytes) throw new Error('it was saved without the display data of its parts, so there is nothing to draw. Open it in SolidWorks and save it again');
+
+    // Which part file each component is, by the model it refers to.
+    const files = new Map([...tree.matchAll(/<swFile\b([^>]*)>/g)].map(([, text]) => attributes(text)).map((a) => [a.id, a.swPath || '']));
+    const models = new Map([...tree.matchAll(/<swModel\b([^>]*)>/g)].map(([, text]) => attributes(text)).map((a) => [a.id, files.get(a.swFileRef) || '']));
+    const references = [...tree.matchAll(/<swReference\b([^>]*)>/g)].map(([, text]) => attributes(text));
+
+    // Where each component's faces are: its name, then an id, then the
+    // section that holds them; its faces start at that id in the section.
+    const places = [];
+    const list = strings(directoryBytes);
+    list.forEach(({ at, text }, k) => {
+        if (!/^\d{3}-\d{3}-\d{3}$/.test(text)) return;
+        const owner = list.slice(0, k).reverse().find((s) => s.text.includes('@'));
+        if (owner && at >= 8) places.push({ name: owner.text, chunk: text, id: directoryBytes.subarray(at - 8, at) });
+    });
+    const chunks = new Map();
+    for (const name of new Set(places.map((p) => p.chunk))) {
+        status('Unpacking the parts…');
+        chunks.set(name, await section(sections, `FaceTessellations/${name}`));
+    }
+    for (const placeOf of places) {
+        const chunk = chunks.get(placeOf.chunk);
+        placeOf.start = chunk ? find(chunk, placeOf.id) : -1;
+    }
+
+    const lists = await section(sections, 'Contents/DisplayLists');
+    const labels = lists ? strings(lists).filter((s) => s.text.includes('@')) : [];
+    const listMarks = lists ? appearances(lists) : [];
+    const keywords = await section(sections, 'swXmlContents/KeyWords');
+    const xml = keywords ? new TextDecoder().decode(keywords) : '';
+    const name = xml.match(/<Keywords\b[^>]*\bName="([^"]*)"/)?.[1];
+
+    const components = [{ name: null, bodies: [], sketches: [], hidden: [] }];
+    let drawn = 0;
+    for (const reference of references) {
+        if (reference.swSuppressed === 'YES') continue;
+        const key = `${reference.swName}-${reference.swReferenceNumber}@`;
+        const component = { name: reference.swName, label: `${reference.swName}<${reference.swReferenceNumber}>`, bodies: [], sketches: [], hidden: [] };
+        components.push(component);
+        const placeOf = places.find((p) => p.name.startsWith(key));
+        const chunk = placeOf && chunks.get(placeOf.chunk);
+        const matrix = placement(reference.swTransform);
+        if (!placeOf || !chunk || placeOf.start < 0 || !matrix) {
+            component.hidden.push(reference.swName);
+            continue;
+        }
+        status(`Placing ${reference.swName}…`);
+        const ends = places.filter((p) => p.chunk === placeOf.chunk && p.start > placeOf.start).map((p) => p.start);
+        const faces = readFaces(chunk.subarray(placeOf.start, ends.length ? Math.min(...ends) : chunk.length));
+        if (!faces.length) {
+            component.hidden.push(reference.swName);
+            continue;
+        }
+
+        // Colours. The assembly lists the appearances each component is
+        // shown with, one set on the component in the assembly first. Where
+        // the part's own file is here, its faces' appearances are used,
+        // unless the assembly sets one the part doesn't have, which then
+        // covers the whole component. Without the part, the first is used.
+        const label = labels.find((s) => s.text.startsWith(key));
+        const after = label ? labels.find((s) => s.at > label.at) : null;
+        const marks = label ? listMarks.filter((m) => m.rgb && m.at > label.at && (!after || m.at < after.at)) : [];
+        let colours = null;
+        const file = (models.get(reference.swModelRef) || '').split(/[\\/]/).pop();
+        const partBuffer = part && file ? await part(file).catch(() => null) : null;
+        if (partBuffer) {
+            try {
+                const partLists = await section(listSections(new Uint8Array(partBuffer)), 'Contents/DisplayLists');
+                const partFaces = partLists ? readFaces(partLists) : [];
+                const own = new Set(partLists ? appearances(partLists).map((m) => m.name) : []);
+                const added = marks.find((m) => !own.has(m.name));
+                if (added) colours = faces.map(() => added.rgb);
+                else if (partFaces.length === faces.length) colours = faceColours(partLists, partFaces);
+            } catch {
+                colours = null;
+            }
+        }
+        if (!colours) colours = faces.map(() => (marks[0] ? marks[0].rgb : null));
+        const mesh = meshOf(faces, colours);
+        const body = paint(bodyFrom([mesh], matrix), mesh.colours);
+        body.name = reference.swName;
+        // No edge lines: in an assembly, the edges of parts just inside
+        // another show through its surface as specks. Faces still measure.
+        body.edges = null;
+        body.edgeStarts = [];
+        if (reference.swHidden === 'YES') body.hidden = true;
+        component.bodies.push(body);
+        drawn++;
+    }
+    if (!drawn) throw new Error("none of its parts' display data could be read");
+    return {
+        name: name ? unescape(name) : null,
+        rootName: null,
+        references: [],
+        components,
+        timeline: readFeatures(xml),
+        hiddenBodies: [],
         upAxis: 'y',
     };
 }

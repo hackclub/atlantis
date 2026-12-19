@@ -10,8 +10,8 @@ import { readPreviewImage } from './solidworks_format.js';
 // project uploaded as a .zip: the archive's folders and files, read in the
 // browser, and a preview of any Fusion, FreeCAD, SolidWorks, STEP or STL
 // file in it, in the same viewer as the CAD cards, or of a text file as
-// text. A SolidWorks assembly or drawing has no shapes of its own (they are
-// in its parts), so it shows the picture SolidWorks saved with it.
+// text. A SolidWorks drawing has no shapes of its own, so it shows the
+// picture SolidWorks saved with it.
 
 // The Fusion viewer takes the whole description of the program, so the
 // zip's loader is added to Fusion's own (FreeCAD's init merges it itself).
@@ -64,8 +64,8 @@ const VIEWERS = {
     '.step': { label: 'STEP', ...MESH_LABELS, start: startStep },
     '.stp': { label: 'STEP', ...MESH_LABELS, start: startStep },
     '.stl': { label: 'STL', ...MESH_LABELS, start: startStl },
-    '.sldprt': { label: 'SolidWorks', pane: 'Model', up: 'Which axis points up (SolidWorks parts are Y up)', history: 'Features', start: startSolidWorks },
-    '.sldasm': { label: 'SolidWorks', image: 'assembly' },
+    '.sldprt': { label: 'SolidWorks', pane: 'Model', up: 'Which axis points up (SolidWorks designs are Y up)', history: 'Features', start: startSolidWorks },
+    '.sldasm': { label: 'SolidWorks', pane: 'Model', up: 'Which axis points up (SolidWorks designs are Y up)', history: 'Features', start: startSolidWorks },
     '.slddrw': { label: 'SolidWorks', image: 'drawing' },
     '.txt': { label: 'Text', text: true },
 };
@@ -156,6 +156,15 @@ export function init(card) {
         preview.hidden = false;
         current = kind.start(host, {
             fileName: file.name,
+            // Another file in the archive by name, wherever it is, for an
+            // assembly's parts. Matched without case, as Windows does.
+            async sibling(name) {
+                const wanted = name.toLowerCase();
+                const found = entries.find(([path, entry]) => !entry.encrypted && path.split('/').pop().toLowerCase() === wanted);
+                if (!found) return null;
+                const bytes = await unzipEntry(found[1], decompress);
+                return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer;
+            },
             async load(update) {
                 update('Unpacking…');
                 const bytes = await unzipEntry(file.entry, decompress);
@@ -188,7 +197,7 @@ export function init(card) {
         });
     }
 
-    // The picture saved in a SolidWorks assembly or drawing, under the list.
+    // The picture saved in a SolidWorks drawing, under the list.
     function showImage(file, what) {
         const host = el('div', 'rv-zip-viewer');
         const head = el('div', 'rv-zip-viewer-head');
@@ -210,7 +219,7 @@ export function init(card) {
                 image.src = url;
                 image.alt = `The picture SolidWorks saved with ${file.name}`;
                 body.append(image);
-                note.textContent = `the ${what}'s saved picture; its shapes are in its parts`;
+                note.textContent = `the ${what}'s saved picture`;
             })
             .catch((error) => {
                 note.textContent = `Couldn't read this file: ${error.message}.`;
@@ -271,11 +280,18 @@ export function init(card) {
         render(root, list, 0);
         status(files ? '' : 'The archive is empty.');
         if (!designs.length && files) status('No Fusion, FreeCAD, SolidWorks, STEP, STL or text files in here to preview. Download the archive to open the others.');
-        // One model is what the reviewer came for, so show it straight away;
-        // a text file or a SolidWorks assembly beside it doesn't change that.
+        // A SolidWorks assembly is the whole design, so it is shown straight
+        // away. With several, the one in the fewest folders, and of those
+        // the biggest, since it carries the meshes of everything under it.
+        // Otherwise one model is what the reviewer came for, so it is shown;
+        // a text file or a drawing beside it doesn't change that.
         const models = designs.filter(([path]) => !VIEWERS[extension(path)].text && !VIEWERS[extension(path)].image);
-        if (models.length === 1) {
-            const [path] = models[0];
+        const depth = (path) => path.split('/').length;
+        const assemblies = models.filter(([path]) => extension(path) === '.sldasm')
+            .sort(([a, x], [b, y]) => depth(a) - depth(b) || y.size - x.size);
+        const pick = assemblies[0] || (models.length === 1 ? models[0] : null);
+        if (pick) {
+            const [path] = pick;
             [...list.querySelectorAll('button.rv-zip-file')].find((b) => b.dataset.path === path)?.click();
         }
     }
