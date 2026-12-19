@@ -1,0 +1,70 @@
+{% extends 'root/_base_root.html' %}
+
+{% block page_id %}admin-review-counts-page{% endblock %}
+{% block title %}Review Counts{% endblock %}
+
+{% block content %}
+<div class="content">
+    <h1>Review Counts</h1>
+    <h3>T1 and T2 reviews by the reviewers you pick, from the start date to the end date, both included ({{ zone_name }} days)</h3>
+
+    <form method="get" class="review-counts-form">
+        <div class="audit-filters">
+            <label>
+                Start:
+                <input type="date" name="start" value="{{ start }}" required>
+            </label>
+            <label>
+                End:
+                <input type="date" name="end" value="{{ end }}" required>
+            </label>
+            <button type="submit">Count</button>
+        </div>
+
+        {# The users page's group picker, so it looks and works the same. #}
+        <fieldset class="group-selector">
+            <legend>Reviewers</legend>
+            {% for user in candidates %}
+                <label class="group-chip">
+                    <input type="checkbox" name="reviewer" value="{{ user.pk }}"{% if user.chosen %} checked{% endif %}>
+                    <span>{{ user.name }}</span>
+                </label>
+            {% empty %}
+                <p>Nobody can review at T1 or T2 yet.</p>
+            {% endfor %}
+        </fieldset>
+    </form>
+
+    {% if error %}
+        <p class="review-counts-error" role="alert">{{ error }}</p>
+    {% elif rows is not None %}
+        <div class="table-scroll">
+            <table class="users-table review-counts-table">
+                <thead>
+                    <tr><th>Reviewer</th><th>T1 reviews</th><th>T2 reviews</th><th>Total</th></tr>
+                </thead>
+                <tbody>
+                    {% for row in rows %}
+                        <tr data-reviewer="{{ row.reviewer.pk }}">
+                            <td>{{ row.reviewer.name }}</td>
+                            <td data-t1>{{ row.t1 }}</td>
+                            <td data-t2>{{ row.t2 }}</td>
+                            <td data-total>{{ row.total }}</td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+                {% if rows|length > 1 %}
+                    <tfoot>
+                        <tr data-totals>
+                            <th>All of them</th>
+                            <th>{{ totals.t1 }}</th>
+                            <th>{{ totals.t2 }}</th>
+                            <th>{{ totals.total }}</th>
+                        </tr>
+                    </tfoot>
+                {% endif %}
+            </table>
+        </div>
+    {% endif %}
+</div>
+{% endblock %}
