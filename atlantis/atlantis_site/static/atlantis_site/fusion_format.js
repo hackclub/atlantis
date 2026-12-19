@@ -112,6 +112,12 @@ const TRANSFORM = 'TransformAttribute';
 // Written before a face's or a body's label with the id of the appearance
 // Fusion paints it with. A face's own appearance wins over its body's.
 const APPEARANCE = 'FProteinEffectAttribute';
+// Construction geometry (and the origin's) is drawn as "WorkGeometryClientType"
+// meshes: a plane as a filled quad and its outline. Its name follows in a text
+// node, labelled with what it is; only the user's own planes are kept.
+const WORK = 'WorkGeometryClientType';
+const PLANE_NAME = 'ConstructionPlaneName';
+const ORIGIN_NAMES = new Set(['OriginPlaneName', 'OriginAxisName', 'OriginPointName']);
 
 function readString(view, at, expected) {
     const length = view.getUint32(at, true);
@@ -119,6 +125,17 @@ function readString(view, at, expected) {
     const text = utf16.decode(new Uint8Array(view.buffer, view.byteOffset + at + 4, length * 2));
     if (expected && text !== expected) return null;
     return { text, end: at + 4 + length * 2 };
+}
+
+// The first plain string (u32 length, then UTF-16) within `span` bytes of `from`.
+function nextString(view, from, span) {
+    for (let i = from; i + 6 < Math.min(view.byteLength, from + span); i++) {
+        const length = view.getUint32(i, true);
+        if (!length || length > 64 || view.getUint8(i + 5)) continue;
+        const text = readString(view, i);
+        if (text && /^[\p{L}\p{N}\p{P}\p{Zs}\p{S}]+$/u.test(text.text)) return text.text;
+    }
+    return null;
 }
 
 // One mesh record: its primitive type, then a vertex format (written out in
@@ -279,6 +296,10 @@ function placeComponent(component, m) {
             }
         }
     }
+    for (const plane of component.planes || []) {
+        place(plane.fill, m);
+        if (plane.outline) place(plane.outline, m);
+    }
     const sketches = component.sketches.filter((sketch) => sketch.lines);
     if (!sketches.length) return;
     const placed = sketches.map((sketch) => place(sketch.lines.slice(), m));
@@ -334,7 +355,7 @@ function readScene(world, stream, packed = null) {
     const view = new DataView(world.buffer, world.byteOffset, world.byteLength);
     const formats = new Map();
     const components = [];
-    let current = { bodies: [], sketches: [], instance: null };
+    let current = { bodies: [], sketches: [], planes: [], instance: null };
     let role = null;
     let faces = [];
     let faceNormals = [];
@@ -345,10 +366,23 @@ function readScene(world, stream, packed = null) {
     let faceAppearances = [];
     let placement = null;
     let unplaced = [];
+    // The meshes of the construction plane being read, until its name says
+    // whose they are.
+    let work = { fill: [], outline: [] };
     // A face's mesh joins the body being collected, an edge's its edges, any
     // other line the sketch's curves.
     function take(kind, mesh) {
-        if (kind === 'Face') {
+        if (kind === WORK) {
+            const order = asTriangles(mesh);
+            if (order) {
+                const triangles = new Float32Array(order.length * 3);
+                order.forEach((index, k) => triangles.set(mesh.positions.subarray(index * 3, index * 3 + 3), k * 3));
+                work.fill.push(triangles);
+            } else {
+                const segments = asSegments(mesh);
+                if (segments) work.outline.push(segments);
+            }
+        } else if (kind === 'Face') {
             const order = asTriangles(mesh);
             if (!order) return;
             const triangles = new Float32Array(order.length * 3);
@@ -366,16 +400,28 @@ function readScene(world, stream, packed = null) {
         }
     }
     const close = (root) => {
-        if (current.bodies.length || current.sketches.length) {
+        if (current.bodies.length || current.sketches.length || current.planes.length) {
             components.push(current);
             if (!root) unplaced.push(current);
         }
-        current = { bodies: [], sketches: [], instance: null };
+        current = { bodies: [], sketches: [], planes: [], instance: null };
         // Faces or curves no body or sketch claimed stay with their own node.
         faces = []; faceNormals = []; edges = []; faceAppearances = []; curves = [];
     };
 
-    for (const { label, at, end } of findLabels(world, new Set([...ROLES, ...CLOSERS, MESH, 'VertexFormat', APPEARANCE, TRANSFORM, WORLD, INSTANCE]))) {
+    for (const { label, at, end } of findLabels(world, new Set([...ROLES, ...CLOSERS, MESH, 'VertexFormat', APPEARANCE, TRANSFORM, WORLD, INSTANCE, PLANE_NAME, ...ORIGIN_NAMES]))) {
+        if (label === PLANE_NAME) {
+            // The plane's own name is the next string, a little way on.
+            const name = nextString(view, end, 240);
+            const fill = merge(work.fill, 9);
+            if (fill) current.planes.push({ name, fill, outline: merge(work.outline, 6) });
+            work = { fill: [], outline: [] };
+            continue;
+        }
+        if (ORIGIN_NAMES.has(label)) {
+            work = { fill: [], outline: [] };
+            continue;
+        }
         if (label === TRANSFORM) {
             placement = end + 5;
             continue;
@@ -450,7 +496,7 @@ function readScene(world, stream, packed = null) {
         role = null;
         // A sketch curve that bounds a profile is drawn as a ProfileEdge;
         // arcs and circles mostly come that way.
-        const wanted = kind === 'Face' || kind === 'Edge' || kind === 'SketchCurve' || kind === 'ProfileEdge';
+        const wanted = kind === 'Face' || kind === 'Edge' || kind === 'SketchCurve' || kind === 'ProfileEdge' || kind === WORK;
         let mesh;
         try { mesh = readMesh(view, end, formats, stream, wanted); } catch { mesh = null; }
         if (mesh) take(kind, mesh);
@@ -563,11 +609,15 @@ function readParameters(segment) {
         const length = segment[i];
         if (!length || length > 60 || segment[i + 1] || segment[i + 2] || segment[i + 3] || segment[i + 5]) continue;
         const expression = readText(view, segment, i);
-        if (!expression || !/\d/.test(expression.text)) continue;
+        // A number with its unit, or a sketch text's quoted string.
+        // A text's is followed by a 1 before the zeros.
+        const quoted = expression && /^'[^']*'$/.test(expression.text);
+        if (!expression || !(quoted || /\d/.test(expression.text))) continue;
+        const after = expression.end + (quoted && segment[expression.end] === 1 ? 1 : 0);
         let zeros = 0;
-        while (zeros < 20 && segment[expression.end + zeros] === 0) zeros++;
+        while (zeros < 20 && segment[after + zeros] === 0) zeros++;
         if (zeros < 8 || zeros > 16) continue;
-        const role = readText(view, segment, expression.end + zeros);
+        const role = readText(view, segment, after + zeros);
         if (!role || !/^[A-Za-z][A-Za-z0-9 _-]*$/.test(role.text)) continue;
         const blank = readText(view, segment, role.end);
         const unit = blank && readText(view, segment, blank.end);
@@ -724,9 +774,14 @@ function nameBodies(components, records, matrix = null) {
         unused.forEach((record, k) => { if (score(record) < (match < 0 ? Infinity : score(unused[match]))) match = k; });
         if (match < 0) continue;
         body.name = `Body${unused[match].number}`;
+        // Fusion's own surface area, exact where the mesh's is near.
+        body.area = unused[match].area;
         unused.splice(match, 1);
     }
-    return unused.map((record) => `Body${record.number}`);
+    // A record with no surface at all is a body some later feature used up
+    // (joined into another, say): Fusion lists it nowhere, so neither does
+    // the preview. The rest were hidden when the design was saved.
+    return unused.filter((record) => record.area > 0).map((record) => `Body${record.number}`);
 }
 
 // The root component's name: the first string after "arrangementsContainer"
@@ -767,9 +822,12 @@ function readUpAxis(segment) {
 
 // Sketches are named in the timeline. Their creation order is the order the
 // scene draws them in, so the names fit only when the counts agree.
+// Construction features (a plane, say) sit outside the chain as sketches do,
+// so when the counts don't agree, only the ones named like sketches count.
 function nameSketches(components, timeline) {
-    const names = timeline.filter((feature) => feature.sketch).sort((a, b) => a.target - b.target);
     const sketches = components.flatMap((component) => component.sketches);
+    let names = timeline.filter((feature) => feature.sketch).sort((a, b) => a.target - b.target);
+    if (names.length !== sketches.length) names = names.filter((feature) => SKETCH.test(feature.name.replace(/\d+$/, '')));
     if (names.length !== sketches.length) return;
     sketches.forEach((sketch, k) => { sketch.name = names[k].name; });
 }
@@ -848,12 +906,13 @@ function readComponents(segment) {
 // named after its component. The scene numbers some occurrences differently
 // from the design, so those are matched by where they are placed.
 function nameComponents(drawn, design) {
-    const root = { bodies: [], sketches: [], name: null, component: design.components.values().next().value, matrix: null };
+    const root = { bodies: [], sketches: [], planes: [], name: null, component: design.components.values().next().value, matrix: null };
     const others = new Map();
     for (const group of drawn) {
         if (group.instance === null || group.instance === design.root) {
             root.bodies.push(...group.bodies);
             root.sketches.push(...group.sketches);
+            root.planes.push(...group.planes);
             continue;
         }
         let occurrence = design.occurrences.get(group.instance);
@@ -864,11 +923,12 @@ function nameComponents(drawn, design) {
         const component = occurrence ? design.components.get(occurrence.component) : null;
         let entry = others.get(group.instance);
         if (!entry) {
-            entry = { bodies: [], sketches: [], name: component?.name || null, component, matrix: group.matrix || null };
+            entry = { bodies: [], sketches: [], planes: [], name: component?.name || null, component, matrix: group.matrix || null };
             others.set(group.instance, entry);
         }
         entry.bodies.push(...group.bodies);
         entry.sketches.push(...group.sketches);
+        entry.planes.push(...group.planes);
     }
     return [root, ...others.values()];
 }
@@ -930,12 +990,69 @@ function readAppearances(properties, into) {
     }
     const material = text.indexOf('_physmat_aspects:');
     if (material >= 0 && !into.material) into.material = colourAfter(view, material);
+    // Which library appearance each record is: the record's string after
+    // its id ends in that appearance's own id ("…:Prism-256"), or is it
+    // ("Generic"). The physical material names its appearance the same way.
+    const after = (at) => {
+        if (at + 4 > view.byteLength) return null;
+        const length = view.getUint32(at, true);
+        if (!length || length > 200 || at + 4 + length > view.byteLength) return null;
+        const value = text.slice(at + 4, at + 4 + length);
+        return /^[\w:.-]+$/.test(value) ? value : null;
+    };
+    for (const match of text.matchAll(/(Prism\w*|Generic)Schema[\s\S]{4}([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12})(?:_Post2015)?/g)) {
+        const id = after(match.index + match[0].length)?.split(':').pop();
+        if (id && (match[1] !== 'Generic' || !into.looks.has(match[2]))) into.looks.set(match[2], id);
+    }
+    const look = text.match(/[\w-]+_physmat_aspects:([\w-]+)/);
+    if (look && !into.materialLook) into.materialLook = look[1];
+    // A physical material's record, and its density (kg/m\u00b3): the
+    // first value Fusion's materials could have, in the structural record.
+    for (const match of text.matchAll(/PhysMatSchema[\s\S]{4}([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12})/g)) into.physical.add(match[1]);
+    for (const match of text.matchAll(/Structural\w*Schema/g)) {
+        for (let k = match.index + match[0].length; k + 8 <= Math.min(view.byteLength, match.index + 500); k++) {
+            const value = view.getFloat64(k, true);
+            if (value >= 100 && value <= 25000 && Math.abs(value * 100 - Math.round(value * 100)) < 1e-6) {
+                into.densities.add(value);
+                break;
+            }
+        }
+    }
+}
+
+// Each library appearance's name, from the asset's
+// AssetData/DefinitionIteratorProperties.bin: a schema name and a zero byte,
+// the asset's id twice (u32 length, then ASCII), a count of categories and
+// each one, then the name ("Steel - satin").
+function readAssetNames(definitions, into) {
+    const view = new DataView(definitions.buffer, definitions.byteOffset, definitions.byteLength);
+    const text = latin1.decode(definitions);
+    const ascii = (at) => {
+        if (at + 4 > view.byteLength) return null;
+        const length = view.getUint32(at, true);
+        if (!length || length > 200 || at + 4 + length > view.byteLength) return null;
+        const value = text.slice(at + 4, at + 4 + length);
+        return /^[\x20-\x7e]+$/.test(value) ? { value, end: at + 4 + length } : null;
+    };
+    for (const match of text.matchAll(/(Prism\w*|Generic)Schema\0/g)) {
+        const id = ascii(match.index + match[0].length);
+        const again = id && ascii(id.end);
+        if (!again || again.value !== id.value) continue;
+        const count = view.getUint32(again.end, true);
+        if (count > 10) continue;
+        let at = again.end + 4;
+        for (let k = 0; k < count && at; k++) at = ascii(at)?.end;
+        const name = at && ascii(at);
+        if (name && !into.lookNames.has(id.value)) into.lookNames.set(id.value, name.value);
+    }
 }
 
 // Gives each body a colour, or one per vertex when its faces differ.
 function paintBodies(components, appearances) {
     const colourOf = (id) => (id && appearances.colours.get(id)?.rgb) || null;
+    const nameOf = (id) => (id && appearances.lookNames.get(appearances.looks.get(id))) || null;
     for (const body of components.flatMap((component) => component.bodies)) {
+        body.appearanceName = nameOf(body.appearance) || appearances.lookNames.get(appearances.materialLook) || null;
         const fallback = colourOf(body.appearance) || appearances.material;
         const perFace = body.faceAppearances.map((id) => colourOf(id) || fallback);
         const same = perFace.every((rgb) => rgb === perFace[0]);
@@ -978,25 +1095,50 @@ async function readDesign(bytes, zstd) {
         }
         nameComponentSketches(components, features);
     } else if (components && bulk) {
+        // Everything is the root component's here; a construction plane
+        // drawn in a node of its own joins the rest.
+        const planesOnly = components.filter((c) => !c.bodies.length && !c.sketches.length);
+        const kept = components.filter((c) => c.bodies.length || c.sketches.length);
+        if (kept.length && planesOnly.length) {
+            kept[0].planes.push(...planesOnly.flatMap((c) => c.planes));
+            components = kept;
+        }
         components.forEach((component) => { component.hidden = []; });
         components[0].hidden = nameBodies(components, readBodyRecords(bulk));
         nameSketches(components, timeline);
     }
     const hiddenBodies = components ? components.flatMap((component) => component.hidden || []) : [];
+    // The density of the design's physical material, in g/cm\u00b3.
+    let material = null;
     if (components) {
-        const appearances = { colours: new Map(), material: null };
+        const appearances = {
+            colours: new Map(), material: null, looks: new Map(), lookNames: new Map(), materialLook: null,
+            physical: new Set(), densities: new Set(),
+        };
         for (const [name, entry] of entries) {
             if (!name.endsWith('.protein')) continue;
             try {
                 const asset = listZip(await unzipEntry(entry, zstd));
                 const properties = entryEnding(asset, 'AssetData/InstanceProperties.bin');
                 if (properties) readAppearances(await unzipEntry(properties, zstd), appearances);
+                const definitions = entryEnding(asset, 'AssetData/DefinitionIteratorProperties.bin');
+                if (definitions) readAssetNames(await unzipEntry(definitions, zstd), appearances);
             } catch { /* colours are a nicety */ }
         }
         paintBodies(components, appearances);
+        // Only a design with one physical material says which density every
+        // body has; a body's own material isn't read.
+        if (appearances.physical.size === 1 && appearances.densities.size === 1) {
+            material = { density: [...appearances.densities][0] / 1000 };
+        }
     }
+    // The picture Fusion saved of the design (its own render, as the Data
+    // Panel shows it).
+    const picture = entryEnding(entries, 'Previews/big.png') || entryEnding(entries, 'Previews/small.png');
+    let pictureBytes = null;
+    try { pictureBytes = picture ? await unzipEntry(picture, zstd) : null; } catch { /* a nicety too */ }
     return {
-        components, timeline, hiddenBodies,
+        components, timeline, hiddenBodies, material, picture: pictureBytes,
         rootName: bulk ? readRootName(bulk) : null,
         upAxis: bulk ? readUpAxis(bulk) : null,
     };

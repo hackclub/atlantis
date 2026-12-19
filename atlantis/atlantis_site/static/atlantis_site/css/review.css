@@ -3511,3 +3511,23 @@ html.rv-fusion-locked { overflow: hidden; }
         animation: none !important;
     }
 }
+
+/* Fusion preview: a body's or the design's Properties button in the browser,
+   the Properties and Parameters sheets, and the picture Fusion saved. */
+.root-page .rv-fusion-row .rv-fusion-info { opacity: 0.55; }
+.root-page .rv-fusion-row:hover .rv-fusion-info,
+.root-page .rv-fusion-row .rv-fusion-info:focus-visible { opacity: 1; color: var(--oc-tide); }
+.root-page .rv-fusion-sheet .rv-fusion-param-value { min-width: 96px; }
+.root-page .rv-fusion-sheet .rv-fusion-param[title] { cursor: help; }
+.root-page .rv-fusion-picture {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-height: 240px;
+    object-fit: contain;
+    border: 1px solid var(--fu-line-soft);
+    border-radius: 3px;
+    background: #fff;
+}
+.root-page .rv-fusion-status.has-picture { flex-direction: column; gap: 10px; }
+.root-page .rv-fusion-picture.is-stage { width: auto; max-width: min(100%, 420px); max-height: 70%; }

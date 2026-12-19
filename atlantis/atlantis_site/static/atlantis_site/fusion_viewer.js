@@ -57,6 +57,18 @@ function massOf(geometry) {
     return geometry.userData.mass;
 }
 
+// A mesh's surface area, in its own units squared.
+function surfaceArea(geometry) {
+    const position = geometry.attributes.position;
+    const triangle = new THREE.Triangle();
+    let area = 0;
+    for (let k = 0; k + 2 < position.count; k += 3) {
+        triangle.setFromAttributeAndIndices(position, k, k + 1, k + 2);
+        area += triangle.getArea();
+    }
+    return area;
+}
+
 // The centre of mass of the shown bodies in `object`, in world space, or the
 // centre of their bounding box if any of them isn't closed.
 function centreOfMass(object) {
@@ -118,6 +130,7 @@ const ICONS = {
     mirror: SVG('<path d="M2 3.5l4.5 2v7L2 10.5z" fill="#d9b36c" stroke="#7a5a22" stroke-width=".8"/><path d="M14 3.5l-4.5 2v7l4.5-2z" fill="#e8cf9c" stroke="#7a5a22" stroke-width=".8"/><path d="M8 1.5v13" stroke="#1f6fc5" stroke-dasharray="1.5 1.2"/>'),
     pattern: SVG('<g fill="#d9b36c" stroke="#7a5a22" stroke-width=".7"><rect x="1.5" y="1.5" width="5" height="5"/><rect x="9.5" y="1.5" width="5" height="5"/><rect x="1.5" y="9.5" width="5" height="5"/><rect x="9.5" y="9.5" width="5" height="5"/></g>'),
     shell: SVG('<path d="M2.5 4.5h11v9h-11z" fill="#d9b36c" stroke="#7a5a22" stroke-width=".8"/><path d="M4.5 4.5v7h7v-7" fill="#f6ead2" stroke="#7a5a22" stroke-width=".8"/>'),
+    plane: SVG('<path d="M1.5 11l4-6.5h9l-4 6.5z" fill="#f7d58c" fill-opacity=".85" stroke="#c07a12" stroke-width=".9"/>'),
     other: SVG(BLOCK),
 };
 const BODY_ICON = SVG('<path d="M2.5 5L8 2.5 13.5 5v6L8 13.5 2.5 11z" fill="#c3cad2" stroke="#5b6570" stroke-width=".8"/><path d="M2.5 5L8 7.5 13.5 5M8 7.5v6" fill="none" stroke="#5b6570" stroke-width=".8"/>');
@@ -128,6 +141,9 @@ const HOME_ICON = SVG('<path d="M2 8.2L8 2.8l6 5.4M4 7v6.5h3v-4h2v4h3V7" fill="n
 const FOLDER_ICON = SVG('<path d="M1.5 4h5l1.3 1.5h6.7v8h-13z" fill="#f3c759" stroke="#a07a17" stroke-width=".8"/>');
 const COMPONENT_ICON = SVG('<rect x="2" y="2.5" width="12" height="11" rx="1" fill="#fff" stroke="#5b6570"/><path d="M2 5.5h12" stroke="#5b6570"/><rect x="4.5" y="7.5" width="7" height="4" fill="#c3cad2" stroke="#5b6570" stroke-width=".7"/>');
 const BULB = SVG('<path class="bulb-glass" d="M8 1.8a4.2 4.2 0 0 0-2.4 7.6c.5.4.7.9.7 1.4v.7h3.4v-.7c0-.5.2-1 .7-1.4A4.2 4.2 0 0 0 8 1.8z"/><path d="M6.3 13h3.4M6.8 14.6h2.4" stroke="#6b737c" stroke-width="1.1"/>');
+const INFO_ICON = SVG('<circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8 7v4.5" stroke="currentColor" stroke-width="1.5"/><circle cx="8" cy="4.9" r=".95" fill="currentColor"/>');
+const PICTURE_ICON = SVG('<rect x="1.5" y="2.5" width="13" height="11" rx="1" fill="#e3effb" stroke="#2f7fd1"/><path d="M2.5 12l4-4.5 3 3 2-2 2.5 3.5z" fill="#9cc3ea" stroke="#2f7fd1" stroke-width=".6"/><circle cx="11" cy="5.5" r="1.2" fill="#f2a93b"/>');
+const PLANE = 0xf2a93b;
 const CARET = SVG('<path d="M5.5 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5"/>');
 
 // Fusion names a feature after its type in the user's language, so the type
@@ -146,11 +162,14 @@ const KINDS = [
     ['mirror', /mirror|specchi|spiegel|sym[ée]tr|simetr|lustr/],
     ['pattern', /pattern|serie|muster|r[ée]seau|patr[oó]n|padr[aã]o|szyk/],
     ['shell', /shell|gusci|wandung|coque|vaciado|casca|skorup/],
+    // A construction plane ("WorkPlane1" in the file).
+    ['plane', /^(work|construction)?plane$|^ebene$|^piano$|^plan$|^plano$/],
 ];
 
 const TITLES = {
     sketch: 'Sketch', extrude: 'Extrude', revolve: 'Revolve', hole: 'Hole', fillet: 'Fillet', chamfer: 'Chamfer',
-    combine: 'Combine', move: 'Move/Copy', split: 'Split', mirror: 'Mirror', pattern: 'Pattern', shell: 'Shell', other: 'Feature',
+    combine: 'Combine', move: 'Move/Copy', split: 'Split', mirror: 'Mirror', pattern: 'Pattern', shell: 'Shell',
+    plane: 'Construction Plane', other: 'Feature',
 };
 
 const ROLES = {
@@ -245,8 +264,7 @@ function bodyObject(body, label) {
         // Pushed back a little so the edges drawn on its faces stay visible.
         polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
     }));
-    mesh.userData.body = true;
-    mesh.userData = { faceStarts: body.faceStarts, label: `Face of ${label}` };
+    mesh.userData = { body: true, faceStarts: body.faceStarts, label: `Face of ${label}` };
     group.add(mesh);
     if (body.edges) {
         const edges = new THREE.BufferGeometry();
@@ -265,6 +283,30 @@ function sketchObject(sketch, label) {
     const line = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ color: SKETCH }));
     line.userData = { starts: sketch.lineStarts, label: `Curve in ${label}` };
     return line;
+}
+
+// A construction plane as Fusion draws it: a see-through orange quad and its
+// outline, which can be measured like an edge.
+function planeObject(plane) {
+    const group = new THREE.Group();
+    const fill = new THREE.BufferGeometry();
+    fill.setAttribute('position', new THREE.BufferAttribute(plane.fill, 3));
+    group.add(new THREE.Mesh(fill, new THREE.MeshBasicMaterial({
+        color: PLANE, transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false,
+    })));
+    if (plane.outline) {
+        const outline = new THREE.BufferGeometry();
+        outline.setAttribute('position', new THREE.BufferAttribute(plane.outline, 3));
+        const line = new THREE.LineSegments(outline, new THREE.LineBasicMaterial({ color: PLANE }));
+        line.userData = { starts: new Uint32Array([0]), label: `Edge of ${plane.name || 'a construction plane'}` };
+        group.add(line);
+    }
+    return group;
+}
+
+// Thousands with commas, as Fusion's Properties dialog shows them.
+function grouped(value, digits) {
+    return value.toLocaleString('en', { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
 // ---- measuring: geometry helpers, all in the design's own coordinates ----
@@ -565,6 +607,10 @@ export function init(card, app = FUSION) {
         });
 
     function show(design) {
+        if (design.picture) {
+            pictureUrl = URL.createObjectURL(new Blob([design.picture], { type: 'image/png' }));
+            cleanups.push(() => URL.revokeObjectURL(pictureUrl));
+        }
         const components = design.components || [];
         const bodyCount = components.reduce((total, c) => total + c.bodies.length, 0) + design.hiddenBodies.length;
         // Hidden bodies the file has no preview of, and (FreeCAD) hidden ones
@@ -587,6 +633,14 @@ export function init(card, app = FUSION) {
             status(design.components
                 ? 'Nothing to draw: the design holds no bodies or sketches.'
                 : 'No saved display data in this file, so there is nothing to draw. The timeline is still below.');
+            // Fusion's own picture of it, when the file has one.
+            if (pictureUrl) {
+                const image = el('img', 'rv-fusion-picture is-stage');
+                image.src = pictureUrl;
+                image.alt = 'The picture Fusion saved of the design';
+                statusLine.prepend(image);
+                statusLine.classList.add('has-picture');
+            }
         }
         timeline(design.timeline, viewer);
     }
@@ -991,6 +1045,48 @@ export function init(card, app = FUSION) {
         // The root component holds Document Settings and Named Views, then
         // each component (the root first) its Origin, Bodies and Sketches,
         // with the other components nested under the root as occurrences.
+        const fusion = app.name === 'Fusion';
+        const drawn = [];
+        const infoButton = (label, open) => {
+            const info = button('rv-fusion-info', INFO_ICON, `Properties of ${label}`);
+            info.addEventListener('click', open);
+            return info;
+        };
+        // Fusion's Properties dialog, from what the file holds: the area
+        // Fusion saved, and volume, size and centre worked out from the
+        // display mesh, with the mass the design's physical material gives.
+        function showProperties(one) {
+            const shown = one ? [one] : drawn.filter(({ object }) => isShown(object));
+            const density = design.material?.density;
+            let volume = 0;
+            let area = 0;
+            let closed = true;
+            const box = new THREE.Box3();
+            for (const { body, object } of shown) {
+                const geometry = object.children[0].geometry;
+                const mass = massOf(geometry);
+                closed = closed && mass.closed;
+                volume += mass.volume;
+                area += body.area ?? surfaceArea(geometry);
+                geometry.computeBoundingBox();
+                box.union(geometry.boundingBox);
+            }
+            const rows = [];
+            if (!one) rows.push(['Bodies', String(shown.length), 'Shown bodies (light bulb on)']);
+            if (closed && density) rows.push(['Mass', `${grouped(volume * density, 3)} g`, 'Volume times the physical material\'s density']);
+            rows.push(['Volume', closed ? `${grouped(volume * 1000, 2)} mm\u00b3` : 'open mesh', closed ? 'From the display mesh' : 'A body here is not closed, so it has no volume to show']);
+            rows.push(['Area', `${grouped(area * 100, 2)} mm\u00b2`, 'Fusion\'s own surface area where the file names the body']);
+            if (density) rows.push(['Density', `${density.toFixed(3)} g/cm\u00b3`, 'The design\'s physical material']);
+            const look = one ? one.body.appearanceName : [...new Set(shown.map(({ body }) => body.appearanceName).filter(Boolean))].join(', ');
+            if (look) rows.push(['Appearance', look]);
+            if (!box.isEmpty()) {
+                const size = box.getSize(new THREE.Vector3());
+                rows.push(['Size', `${[size.x, size.y, size.z].map((v) => grouped(v * 10, 1)).join(' \u00d7 ')} mm`, 'Along the design\'s X, Y and Z']);
+            }
+            if (one) rows.push(['Faces', String(one.body.faceStarts?.length || 0)]);
+            showSheet({ icon: one ? BODY_ICON : COMPONENT_ICON, title: 'Properties', name: one ? one.name : (design.name || design.rootName || 'Design'),
+                rows, note: `Read-only. Volume${density ? ', mass' : ''} and size come from the display mesh, so curved faces make them a little smaller than Fusion's.${density ? ' The density is the design\'s physical material\'s.' : ''}` });
+        }
         const tree = el('ul', 'rv-fusion-tree');
         const root = entry({
             label: design.name || design.rootName || 'Design',
@@ -1002,13 +1098,31 @@ export function init(card, app = FUSION) {
 
         const settings = entry({ label: 'Document Settings', icon: FOLDER_ICON, open: false });
         settings.children.append(setLeaf(entry({ label: `Units: ${unit}`, icon: SETTING_ICON })).item);
+        // Every parameter the design saved, as Fusion's Change Parameters
+        // lists them (read-only).
+        const parameters = fusion ? design.timeline.flatMap((step) => step.parameters.map((parameter) => ({ ...parameter, step }))) : [];
+        if (parameters.length) {
+            settings.children.append(setLeaf(entry({ label: 'Parameters', icon: SETTING_ICON, note: String(parameters.length),
+                onSelect: () => showSheet({ icon: SETTING_ICON, title: 'Parameters', name: `${parameters.length} saved`,
+                    rows: parameters.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+                        .map((parameter) => [`${parameter.name} \u00b7 ${parameter.step.name}`, parameter.expression, roleLabel(parameter.role)]),
+                    note: 'Read-only, as saved: each parameter, the feature it belongs to and its expression. Hover a row for what it sets.' }),
+                selectTitle: 'List every parameter in the design' })).item);
+        }
         root.children.append(settings.item);
         const views = entry({ label: 'Named Views', icon: FOLDER_ICON, open: false });
         for (const [label, direction] of [['TOP', [0, 1, 0.0001]], ['FRONT', [0, 0, 1]], ['RIGHT', [1, 0, 0]], ['HOME', [1, 0.8, 1]]]) {
             views.children.append(setLeaf(entry({ label, icon: VIEW_ICON,
                 onSelect: () => (label === 'HOME' ? fit() : lookFrom(new THREE.Vector3(...direction))), selectTitle: `Look at the design from the ${label.toLowerCase()}` })).item);
         }
+        if (pictureUrl) {
+            views.children.append(setLeaf(entry({ label: 'Saved picture', icon: PICTURE_ICON,
+                onSelect: () => showPicture(), selectTitle: 'Show the picture Fusion saved with the design' })).item);
+        }
         root.children.append(views.item);
+        if (fusion) {
+            root.row.append(infoButton(design.name || design.rootName || 'Design', () => showProperties(null)));
+        }
 
         // Fusion's origin: three axes and three planes, hidden to start.
         function originObject() {
@@ -1074,6 +1188,10 @@ export function init(card, app = FUSION) {
                     const node = setLeaf(entry({ label: name, icon: BODY_ICON, object, onChange: changed, off: !body, offTitle: app.hiddenNote(name),
                         onSelect: object ? () => select(object) : null }));
                     if (object) rows.set(object, node.row);
+                    if (object && fusion) {
+                        drawn.push({ name, body, object });
+                        node.row.append(infoButton(name, () => showProperties({ name, body, object })));
+                    }
                     folder.children.append(node.item);
                 }
             }
@@ -1092,6 +1210,27 @@ export function init(card, app = FUSION) {
                     sketches.add(object);
                     if (sketch.name && sketch.lines) sketchesByName.set(sketch.name, object);
                     folder.children.append(setLeaf(entry({ label: name, icon: ICONS.sketch, object, onChange: changed })).item);
+                });
+            }
+            if (component.planes?.length) {
+                // The design's own construction planes, hidden to start like
+                // the sketches; the timeline lights one up as it does a sketch.
+                const construction = new THREE.Group();
+                construction.visible = false;
+                group.add(construction);
+                const folder = entry({ label: 'Construction', icon: FOLDER_ICON, object: construction, onChange: changed,
+                    open: false, note: String(component.planes.length) });
+                parent.append(folder.item);
+                component.planes.forEach((plane, k) => {
+                    const name = plane.name || `Plane (${k + 1})`;
+                    const object = planeObject(plane);
+                    construction.add(object);
+                    const outline = object.children[1];
+                    if (outline && plane.name) {
+                        sketchesByName.set(plane.name, outline);
+                        sketchesByName.set(`Work${plane.name}`, outline);
+                    }
+                    folder.children.append(setLeaf(entry({ label: name, icon: ICONS.plane, object, onChange: changed })).item);
                 });
             }
         });
@@ -1507,6 +1646,47 @@ export function init(card, app = FUSION) {
         };
     }
 
+    // A read-only dialog in the feature dialog's place: a title, rows of
+    // label, value and (on hover) what it is, any extra nodes, and a note.
+    function showSheet({ icon, title, name, rows = [], nodes = [], note }) {
+        clearStep();
+        const head = el('div', 'rv-fusion-dialog-head');
+        const heading = el('span', 'rv-fusion-dialog-title');
+        heading.innerHTML = icon;
+        heading.append(el('span', '', title.toUpperCase()), el('span', 'rv-fusion-dialog-name', name));
+        const close = button('rv-fusion-dialog-close', '&times;', 'Close');
+        close.addEventListener('click', () => hideFeature());
+        head.append(heading, close);
+        const body = el('div', 'rv-fusion-dialog-body');
+        if (rows.length) {
+            const list = el('dl', 'rv-fusion-params rv-fusion-sheet');
+            for (const [label, value, hint] of rows) {
+                const row = el('div', 'rv-fusion-param');
+                if (hint) row.title = hint;
+                const cell = el('dd');
+                cell.append(el('span', 'rv-fusion-param-value', value));
+                row.append(el('dt', '', label), cell);
+                list.append(row);
+            }
+            body.append(list);
+        }
+        body.append(...nodes);
+        if (note) body.append(el('p', 'rv-fusion-dialog-note', note));
+        dialog.replaceChildren(head, body);
+        dialog.hidden = false;
+    }
+
+    // The picture Fusion saved with the design, made once into a URL that
+    // goes when the viewer does.
+    let pictureUrl = null;
+    function showPicture() {
+        const image = el('img', 'rv-fusion-picture');
+        image.src = pictureUrl;
+        image.alt = 'The picture Fusion saved of the design';
+        showSheet({ icon: PICTURE_ICON, title: 'Saved picture', name: 'from the file', nodes: [image],
+            note: 'Fusion renders this when the design is saved, so it shows the design as its owner last saw it.' });
+    }
+
     // A read-only take on Fusion's Edit Feature dialog.
     function showFeature(step, lit) {
         const kind = step.kind || kindOf(step.name);
@@ -1544,7 +1724,7 @@ export function init(card, app = FUSION) {
             }
             body.append(list);
         } else {
-            body.append(el('p', 'rv-fusion-dialog-empty', step.sketch
+            body.append(el('p', 'rv-fusion-dialog-empty', step.sketch && kind === 'sketch'
                 ? 'This sketch has no dimensions.'
                 : 'This feature has no numeric parameters.'));
         }
