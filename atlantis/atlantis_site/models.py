@@ -403,6 +403,18 @@ class Project(models.Model):
 		return media_url(key)
 
 	@property
+	def freecad_preview_url(self):
+		"""Where the review pages fetch an uploaded FreeCAD document to preview
+		it. Like the Fusion preview, only for files stored here.
+		"""
+		key = self.editor_model_url
+		if not key or key.startswith(("http://", "https://")):
+			return ""
+		if os.path.splitext(key)[1].lower() != ".fcstd":
+			return ""
+		return media_url(key)
+
+	@property
 	def image_display_url(self):
 		return media_url(self.image_url)
 	
