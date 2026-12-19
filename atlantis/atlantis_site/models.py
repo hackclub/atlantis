@@ -416,14 +416,14 @@ class Project(models.Model):
 
 	@property
 	def solidworks_preview_url(self):
-		"""Where the review pages fetch an uploaded SolidWorks part to preview
-		it. Only parts: an assembly or drawing keeps its shapes in its parts.
-		Like the other previews, only for files stored here.
+		"""Where the review pages fetch an uploaded SolidWorks part or assembly
+		to preview it. Not drawings, which hold no shapes of their own. Like
+		the other previews, only for files stored here.
 		"""
 		key = self.editor_model_url
 		if not key or key.startswith(("http://", "https://")):
 			return ""
-		if os.path.splitext(key)[1].lower() != ".sldprt":
+		if os.path.splitext(key)[1].lower() not in (".sldprt", ".sldasm"):
 			return ""
 		return media_url(key)
 
