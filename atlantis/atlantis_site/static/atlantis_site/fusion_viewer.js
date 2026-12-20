@@ -2275,6 +2275,85 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
             return true;
         });
 
+        // Exploded view: each part (a component in an assembly, otherwise a
+        // body) pushed out from the middle of the design, along the line from
+        // there to its own middle, by the slider's amount. The parts' own
+        // moves are kept; the explosion goes on top and comes off again.
+        const explodePanel = card.querySelector('[data-fusion-explode-panel]');
+        const explode = { on: false, amount: 0, parts: [] };
+        const explodeItem = menuItem(inspectMenu, 'Exploded view', 'menuitemcheckbox', () => setExplode(!explode.on),
+            'Pull the parts apart to see how they fit together (E)');
+        explodeItem.setAttribute('aria-checked', 'false');
+        function explodeParts() {
+            const groups = componentGroups.slice(1).filter((g) => g && g.children.length);
+            const parts = groups.length > 1 ? groups : meshes.map((mesh) => mesh.parent).filter(Boolean);
+            const box = new THREE.Box3();
+            parts.forEach((part) => box.expandByObject(part));
+            const middle = box.getCenter(new THREE.Vector3());
+            const size = box.getSize(new THREE.Vector3()).length() || 1;
+            return parts.map((part) => {
+                const own = new THREE.Box3().setFromObject(part).getCenter(new THREE.Vector3());
+                let away = own.clone().sub(middle);
+                if (away.length() < size * 1e-3) away = new THREE.Vector3(0, 0, 0);
+                // In the part's parent's coordinates, as its position is.
+                const parentTurn = new THREE.Matrix3().setFromMatrix4(part.parent.matrixWorld).invert();
+                return { part, direction: away.applyMatrix3(parentTurn), size };
+            });
+        }
+        let applied = [];
+        function applyExplode() {
+            applied.forEach(({ part, offset }) => part.position.sub(offset));
+            applied = [];
+            if (!explode.on || !explode.amount) { render(); return; }
+            for (const { part, direction } of explode.parts) {
+                const offset = direction.clone().multiplyScalar(explode.amount * 1.5);
+                part.position.add(offset);
+                applied.push({ part, offset });
+            }
+            if (selected) placePivot();
+            render();
+        }
+        function setExplode(on) {
+            if (on && !explode.on) {
+                model.updateMatrixWorld(true);
+                explode.parts = explodeParts();
+                if (explode.parts.length < 2) return;
+            }
+            explode.on = on;
+            if (!on) explode.amount = 0;
+            explodeItem.setAttribute('aria-checked', String(on));
+            explodePanel.hidden = !on;
+            if (on) {
+                const head = el('div', 'rv-fusion-dialog-head');
+                const title = el('span', 'rv-fusion-dialog-title');
+                title.append(el('span', '', 'EXPLODED VIEW'));
+                const close = button('rv-fusion-dialog-close', '&times;', 'Put the parts back together');
+                close.addEventListener('click', () => setExplode(false));
+                head.append(title, close);
+                const body = el('div', 'rv-fusion-dialog-body');
+                const slider = el('input', 'rv-fusion-slider');
+                slider.type = 'range';
+                slider.min = '0';
+                slider.max = '100';
+                slider.value = String(Math.round(explode.amount * 100));
+                slider.setAttribute('aria-label', 'How far apart');
+                slider.addEventListener('input', () => {
+                    explode.amount = Number(slider.value) / 100;
+                    applyExplode();
+                });
+                body.append(slider, el('p', 'rv-fusion-dialog-note',
+                    `${explode.parts.length} parts, pulled out from the middle of the design. Closing this puts them back.`));
+                explodePanel.replaceChildren(head, body);
+                if (!explode.amount) { explode.amount = 0.4; slider.value = '40'; }
+            }
+            applyExplode();
+        }
+        escapes.push(() => {
+            if (!explode.on) return false;
+            setExplode(false);
+            return true;
+        });
+
         // Isolate: only the selection is drawn (and can be picked) until it
         // is switched off. The browser's light bulbs are left as they were.
         const isolateButton = tools.querySelector('[data-fusion-isolate]');
@@ -2308,7 +2387,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
             return true;
         });
 
-        // S, O and I, like F, while the pointer is over the viewer.
+        // S, O, E and I, like F, while the pointer is over the viewer.
         document.addEventListener('keydown', (event) => {
             if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
             if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName) || event.target.isContentEditable) return;
@@ -2317,6 +2396,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
             if (key === 's') setSection(!cut.plane);
             else if (key === 'o') setOverhang(!overhang.on);
             else if (key === 'i' && (selected || isolated)) setIsolate(!isolated);
+            else if (key === 'e') setExplode(!explode.on);
             else return;
             event.preventDefault();
         }, { signal: stop.signal });
