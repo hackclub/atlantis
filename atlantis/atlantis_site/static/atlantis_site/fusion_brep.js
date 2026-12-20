@@ -348,6 +348,20 @@ function sphereSurface(centre, radius, rawA, rawPole) {
 // where the fillets have one radius it is a piece of a sphere: the sphere
 // through its boundary, when one fits to within 1% of its radius.
 function sphereThrough(points) {
+    const fit = fitSphere(points);
+    if (!fit) return null;
+    const { centre, radius, worst, c, span } = fit;
+    if (worst > radius * 0.01 || radius > span * 20) return null;
+    // The pole across the patch, so the patch sits on the equator, away
+    // from the poles where longitude pinches.
+    const out = unit3(sub3(c, centre));
+    const pole = across(out);
+    return sphereSurface(centre, radius, out, pole);
+}
+
+// The sphere nearest the points (least squares), how far the worst point
+// is from it, their centroid and how far they spread from it.
+function fitSphere(points) {
     if (points.length < 8) return null;
     const c = scale3(points.reduce((sum, p) => add3(sum, p), [0, 0, 0]), 1 / points.length);
     // |p - c|^2 = 2 x.(p - c) + k, by least squares (in x and k).
@@ -379,12 +393,48 @@ function sphereThrough(points) {
     let worst = 0;
     for (const p of points) worst = Math.max(worst, Math.abs(length3(sub3(p, centre)) - radius));
     const span = Math.max(...points.map((p) => length3(sub3(p, c))));
-    if (worst > radius * 0.01 || radius > span * 20) return null;
-    // The pole across the patch, so the patch sits on the equator, away
-    // from the poles where longitude pinches.
-    const out = unit3(sub3(c, centre));
-    const pole = across(out);
-    return sphereSurface(centre, radius, out, pole);
+    return { centre, radius, worst, c, span };
+}
+
+// A rounded patch (where fillets of different radii meet, near enough a
+// sphere): heights over the plane that put each point on that sphere, its
+// radius eased at each boundary point to pass through it exactly (by
+// inverse distance). Returns (x, y) => [height, dh/dx, dh/dy], or null when
+// the boundary is too far from any sphere.
+function roundFill(points, origin, u, v, normal) {
+    const fit = fitSphere(points);
+    if (!fit || fit.worst > fit.radius * 0.15 || fit.radius > fit.span * 5) return null;
+    const { centre, radius } = fit;
+    const local = sub3(centre, origin);
+    const [cx, cy, cz] = [dot3(local, u), dot3(local, v), dot3(local, normal)];
+    // The side of the sphere the patch is on.
+    const side = Math.sign(points.reduce((sum, p) => sum + dot3(sub3(p, centre), normal), 0)) || 1;
+    const misses = points.map((p) => {
+        const q = sub3(p, origin);
+        return [dot3(q, u), dot3(q, v), length3(sub3(p, centre)) - radius];
+    });
+    const radiusAt = (x, y) => {
+        let sum = 0;
+        let weights = 0;
+        for (const [px, py, r] of misses) {
+            const d2 = (x - px) ** 2 + (y - py) ** 2;
+            if (d2 < 1e-18) return radius + r;
+            const w = 1 / (d2 * d2);
+            sum += w * r;
+            weights += w;
+        }
+        return radius + sum / weights;
+    };
+    const at = (x, y) => {
+        const r = radiusAt(x, y);
+        const flat = (x - cx) ** 2 + (y - cy) ** 2;
+        return cz + side * Math.sqrt(Math.max(0, r * r - flat));
+    };
+    const h = 1e-5 * (fit.span || 1);
+    return (x, y) => {
+        const z = at(x, y);
+        return [z, (at(x + h, y) - z) / h, (at(x, y + h) - z) / h];
+    };
 }
 
 // A surface record as what tessellating a face on it needs: `toUv` and
@@ -1123,7 +1173,85 @@ function fromBoundary(loops) {
         return points.length - 1;
     }));
     const triangles = triangulate(points.map((x) => x.uv), rings[0], rings.slice(1));
-    return emit(triangles.map((t) => t.map((k) => points[k].p)), () => normal);
+    const height = roundFill(points.map((x) => x.p), centre, u, v, normal)
+        || curvedFill(points.map((x) => [...x.uv, dot3(sub3(x.p, centre), normal)]));
+    if (!height) return emit(triangles.map((t) => t.map((k) => points[k].p)), () => normal);
+    // A curved patch (a vertex blend where fillets meet): each triangle cut
+    // into smaller ones, their new corners lifted onto the fitted surface.
+    const lift = ([x, y]) => {
+        const [h, hx, hy] = height(x, y);
+        return [add3(centre, add3(add3(scale3(u, x), scale3(v, y)), scale3(normal, h))),
+            unit3(sub3(normal, add3(scale3(u, hx), scale3(v, hy))))];
+    };
+    const pieces = 4;
+    const out = [];
+    for (const [i, j, k] of triangles) {
+        const [a, b, c] = [points[i], points[j], points[k]];
+        const corner = (m, n) => {
+            if (m === pieces && n === 0) return [a.p, lift(a.uv)[1]];
+            if (m === 0 && n === pieces) return [b.p, lift(b.uv)[1]];
+            if (m === 0 && n === 0) return [c.p, lift(c.uv)[1]];
+            const wa = m / pieces;
+            const wb = n / pieces;
+            const wc = 1 - wa - wb;
+            return lift([0, 1].map((axis) => a.uv[axis] * wa + b.uv[axis] * wb + c.uv[axis] * wc));
+        };
+        for (let m = 0; m < pieces; m++) {
+            for (let n = 0; n + m < pieces; n++) {
+                out.push([corner(m + 1, n), corner(m, n + 1), corner(m, n)]);
+                if (m + n + 2 <= pieces) out.push([corner(m + 1, n), corner(m + 1, n + 1), corner(m, n + 1)]);
+            }
+        }
+    }
+    return emit(out, () => normal);
+}
+
+// A smooth height over the plane for a patch whose boundary points (x, y,
+// height) are given: the quadratic surface that fits them best, plus what
+// it misses at the boundary spread inwards (by inverse distance), so that
+// it meets the boundary exactly. Returns (x, y) => [height, dh/dx, dh/dy],
+// or null where the boundary is flat or too few points to fit.
+function curvedFill(samples) {
+    if (samples.length < 12) return null;
+    const terms = (x, y) => [x * x, x * y, y * y, x, y, 1];
+    const m = Array.from({ length: 6 }, () => new Array(7).fill(0));
+    for (const [x, y, h] of samples) {
+        const row = terms(x, y);
+        for (let i = 0; i < 6; i++) {
+            for (let j = 0; j < 6; j++) m[i][j] += row[i] * row[j];
+            m[i][6] += row[i] * h;
+        }
+    }
+    for (let i = 0; i < 6; i++) {
+        let pivot = i;
+        for (let r = i + 1; r < 6; r++) if (Math.abs(m[r][i]) > Math.abs(m[pivot][i])) pivot = r;
+        [m[i], m[pivot]] = [m[pivot], m[i]];
+        if (Math.abs(m[i][i]) < 1e-15) return null;
+        for (let r = 0; r < 6; r++) {
+            if (r === i) continue;
+            const f = m[r][i] / m[i][i];
+            for (let k = i; k < 7; k++) m[r][k] -= f * m[i][k];
+        }
+    }
+    const [qa, qb, qc, qd, qe, qf] = [0, 1, 2, 3, 4, 5].map((i) => m[i][6] / m[i][i]);
+    const quad = (x, y) => qa * x * x + qb * x * y + qc * y * y + qd * x + qe * y + qf;
+    const span = Math.max(...samples.map(([x, y]) => Math.hypot(x, y))) || 1;
+    // A flat boundary needs nothing more than the plane.
+    if (Math.max(...samples.map(([, , h]) => Math.abs(h))) < span * 1e-3) return null;
+    const misses = samples.map(([x, y, h]) => [x, y, h - quad(x, y)]);
+    return (x, y) => {
+        let sum = 0;
+        let weights = 0;
+        for (const [px, py, r] of misses) {
+            const d2 = (x - px) ** 2 + (y - py) ** 2;
+            if (d2 < 1e-18) { sum = r; weights = 1; break; }
+            const w = 1 / (d2 * d2);
+            sum += w * r;
+            weights += w;
+        }
+        const h = quad(x, y) + (weights ? sum / weights : 0);
+        return [h, 2 * qa * x + qb * y + qd, qb * x + 2 * qc * y + qe];
+    };
 }
 
 // Three points per triangle, wound so their normal agrees with the face's
