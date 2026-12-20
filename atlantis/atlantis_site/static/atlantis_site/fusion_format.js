@@ -1012,6 +1012,10 @@ function readAppearances(properties, into) {
     // A physical material's record, and its density (kg/m\u00b3): the
     // first value Fusion's materials could have, in the structural record.
     for (const match of text.matchAll(/PhysMatSchema[\s\S]{4}([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12})/g)) into.physical.add(match[1]);
+    // Its class in Autodesk's material classification ("...Metal.Ferrous.
+    // Carbon Steel"). The material's own name isn't kept, only its library
+    // id (PrismMaterial-018 is Fusion's Steel).
+    for (const match of text.matchAll(/Autodesk\.Material Classifications\.([\w .-]+)/g)) into.classes.add(match[1].trim());
     for (const match of text.matchAll(/Structural\w*Schema/g)) {
         for (let k = match.index + match[0].length; k + 8 <= Math.min(view.byteLength, match.index + 500); k++) {
             const value = view.getFloat64(k, true);
@@ -1202,7 +1206,7 @@ async function readDesign(bytes, zstd) {
     if (components) {
         const appearances = {
             colours: new Map(), material: null, looks: new Map(), lookNames: new Map(), materialLook: null,
-            physical: new Set(), densities: new Set(),
+            physical: new Set(), densities: new Set(), classes: new Set(),
         };
         for (const [name, entry] of entries) {
             if (!name.endsWith('.protein')) continue;
@@ -1219,6 +1223,7 @@ async function readDesign(bytes, zstd) {
         // body has; a body's own material isn't read.
         if (appearances.physical.size === 1 && appearances.densities.size === 1) {
             material = { density: [...appearances.densities][0] / 1000 };
+            if (appearances.classes.size === 1) material.kind = [...appearances.classes][0].split('.').join(' \u203a ');
         }
     }
     // The picture Fusion saved of the design (its own render, as the Data

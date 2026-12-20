@@ -1337,6 +1337,7 @@ export function init(card, app = FUSION) {
             rows.push(['Area', `${grouped(area * 100, 2)} mm\u00b2`, `${app.name}'s own surface area where the file names the body, else the display mesh's`]);
             const materials = [...new Set(shown.map(({ body }) => body.material).filter(Boolean))].join(', ');
             if (materials) rows.push(['Material', materials]);
+            else if (design.material?.kind) rows.push(['Material', design.material.kind, 'The physical material\'s class, as the file names it']);
             if (density) rows.push(['Density', `${density.toFixed(3)} g/cm\u00b3`, 'The physical material\'s']);
             const look = one ? one.body.appearanceName : [...new Set(shown.map(({ body }) => body.appearanceName).filter(Boolean))].join(', ');
             if (look) rows.push(['Appearance', look]);
