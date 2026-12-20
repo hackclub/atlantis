@@ -94,6 +94,9 @@ const AXIS_X = 0xe0383e;
 const AXIS_Y = 0x2ea043;
 const AXIS_Z = 0x2f6fe0;
 const BETWEEN = 0xff3d7f;
+// Section analysis paints the inside of a cut body in this colour, as
+// Fusion does.
+const CAP = 0xd9534f;
 
 const mounted = new WeakSet();
 
@@ -694,6 +697,18 @@ export function init(card, app = FUSION) {
         model.add(picked);
         const sketchesByName = new Map();
         const meshes = [];
+        // What a click can land on: shown, not cut away by a section, and
+        // inside what is isolated. The section and isolate code below set
+        // the last two.
+        const cut = { plane: null };
+        let isolated = null;
+        const within = (object) => {
+            if (!isolated) return true;
+            for (let o = object; o; o = o.parent) if (o === isolated) return true;
+            return false;
+        };
+        const keptPoint = (point) => !cut.plane || cut.plane.distanceToPoint(point) >= -1e-6;
+        const kept = (hit) => isShown(hit.object) && within(hit.object) && keptPoint(hit.point);
 
         // ---- moving things: a gizmo on the selected body or component ----
         const gizmo = new TransformControls(camera, renderer.domElement);
@@ -803,7 +818,7 @@ export function init(card, app = FUSION) {
         });
         // A double click picks up the body under the pointer to move it.
         renderer.domElement.addEventListener('dblclick', () => {
-            const hit = raycaster.intersectObjects(meshes, false).find((h) => isShown(h.object));
+            const hit = raycaster.intersectObjects(meshes, false).find(kept);
             if (!hit) return;
             setPicks([]);
             select(hit.object.parent);
@@ -841,11 +856,12 @@ export function init(card, app = FUSION) {
             const pb = new THREE.Vector3();
             const near = [];
             model.traverse((object) => {
-                if (!object.isLineSegments || !object.userData.starts || object.parent === marks || !isShown(object)) return;
+                if (!object.isLineSegments || !object.userData.starts || object.parent === marks || !isShown(object) || !within(object)) return;
                 const position = object.geometry.attributes.position;
                 for (let k = 0; k + 1 < position.count; k += 2) {
                     a.fromBufferAttribute(position, k).applyMatrix4(object.matrixWorld);
                     b.fromBufferAttribute(position, k + 1).applyMatrix4(object.matrixWorld);
+                    if (!keptPoint(a) && !keptPoint(b)) continue;
                     pa.copy(a).project(camera);
                     pb.copy(b).project(camera);
                     if (pa.z > 1 || pb.z > 1) continue;
@@ -867,7 +883,7 @@ export function init(card, app = FUSION) {
                 if (camera.isOrthographicCamera) sight.set(point.clone().addScaledVector(view, -distance), view);
                 else sight.set(camera.position, point.clone().sub(camera.position).normalize());
                 sight.far = distance;
-                const face = sight.intersectObjects(meshes, false).find((h) => isShown(h.object));
+                const face = sight.intersectObjects(meshes, false).find(kept);
                 return !face || face.distance > distance - Math.max(perPixel * 4, distance * 2e-3);
             });
             if (!hit) return pickFace();
@@ -898,7 +914,7 @@ export function init(card, app = FUSION) {
         }
 
         function pickFace() {
-            const hit = raycaster.intersectObjects(meshes, false).find((h) => isShown(h.object));
+            const hit = raycaster.intersectObjects(meshes, false).find(kept);
             const starts = hit?.object.userData.faceStarts;
             if (!starts || !starts.length) return null;
             let face = 0;
@@ -1284,7 +1300,7 @@ export function init(card, app = FUSION) {
             // away in a hidden sketch doesn't shrink the model to a dot.
             const box = new THREE.Box3();
             model.traverse((object) => {
-                if ((object.isMesh || object.isLineSegments) && object.parent !== marks && isShown(object)) box.expandByObject(object);
+                if ((object.isMesh || object.isLineSegments) && object.parent !== marks && isShown(object) && within(object)) box.expandByObject(object);
             });
             if (box.isEmpty()) box.setFromObject(model);
             placeGrid(box);
@@ -1637,6 +1653,447 @@ export function init(card, app = FUSION) {
         tools.querySelector('[data-fusion-fit]').addEventListener('click', () => fit());
         upButton.addEventListener('click', () => { zUp = !zUp; fit(); });
         tools.querySelectorAll('[data-fusion-scene]').forEach((b) => { b.hidden = false; });
+
+        // ---- display styles, section and overhang analysis, isolate ----
+        // The body materials are patched once, the first time any of these
+        // is used: the cut side of a section is painted in CAP, and faces a
+        // printer would need supports for are tinted.
+        const uniforms = {
+            uSection: { value: 0 }, uCap: { value: new THREE.Color(CAP) },
+            uOverhang: { value: 0 }, uOverhangCos: { value: Math.cos(THREE.MathUtils.degToRad(45)) },
+            uBedY: { value: 0 }, uBedTolerance: { value: 0.02 },
+        };
+        const patched = new WeakSet();
+        const edgesOf = (mesh) => mesh.parent ? mesh.parent.children.filter((c) => c.isLineSegments) : [];
+        let style = 'edges';
+        function prepare(mesh) {
+            const material = mesh.material;
+            if (patched.has(material)) return;
+            patched.add(material);
+            material.userData.base = { transparent: material.transparent, opacity: material.opacity, depthWrite: material.depthWrite };
+            material.onBeforeCompile = (shader) => {
+                Object.assign(shader.uniforms, uniforms);
+                shader.fragmentShader = shader.fragmentShader
+                    .replace('#include <common>', `#include <common>
+uniform float uSection; uniform vec3 uCap; uniform float uOverhang; uniform float uOverhangCos;
+uniform float uBedY; uniform float uBedTolerance;`)
+                    .replace('#include <dithering_fragment>', `#include <dithering_fragment>
+if (uOverhang > 0.5 && gl_FrontFacing) {
+    vec3 worldNormal = inverseTransformDirection(normal, viewMatrix);
+    vec3 worldPoint = (inverse(viewMatrix) * vec4(-vViewPosition, 1.0)).xyz;
+    float down = -worldNormal.y;
+    if (down > 0.996 && worldPoint.y < uBedY + uBedTolerance) gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.18, 0.45, 0.9), 0.55);
+    else if (down > uOverhangCos) gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.93, 0.2, 0.16), 0.7);
+}
+if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
+            };
+            material.customProgramCacheKey = () => 'rv-fusion-analysis';
+            material.needsUpdate = true;
+        }
+        // Puts the current style, section and isolation on every body,
+        // including bodies drawn after the style was picked.
+        function dress() {
+            for (const mesh of meshes) {
+                prepare(mesh);
+                const material = mesh.material;
+                const base = material.userData.base;
+                const xray = style === 'xray';
+                material.visible = style !== 'wireframe';
+                material.transparent = xray || base.transparent;
+                material.opacity = xray ? 0.28 : base.opacity;
+                material.depthWrite = xray ? false : base.depthWrite;
+                const planes = cut.plane ? [cut.plane] : [];
+                if (material.clippingPlanes?.length !== planes.length) {
+                    material.clippingPlanes = planes;
+                    material.needsUpdate = true;
+                }
+                for (const edge of edgesOf(mesh)) {
+                    edge.material.visible = style !== 'shaded';
+                    if (edge.material.clippingPlanes?.length !== planes.length) {
+                        edge.material.clippingPlanes = planes;
+                        edge.material.needsUpdate = true;
+                    }
+                }
+            }
+        }
+        let dressed = 0;
+        let dressing = false;
+        // A body drawn later (one loaded on request) is dressed on the next
+        // frame.
+        beforeRender.push(() => {
+            if (dressing && meshes.length !== dressed) { dress(); dressed = meshes.length; }
+        });
+        function restyle() {
+            dressing = true;
+            dress();
+            dressed = meshes.length;
+            render();
+        }
+
+        // The menus in the toolbar: one open at a time, closed by a click
+        // elsewhere or Esc.
+        const menus = [...tools.querySelectorAll('[data-fusion-menu-button]')].map((opener) => {
+            const menu = opener.nextElementSibling;
+            const set = (open) => {
+                menu.hidden = !open;
+                opener.setAttribute('aria-expanded', String(open));
+            };
+            opener.addEventListener('click', (event) => {
+                event.stopPropagation();
+                const open = menu.hidden;
+                menus.forEach((other) => other.set(false));
+                set(open);
+            });
+            return { menu, set };
+        });
+        document.addEventListener('click', (event) => {
+            if (!event.target.closest?.('.rv-fusion-menu')) menus.forEach((m) => m.set(false));
+        }, { signal: stop.signal });
+        escapes.push(() => {
+            const open = menus.find((m) => !m.menu.hidden);
+            if (!open) return false;
+            open.set(false);
+            return true;
+        });
+        function menuItem(menu, label, role, onChoose, title = '') {
+            const item = el('button', 'rv-fusion-menu-item', label);
+            item.type = 'button';
+            item.setAttribute('role', role);
+            if (title) item.title = title;
+            item.addEventListener('click', () => {
+                menus.forEach((m) => m.set(false));
+                onChoose();
+            });
+            menu.append(item);
+            return item;
+        }
+
+        // Fusion's visual styles, the ones a reviewer uses.
+        const displayMenu = tools.querySelector('[data-fusion-display-menu]');
+        const STYLES = [
+            ['edges', 'Shaded with edges', 'Faces and the edges between them, as Fusion opens a design'],
+            ['shaded', 'Shaded', 'Faces only, without edge lines'],
+            ['wireframe', 'Wireframe', 'Edges only: see every edge, including ones behind faces'],
+            ['xray', 'X-ray', 'See-through faces, to look inside a body'],
+        ];
+        const styleItems = STYLES.map(([value, label, title]) => {
+            const item = menuItem(displayMenu, label, 'menuitemradio', () => setStyle(value), title);
+            item.dataset.value = value;
+            return item;
+        });
+        function setStyle(value) {
+            style = value;
+            styleItems.forEach((item) => item.setAttribute('aria-checked', String(item.dataset.value === value)));
+            restyle();
+        }
+        styleItems.forEach((item) => item.setAttribute('aria-checked', String(item.dataset.value === style)));
+        displayMenu.append(el('span', 'rv-fusion-menu-line'));
+        menuItem(displayMenu, 'Capture image', 'menuitem', capture, 'Save what the viewer shows as a PNG picture');
+
+        // Saves the view as a PNG on a white background, named for the design.
+        function capture() {
+            render();
+            const source = renderer.domElement;
+            const out = document.createElement('canvas');
+            out.width = source.width;
+            out.height = source.height;
+            const context = out.getContext('2d');
+            context.fillStyle = '#ffffff';
+            context.fillRect(0, 0, out.width, out.height);
+            context.drawImage(source, 0, 0);
+            out.toBlob((blob) => {
+                if (!blob) return;
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(blob);
+                link.download = `${(design.name || design.rootName || 'design').replace(/[\\/:*?"<>|]+/g, '_')}.png`;
+                document.body.append(link);
+                link.click();
+                link.remove();
+                setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+            }, 'image/png');
+        }
+
+        // The box the bodies fill, in the design's own axes.
+        function designBox() {
+            const box = new THREE.Box3();
+            const toDesign = model.matrixWorld.clone().invert();
+            for (const mesh of meshes) {
+                if (!isShown(mesh) || !within(mesh)) continue;
+                if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+                box.union(mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrixWorld).applyMatrix4(toDesign));
+            }
+            return box;
+        }
+
+        // Section analysis: a plane across one of the design's axes, moved
+        // with a slider; the side past it is cut away and the cut painted.
+        const inspectMenu = tools.querySelector('[data-fusion-inspect-menu]');
+        const sectionPanel = card.querySelector('[data-fusion-section-panel]');
+        const section = { axis: 2, at: 0.5, flip: false, box: null };
+        const local = new THREE.Plane();
+        function placeCut() {
+            if (!cut.plane) return;
+            const { axis, at, flip, box } = section;
+            const min = box.min.getComponent(axis);
+            const max = box.max.getComponent(axis);
+            const position = min + (max - min) * at;
+            const normal = new THREE.Vector3().setComponent(axis, flip ? 1 : -1);
+            local.set(normal, flip ? -position : position);
+            cut.plane.copy(local).applyMatrix4(model.matrixWorld);
+            section.position = position;
+        }
+        beforeRender.push(placeCut);
+        const sectionItem = menuItem(inspectMenu, 'Section analysis', 'menuitemcheckbox', () => setSection(!cut.plane),
+            'Cut the model open along a plane (S)');
+        function setSection(on) {
+            if (on && !cut.plane) {
+                section.box = designBox();
+                if (section.box.isEmpty()) return;
+                cut.plane = new THREE.Plane();
+                renderer.localClippingEnabled = true;
+            } else if (!on) {
+                cut.plane = null;
+            }
+            uniforms.uSection.value = on ? 1 : 0;
+            sectionItem.setAttribute('aria-checked', String(on));
+            sectionPanel.hidden = !on;
+            if (on) drawSectionPanel();
+            restyle();
+        }
+        sectionItem.setAttribute('aria-checked', 'false');
+        function drawSectionPanel() {
+            const head = el('div', 'rv-fusion-dialog-head');
+            const title = el('span', 'rv-fusion-dialog-title');
+            title.append(el('span', '', 'SECTION ANALYSIS'));
+            const close = button('rv-fusion-dialog-close', '&times;', 'End the section');
+            close.addEventListener('click', () => setSection(false));
+            head.append(title, close);
+            const body = el('div', 'rv-fusion-dialog-body');
+            const axes = el('div', 'rv-fusion-segmented');
+            axes.setAttribute('role', 'group');
+            axes.setAttribute('aria-label', 'Cut across');
+            ['X', 'Y', 'Z'].forEach((name, axis) => {
+                const choice = el('button', 'rv-fusion-tool', name);
+                choice.type = 'button';
+                choice.title = `Cut across the ${name} axis`;
+                choice.setAttribute('aria-pressed', String(section.axis === axis));
+                choice.addEventListener('click', () => {
+                    section.axis = axis;
+                    section.box = designBox();
+                    drawSectionPanel();
+                    render();
+                });
+                axes.append(choice);
+            });
+            const flip = el('button', 'rv-fusion-tool', 'Flip');
+            flip.type = 'button';
+            flip.title = 'Keep the other side';
+            flip.setAttribute('aria-pressed', String(section.flip));
+            flip.addEventListener('click', () => {
+                section.flip = !section.flip;
+                flip.setAttribute('aria-pressed', String(section.flip));
+                render();
+            });
+            axes.append(flip);
+            const slider = el('input', 'rv-fusion-slider');
+            slider.type = 'range';
+            slider.min = '0';
+            slider.max = '1000';
+            slider.value = String(Math.round(section.at * 1000));
+            slider.setAttribute('aria-label', 'Where to cut');
+            const where = el('span', 'rv-fusion-param-value', '');
+            const show = () => {
+                placeCut();
+                where.textContent = `${['X', 'Y', 'Z'][section.axis]} = ${lengthText(section.position)}`;
+            };
+            slider.addEventListener('input', () => {
+                section.at = Number(slider.value) / 1000;
+                show();
+                render();
+            });
+            show();
+            const row = el('div', 'rv-fusion-param');
+            const cell = el('dd');
+            cell.append(where);
+            row.append(el('dt', '', 'Plane'), cell);
+            const list = el('dl', 'rv-fusion-params');
+            list.append(row);
+            body.append(axes, slider, list, el('p', 'rv-fusion-dialog-note',
+                'The cut faces are painted red. Measuring ignores what is cut away.'));
+            sectionPanel.replaceChildren(head, body);
+        }
+        escapes.push(() => {
+            if (!cut.plane) return false;
+            setSection(false);
+            return true;
+        });
+
+        // Overhang analysis, for 3D printing: faces pointing down more
+        // steeply than the angle (from flat, measured from the build plate)
+        // need supports. The model is printed the way up it is shown, on
+        // its lowest point; faces resting there are the bed contact.
+        const overhangPanel = card.querySelector('[data-fusion-overhang-panel]');
+        const overhang = { on: false, angle: 45, key: '', stats: null };
+        const overhangItem = menuItem(inspectMenu, 'Overhang analysis', 'menuitemcheckbox', () => setOverhang(!overhang.on),
+            'Colour the faces a 3D printer would need supports for (O)');
+        overhangItem.setAttribute('aria-checked', 'false');
+        function bedY() {
+            let lowest = Infinity;
+            for (const mesh of meshes) {
+                if (!isShown(mesh) || !within(mesh)) continue;
+                if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+                lowest = Math.min(lowest, mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrixWorld).min.y);
+            }
+            return Number.isFinite(lowest) ? lowest : 0;
+        }
+        beforeRender.push(() => { if (overhang.on) uniforms.uBedY.value = bedY(); });
+        function setOverhang(on) {
+            overhang.on = on;
+            uniforms.uOverhang.value = on ? 1 : 0;
+            overhangItem.setAttribute('aria-checked', String(on));
+            overhangPanel.hidden = !on;
+            overhang.key = '';
+            if (on) drawOverhangPanel();
+            restyle();
+        }
+        // The areas, worked out again whenever what is shown or where it
+        // sits has changed.
+        function overhangAreas() {
+            const cosine = Math.cos(THREE.MathUtils.degToRad(overhang.angle));
+            const bed = bedY();
+            const [a, b, c] = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+            const ab = new THREE.Vector3();
+            const ac = new THREE.Vector3();
+            let total = 0;
+            let support = 0;
+            let contact = 0;
+            for (const mesh of meshes) {
+                if (!isShown(mesh) || !within(mesh)) continue;
+                const position = mesh.geometry.attributes.position;
+                const index = mesh.geometry.index;
+                const count = index ? index.count : position.count;
+                for (let k = 0; k + 2 < count; k += 3) {
+                    const at = (n) => (index ? index.getX(k + n) : k + n);
+                    a.fromBufferAttribute(position, at(0)).applyMatrix4(mesh.matrixWorld);
+                    b.fromBufferAttribute(position, at(1)).applyMatrix4(mesh.matrixWorld);
+                    c.fromBufferAttribute(position, at(2)).applyMatrix4(mesh.matrixWorld);
+                    ab.subVectors(b, a);
+                    ac.subVectors(c, a);
+                    const normal = ab.cross(ac);
+                    const twice = normal.length();
+                    if (!twice) continue;
+                    const area = twice / 2;
+                    total += area;
+                    const down = -normal.y / twice;
+                    if (down > 0.996 && Math.max(a.y, b.y, c.y) < bed + uniforms.uBedTolerance.value) contact += area;
+                    else if (down > cosine) support += area;
+                }
+            }
+            return { total, support, contact };
+        }
+        function drawOverhangPanel() {
+            const stats = overhang.stats;
+            const head = el('div', 'rv-fusion-dialog-head');
+            const title = el('span', 'rv-fusion-dialog-title');
+            title.append(el('span', '', 'OVERHANG ANALYSIS'));
+            const close = button('rv-fusion-dialog-close', '&times;', 'End the analysis');
+            close.addEventListener('click', () => setOverhang(false));
+            head.append(title, close);
+            const body = el('div', 'rv-fusion-dialog-body');
+            const slider = el('input', 'rv-fusion-slider');
+            slider.type = 'range';
+            slider.min = '20';
+            slider.max = '80';
+            slider.value = String(overhang.angle);
+            slider.setAttribute('aria-label', 'Steepest overhang printed without supports');
+            slider.addEventListener('input', () => {
+                overhang.angle = Number(slider.value);
+                uniforms.uOverhangCos.value = Math.cos(THREE.MathUtils.degToRad(overhang.angle));
+                overhang.key = '';
+                render();
+            });
+            const list = el('dl', 'rv-fusion-params');
+            const row = (label, value, hint, swatch) => {
+                const item = el('div', 'rv-fusion-param');
+                if (hint) item.title = hint;
+                const cell = el('dd');
+                cell.append(el('span', 'rv-fusion-param-value', value));
+                const name = el('dt', '', label);
+                if (swatch) name.prepend(el('span', `rv-fusion-swatch is-${swatch}`));
+                item.append(name, cell);
+                list.append(item);
+            };
+            const share = (part) => (stats.total ? ` (${((part / stats.total) * 100).toFixed(1)}%)` : '');
+            row('Overhang angle', `${overhang.angle}\u00b0`, 'Faces leaning out further than this from upright need supports; most printers manage 45\u00b0');
+            if (stats) {
+                row('Needs support', `${(stats.support * 100).toFixed(0)} mm\u00b2${share(stats.support)}`, 'Down-facing area steeper than the overhang angle', 'support');
+                row('On the build plate', `${(stats.contact * 100).toFixed(0)} mm\u00b2`, 'Flat area resting on the plate at the lowest point', 'contact');
+            }
+            body.append(slider, list, el('p', 'rv-fusion-dialog-note',
+                'Printed the way up it is shown. Turn it with the up button or move the bodies to try another way up.'));
+            overhangPanel.replaceChildren(head, body);
+        }
+        afterRender.push(() => {
+            if (!overhang.on) return;
+            const key = meshes.filter((m) => isShown(m) && within(m)).map((m) => m.matrixWorld.elements.join()).join('|') + overhang.angle;
+            if (key === overhang.key) return;
+            overhang.key = key;
+            overhang.stats = overhangAreas();
+            const focused = overhangPanel.contains(document.activeElement) ? document.activeElement.className : null;
+            drawOverhangPanel();
+            if (focused) overhangPanel.querySelector(`.${focused.split(' ')[0]}`)?.focus();
+        });
+        escapes.push(() => {
+            if (!overhang.on) return false;
+            setOverhang(false);
+            return true;
+        });
+
+        // Isolate: only the selection is drawn (and can be picked) until it
+        // is switched off. The browser's light bulbs are left as they were.
+        const isolateButton = tools.querySelector('[data-fusion-isolate]');
+        const hiddenForIsolate = [];
+        beforeRender.push(() => {
+            isolateButton.hidden = !(selected || isolated);
+            if (!isolated) return;
+            model.traverse((object) => {
+                if (object.parent === picked || !object.visible || !(object.isMesh || object.isLineSegments || object.isLine)) return;
+                if (object.parent === marks || within(object)) return;
+                object.visible = false;
+                hiddenForIsolate.push(object);
+            });
+        });
+        afterRender.push(() => {
+            while (hiddenForIsolate.length) hiddenForIsolate.pop().visible = true;
+        });
+        function setIsolate(on) {
+            isolated = on ? selected : null;
+            isolateButton.setAttribute('aria-pressed', String(Boolean(isolated)));
+            isolateButton.textContent = isolated ? 'Show all' : 'Isolate';
+            isolateButton.title = isolated ? 'Show everything again (I)' : 'Show only the selection (I)';
+            if (overhang.on) overhang.key = '';
+            // Frame what is left, from where the view is now.
+            fit(camera.position.clone().sub(controls.target));
+        }
+        isolateButton.addEventListener('click', () => setIsolate(!isolated && Boolean(selected)));
+        escapes.push(() => {
+            if (!isolated) return false;
+            setIsolate(false);
+            return true;
+        });
+
+        // S, O and I, like F, while the pointer is over the viewer.
+        document.addEventListener('keydown', (event) => {
+            if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
+            if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName) || event.target.isContentEditable) return;
+            if (!hovered && !frame.contains(document.activeElement) && !frame.classList.contains('is-fullpage')) return;
+            const key = event.key.toLowerCase();
+            if (key === 's') setSection(!cut.plane);
+            else if (key === 'o') setOverhang(!overhang.on);
+            else if (key === 'i' && (selected || isolated)) setIsolate(!isolated);
+            else return;
+            event.preventDefault();
+        }, { signal: stop.signal });
 
         function resize() {
             const width = stage.clientWidth;
