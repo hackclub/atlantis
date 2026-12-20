@@ -714,9 +714,33 @@ function readBodies(segment, ids) {
             if (value >= 1 && value <= 100000) number = value;
             break;
         }
-        // The area is followed by a zero and the body's centre of mass.
-        const centre = [20, 28, 36].map((k) => view.getFloat64(end + k, true));
-        found.set(id, { number, area: view.getFloat64(end + 4, true), centre: centre.every(Number.isFinite) ? centre : null });
+        // The area is followed by a zero and the body's centre of mass, then
+        // (from 48 bytes on) its moments of volume about the component's
+        // origin, as Fusion's Properties work them out, in cm^5: Ixx, Iyy
+        // and Izz, then the products of inertia for xy, xz and yz (with
+        // their usual minus sign). Its volume comes 172 bytes after it.
+        const at = end + 4;
+        const area = view.getFloat64(at, true);
+        const centre = [16, 24, 32].map((k) => view.getFloat64(at + k, true));
+        const volume = at + 180 <= segment.length ? view.getFloat64(at + 172, true) : NaN;
+        const record = { number, area, centre: centre.every(Number.isFinite) ? centre : null };
+        if (Number.isFinite(volume) && volume > 0 && volume < 1e9 && area > 0) {
+            record.volume = volume;
+            const [ixx, iyy, izz, pxy, pxz, pyz] = [48, 56, 64, 72, 80, 88].map((k) => view.getFloat64(at + k, true));
+            const c = record.centre;
+            if (c && [ixx, iyy, izz, pxy, pxz, pyz].every(Number.isFinite) && ixx >= 0 && iyy >= 0 && izz >= 0) {
+                // About the centre of mass (parallel axes), still volume only.
+                record.inertia = {
+                    xx: ixx - volume * (c[1] * c[1] + c[2] * c[2]),
+                    yy: iyy - volume * (c[0] * c[0] + c[2] * c[2]),
+                    zz: izz - volume * (c[0] * c[0] + c[1] * c[1]),
+                    xy: -pxy - volume * c[0] * c[1],
+                    xz: -pxz - volume * c[0] * c[2],
+                    yz: -pyz - volume * c[1] * c[2],
+                };
+            }
+        }
+        found.set(id, record);
     }
     return found;
 }
@@ -777,8 +801,12 @@ function nameBodies(components, records, matrix = null) {
         unused.forEach((record, k) => { if (score(record) < (match < 0 ? Infinity : score(unused[match]))) match = k; });
         if (match < 0) continue;
         body.name = `Body${unused[match].number}`;
-        // Fusion's own surface area, exact where the mesh's is near.
+        // Fusion's own surface area, exact where the mesh's is near, and
+        // its own volume, centre of mass and moments.
         body.area = unused[match].area;
+        if (unused[match].volume) body.volume = unused[match].volume;
+        if (unused[match].centre) body.centreOfMass = unused[match].centre;
+        if (unused[match].inertia && !matrix) body.inertia = unused[match].inertia;
         unused.splice(match, 1);
     }
     // A record with no surface at all is a body some later feature used up
@@ -1166,6 +1194,7 @@ function drawHiddenBodies(component, records, breps) {
         component.bodies.push({
             name, triangles: brep.triangles, normals: brep.normals, faceStarts: brep.faceStarts,
             edges: brep.edges, edgeStarts: brep.edgeStarts, area: record.area, hidden: true, fromBrep: true,
+            volume: record.volume, centreOfMass: record.centre, inertia: record.inertia,
             faceSurfaces: brep.surfaces,
             // The design's material colour: the B-rep says nothing of looks.
             appearance: null, faceAppearances: Array.from(brep.faceStarts, () => null),

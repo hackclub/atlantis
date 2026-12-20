@@ -1362,9 +1362,11 @@ export function init(card, app = FUSION) {
             for (const { body, object } of shown) {
                 const geometry = object.children[0].geometry;
                 const solid = massOf(geometry);
-                closed = closed && solid.closed;
-                volume += solid.volume;
-                if (grams !== null) grams += solid.volume * densityOf(body);
+                // The program's own volume where the file gives one.
+                const own = body.volume ?? null;
+                closed = closed && (solid.closed || own !== null);
+                volume += own ?? solid.volume;
+                if (grams !== null) grams += (own ?? solid.volume) * densityOf(body);
                 area += body.area ?? surfaceArea(geometry);
                 geometry.computeBoundingBox();
                 box.union(geometry.boundingBox);
@@ -1372,7 +1374,9 @@ export function init(card, app = FUSION) {
             const rows = [];
             if (!one) rows.push(['Bodies', String(shown.length), 'Shown bodies (light bulb on)']);
             if (closed && grams !== null) rows.push(['Mass', `${grouped(grams, 3)} g`, 'Volume times the physical material\'s density']);
-            rows.push(['Volume', closed ? `${grouped(volume * 1000, 2)} mm\u00b3` : 'open mesh', closed ? 'From the display mesh' : 'A body here is not closed, so it has no volume to show']);
+            const exact = shown.every(({ body }) => body.volume != null);
+            rows.push(['Volume', closed ? `${grouped(volume * 1000, 2)} mm\u00b3` : 'open mesh',
+                !closed ? 'A body here is not closed, so it has no volume to show' : exact ? `${app.name}'s own volume` : 'From the display mesh']);
             rows.push(['Area', `${grouped(area * 100, 2)} mm\u00b2`, `${app.name}'s own surface area where the file names the body, else the display mesh's`]);
             const materials = [...new Set(shown.map(({ body }) => body.material).filter(Boolean))].join(', ');
             if (materials) rows.push(['Material', materials]);
@@ -1384,9 +1388,22 @@ export function init(card, app = FUSION) {
                 const size = box.getSize(new THREE.Vector3());
                 rows.push(['Size', `${[size.x, size.y, size.z].map((v) => grouped(v * 10, 1)).join(' \u00d7 ')} mm`, 'Along the design\'s X, Y and Z']);
             }
+            if (one?.body.centreOfMass) {
+                rows.push(['Centre of mass', `${one.body.centreOfMass.map((v) => grouped(v * 10, 2)).join(', ')} mm`, `${app.name}'s own, in the design's X, Y and Z`]);
+            }
+            // Moments of inertia about the centre of mass, along the design's
+            // axes, as Fusion's Properties give them (kg mm\u00b2).
+            if (one?.body.inertia && density) {
+                const kgmm2 = (v) => `${grouped(v * density * 0.1, 2)} kg mm\u00b2`;
+                const i = one.body.inertia;
+                rows.push(['Ixx', kgmm2(i.xx), 'Moment of inertia about the centre of mass, round X']);
+                rows.push(['Iyy', kgmm2(i.yy), 'Round Y']);
+                rows.push(['Izz', kgmm2(i.zz), 'Round Z']);
+            }
             if (one) rows.push(['Faces', String(one.body.faceStarts?.length || 0)]);
+            const fromMesh = [exact ? null : 'Volume', grams !== null && !exact ? 'mass' : null, 'size'].filter(Boolean);
             showSheet({ icon: one ? BODY_ICON : COMPONENT_ICON, title: 'Properties', name: one ? one.name : (design.name || design.rootName || 'Design'),
-                rows, note: `Read-only. Volume${grams !== null ? ', mass' : ''} and size come from the display mesh, so curved faces make them a little smaller than ${app.name}'s.` });
+                rows, note: `Read-only. ${fromMesh.join(', ').replace(/^./, (c) => c.toUpperCase())} ${fromMesh.length > 1 ? 'come' : 'comes'} from the display mesh${exact ? '' : `, so curved faces make ${fromMesh.length > 1 ? 'them' : 'it'} a little smaller than ${app.name}'s`}.` });
         }
         const tree = el('ul', 'rv-fusion-tree');
         const root = entry({
