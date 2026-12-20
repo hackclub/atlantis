@@ -267,7 +267,7 @@ function bodyObject(body, label) {
         // Pushed back a little so the edges drawn on its faces stay visible.
         polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
     }));
-    mesh.userData = { body: true, faceStarts: body.faceStarts, surfaces: body.faceSurfaces || null, label: `Face of ${label}` };
+    mesh.userData = { body: true, source: body, faceStarts: body.faceStarts, surfaces: body.faceSurfaces || null, label: `Face of ${label}` };
     group.add(mesh);
     if (body.edges) {
         const edges = new THREE.BufferGeometry();
@@ -2428,6 +2428,18 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         cleanups.push(() => observer.disconnect());
         resize();
         fit();
+
+        // What each face is exactly (a cylinder of this radius, ...), for
+        // measuring, worked out once the design is on screen.
+        if (design.exactFaces) {
+            const later = setTimeout(() => {
+                design.exactFaces().then((found) => {
+                    if (destroyed || !found) return;
+                    for (const mesh of meshes) mesh.userData.surfaces = mesh.userData.source?.faceSurfaces || mesh.userData.surfaces;
+                }).catch(() => { /* measuring still reads the display mesh */ });
+            }, 200);
+            cleanups.push(() => clearTimeout(later));
+        }
 
         return {
             // Lights up the named sketch, or clears the light when there's none.

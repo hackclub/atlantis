@@ -1090,7 +1090,23 @@ async function readBreps(entries, zstd) {
     const entry = [...entries.entries()].find(([name]) => /Breps\.BlobParts\/[^/]+\.smbh$/.test(name))?.[1];
     if (!entry || entry.size > 6 * 1048576) return null;
     try {
-        return readBrepBodies(await unzipEntry(entry, zstd));
+        const bytes = await unzipEntry(entry, zstd);
+        // In a worker where the browser has them, so the page doesn't
+        // stall while the faces are worked out (a second on a big design).
+        if (typeof Worker !== 'undefined') {
+            try {
+                return await new Promise((resolve, reject) => {
+                    const worker = new Worker(new URL('./fusion_brep_worker.js', import.meta.url), { type: 'module' });
+                    worker.onmessage = ({ data }) => { worker.terminate(); if (data.error) reject(new Error(data.error)); else resolve(data.bodies); };
+                    worker.onerror = (event) => { worker.terminate(); event.preventDefault?.(); reject(new Error('worker failed')); };
+                    const copy = bytes.slice();
+                    worker.postMessage(copy.buffer, [copy.buffer]);
+                });
+            } catch {
+                // A browser that can't start one reads them here.
+            }
+        }
+        return readBrepBodies(bytes);
     } catch {
         return null;
     }
@@ -1164,6 +1180,7 @@ async function readDesign(bytes, zstd) {
     const stream = entryEnding(entries, 'OGS/DefaultScene/stream_mesh_000');
     const packed = entryEnding(entries, 'OGS/DefaultScene/Fusion_mesh_000');
     const segment = entryEnding(entries, 'FusionDesignSegmentType1/BulkStream.dat');
+    let exactFaces = null;
     let components = world && stream
         ? readScene(await unzipEntry(world, zstd), await unzipEntry(stream, zstd), packed ? await unzipEntry(packed, zstd) : null)
         : null;
@@ -1193,10 +1210,23 @@ async function readDesign(bytes, zstd) {
         components.forEach((component) => { component.hidden = []; });
         const records = readBodyRecords(bulk);
         components[0].hidden = nameBodies(components, records);
-        const breps = await readBreps(entries, zstd);
-        if (breps) {
-            if (components[0].hidden.length) drawHiddenBodies(components[0], records, breps);
-            describeFaces(components[0], records, breps);
+        // The exact geometry draws hidden bodies, so it is read first when
+        // there are any. Otherwise it only tells measuring what each face
+        // is (a cylinder of this radius, ...), and the viewer asks for it
+        // once the design is on screen.
+        const root = components[0];
+        if (root.hidden.length) {
+            const breps = await readBreps(entries, zstd);
+            if (breps) {
+                drawHiddenBodies(root, records, breps);
+                describeFaces(root, records, breps);
+            }
+        } else {
+            exactFaces = async () => {
+                const breps = await readBreps(entries, zstd);
+                if (breps) describeFaces(root, records, breps);
+                return Boolean(breps);
+            };
         }
         nameSketches(components, timeline);
     }
@@ -1232,7 +1262,7 @@ async function readDesign(bytes, zstd) {
     let pictureBytes = null;
     try { pictureBytes = picture ? await unzipEntry(picture, zstd) : null; } catch { /* a nicety too */ }
     return {
-        components, timeline, hiddenBodies, material, picture: pictureBytes,
+        components, timeline, hiddenBodies, material, picture: pictureBytes, exactFaces,
         rootName: bulk ? readRootName(bulk) : null,
         upAxis: bulk ? readUpAxis(bulk) : null,
     };
