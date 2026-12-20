@@ -819,12 +819,43 @@ export function init(card, app = FUSION) {
             walk();
             // What is left floats free, carrying what hangs off it.
             for (const c of clusters.keys()) if (!placed.has(c)) { root(c); walk(); }
+            // A second joint on a cluster agrees with its own when it allows
+            // every motion the own one does: a hinge and a plane square to
+            // its axis, say, or two hinges on one line. Each joint's motions
+            // are twists (a turn about a line, or a slide), compared in the
+            // design's coordinates; a joint this can't follow doesn't count.
+            const twists = (link) => {
+                const dof = DOF[link.type];
+                if (!dof) return null;
+                const origin = new THREE.Vector3().setFromMatrixPosition(link.frame);
+                const out = [];
+                for (let k = 0; k < 3; k++) {
+                    const axis = new THREE.Vector3().setFromMatrixColumn(link.frame, k).normalize();
+                    if (dof.turn[k]) out.push([...axis.toArray(), ...new THREE.Vector3().crossVectors(origin, axis).toArray()]);
+                    if (dof.move[k]) out.push([0, 0, 0, ...axis.toArray()]);
+                }
+                return out;
+            };
+            const allows = (basis, twist) => {
+                // What is left of the twist once its parts along the basis
+                // (made orthogonal) are taken away.
+                const ortho = [];
+                for (const v of basis) {
+                    const w = v.slice();
+                    for (const u of ortho) { const d = w.reduce((s, x, i) => s + x * u[i], 0); for (let i = 0; i < 6; i++) w[i] -= d * u[i]; }
+                    const n = Math.hypot(...w);
+                    if (n > 1e-9) ortho.push(w.map((x) => x / n));
+                }
+                const r = twist.slice();
+                for (const u of ortho) { const d = r.reduce((s, x, i) => s + x * u[i], 0); for (let i = 0; i < 6; i++) r[i] -= d * u[i]; }
+                return Math.hypot(...r) <= 1e-4 * Math.max(1, Math.hypot(...twist));
+            };
             for (const cluster of clusters.values()) {
+                const own = cluster.joint ? twists(cluster.joint) : null;
                 for (const link of cluster.extra) {
-                    const own = cluster.joint;
-                    const same = own && link.type === own.type && Math.abs(new THREE.Vector3().setFromMatrixColumn(link.frame, 2)
-                        .dot(new THREE.Vector3().setFromMatrixColumn(own.frame, 2))) > 0.9999;
-                    if (!same) cluster.locked = true;
+                    const other = twists(link);
+                    if (!other) continue;
+                    if (!own || !own.every((twist) => allows(other, twist))) cluster.locked = true;
                 }
             }
             const clusterOf = (object) => {
