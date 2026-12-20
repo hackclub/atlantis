@@ -10,11 +10,14 @@
 //
 // The format is undocumented, so every read is defensive: a record that does
 // not parse is skipped, and a design with no mesh cache or no timeline says so
-// rather than failing. Pure, with no imports, so it can run outside a browser;
-// the caller passes in a Zstandard decoder (newer Fusion compresses with it).
+// rather than failing. Pure (its one import, fusion_brep.js, is too), so it
+// can run outside a browser; the caller passes in a Zstandard decoder (newer
+// Fusion compresses with it).
 
 const utf16 = new TextDecoder('utf-16le');
 const utf8 = new TextDecoder();
+
+import { readBrepBodies } from './fusion_brep.js';
 
 // ---------- zip ----------
 
@@ -1071,6 +1074,41 @@ function paintBodies(components, appearances) {
     }
 }
 
+// Draws the bodies that were hidden when the design was saved (so have no
+// display mesh) from their exact geometry, the B-rep in Breps.BlobParts,
+// whose bodies come in the order of the design's body list. A drawn body
+// must have the surface area Fusion recorded for it, within 3%, so a body
+// drawn badly is left listed as before. They start switched off, as Fusion
+// would show them.
+async function drawHiddenBodies(component, records, entries, zstd) {
+    const entry = [...entries.entries()].find(([name]) => /Breps\.BlobParts\/[^/]+\.smbh$/.test(name))?.[1];
+    if (!entry) return;
+    let breps;
+    try {
+        breps = readBrepBodies(await unzipEntry(entry, zstd));
+    } catch {
+        return;
+    }
+    const still = [];
+    for (const name of component.hidden) {
+        const at = records.findIndex((record) => `Body${record.number}` === name);
+        const record = records[at];
+        const brep = at >= 0 ? breps[at] : null;
+        const area = brep ? surfaceArea(brep.triangles) : 0;
+        if (!brep || !brep.triangles.length || Math.abs(area - record.area) > record.area * 0.03) {
+            still.push(name);
+            continue;
+        }
+        component.bodies.push({
+            name, triangles: brep.triangles, normals: brep.normals, faceStarts: brep.faceStarts,
+            edges: brep.edges, edgeStarts: brep.edgeStarts, area: record.area, hidden: true, fromBrep: true,
+            // The design's material colour: the B-rep says nothing of looks.
+            appearance: null, faceAppearances: Array.from(brep.faceStarts, () => null),
+        });
+    }
+    component.hidden = still;
+}
+
 async function readDesign(bytes, zstd) {
     const entries = listZip(bytes);
     const world = entryEnding(entries, 'OGS/DefaultScene/world');
@@ -1104,7 +1142,11 @@ async function readDesign(bytes, zstd) {
             components = kept;
         }
         components.forEach((component) => { component.hidden = []; });
-        components[0].hidden = nameBodies(components, readBodyRecords(bulk));
+        const records = readBodyRecords(bulk);
+        components[0].hidden = nameBodies(components, records);
+        if (components[0].hidden.length) {
+            await drawHiddenBodies(components[0], records, entries, zstd);
+        }
         nameSketches(components, timeline);
     }
     const hiddenBodies = components ? components.flatMap((component) => component.hidden || []) : [];
