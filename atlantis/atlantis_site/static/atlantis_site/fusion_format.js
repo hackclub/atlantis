@@ -1080,15 +1080,59 @@ function paintBodies(components, appearances) {
 // must have the surface area Fusion recorded for it, within 3%, so a body
 // drawn badly is left listed as before. They start switched off, as Fusion
 // would show them.
-async function drawHiddenBodies(component, records, entries, zstd) {
+// The bodies' exact geometry, or null. Skipped for a very big file, which
+// would hold the preview up.
+async function readBreps(entries, zstd) {
     const entry = [...entries.entries()].find(([name]) => /Breps\.BlobParts\/[^/]+\.smbh$/.test(name))?.[1];
-    if (!entry) return;
-    let breps;
+    if (!entry || entry.size > 6 * 1048576) return null;
     try {
-        breps = readBrepBodies(await unzipEntry(entry, zstd));
+        return readBrepBodies(await unzipEntry(entry, zstd));
     } catch {
-        return;
+        return null;
     }
+}
+
+// Each drawn face's exact surface (a cylinder's radius and axis, a plane,
+// ...) for measuring, matched to the B-rep's faces by where they are and
+// how big: the display mesh keeps its faces in another order.
+function describeFaces(component, records, breps) {
+    const faces = (triangles, starts) => Array.from(starts, (from, k) => {
+        const to = k + 1 < starts.length ? starts[k + 1] : triangles.length / 9;
+        let area = 0;
+        const centre = [0, 0, 0];
+        for (let t = from; t < to; t++) {
+            const i = t * 9;
+            const a = surfaceArea(triangles.subarray(i, i + 9));
+            area += a;
+            for (let c = 0; c < 3; c++) centre[c] += (a * (triangles[i + c] + triangles[i + 3 + c] + triangles[i + 6 + c])) / 3;
+        }
+        return { area, centre: centre.map((v) => v / (area || 1)) };
+    });
+    for (const body of component.bodies) {
+        const at = records.findIndex((record) => `Body${record.number}` === body.name);
+        const brep = at >= 0 ? breps[at] : null;
+        if (!brep || !brep.surfaces || !body.faceStarts) continue;
+        if (body.fromBrep) { body.faceSurfaces = brep.surfaces; continue; }
+        const drawn = faces(body.triangles, body.faceStarts);
+        const exact = faces(brep.triangles, brep.faceStarts).map((face, k) => ({ ...face, surface: brep.surfaces[k] }));
+        const taken = new Set();
+        body.faceSurfaces = drawn.map((face) => {
+            let best = -1;
+            let bestDistance = Infinity;
+            exact.forEach((candidate, k) => {
+                if (taken.has(k) || !candidate.surface) return;
+                if (Math.abs(candidate.area - face.area) > Math.max(face.area * 0.05, 1e-4)) return;
+                const distance = Math.hypot(...candidate.centre.map((v, c) => v - face.centre[c]));
+                if (distance < bestDistance) { bestDistance = distance; best = k; }
+            });
+            if (best < 0 || bestDistance > 0.05) return null;
+            taken.add(best);
+            return exact[best].surface;
+        });
+    }
+}
+
+function drawHiddenBodies(component, records, breps) {
     const still = [];
     for (const name of component.hidden) {
         const at = records.findIndex((record) => `Body${record.number}` === name);
@@ -1102,6 +1146,7 @@ async function drawHiddenBodies(component, records, entries, zstd) {
         component.bodies.push({
             name, triangles: brep.triangles, normals: brep.normals, faceStarts: brep.faceStarts,
             edges: brep.edges, edgeStarts: brep.edgeStarts, area: record.area, hidden: true, fromBrep: true,
+            faceSurfaces: brep.surfaces,
             // The design's material colour: the B-rep says nothing of looks.
             appearance: null, faceAppearances: Array.from(brep.faceStarts, () => null),
         });
@@ -1144,8 +1189,10 @@ async function readDesign(bytes, zstd) {
         components.forEach((component) => { component.hidden = []; });
         const records = readBodyRecords(bulk);
         components[0].hidden = nameBodies(components, records);
-        if (components[0].hidden.length) {
-            await drawHiddenBodies(components[0], records, entries, zstd);
+        const breps = await readBreps(entries, zstd);
+        if (breps) {
+            if (components[0].hidden.length) drawHiddenBodies(components[0], records, breps);
+            describeFaces(components[0], records, breps);
         }
         nameSketches(components, timeline);
     }

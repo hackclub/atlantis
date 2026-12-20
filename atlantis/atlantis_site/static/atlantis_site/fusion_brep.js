@@ -329,6 +329,7 @@ function surfaceOf(record) {
         const v = cross3(n, u);
         return {
             kind: 'plane',
+            describe: () => ({ kind: 'plane', point: origin, normal: n }),
             toUv: (p) => { const q = sub3(p, origin); return [dot3(q, u), dot3(q, v)]; },
             fromUv: ([a, b]) => add3(origin, add3(scale3(u, a), scale3(v, b))),
             normal: () => n,
@@ -348,6 +349,10 @@ function surfaceOf(record) {
             kind: 'cone',
             slope: cosine ? sine / cosine : 0,
             radius,
+            describe: () => (Math.abs(surface.slope) < 1e-9
+                ? { kind: 'cylinder', point: centre, axis, radius: Math.abs(surface.radius) }
+                : { kind: 'cone', point: add3(centre, scale3(axis, -surface.radius / surface.slope)), axis,
+                    angle: Math.atan(Math.abs(surface.slope)) * 180 / Math.PI }),
             toUv: (p) => { const q = sub3(p, centre); return [Math.atan2(dot3(q, b), dot3(q, a)), dot3(q, axis)]; },
             fromUv: ([angle, h]) => {
                 const r = surface.radius + surface.slope * h;
@@ -391,6 +396,7 @@ function surfaceOf(record) {
         const b = cross3(pole, a);
         return {
             kind: 'sphere',
+            describe: () => ({ kind: 'sphere', point: centre, radius }),
             toUv: (p) => {
                 const q = sub3(p, centre);
                 return [Math.atan2(dot3(q, b), dot3(q, a)), Math.asin(Math.max(-1, Math.min(1, dot3(q, pole) / radius)))];
@@ -410,6 +416,7 @@ function surfaceOf(record) {
         const b = cross3(n, a);
         return {
             kind: 'torus',
+            describe: () => ({ kind: 'torus', point: centre, axis: n, major, minor: Math.abs(minor) }),
             toUv: (p) => {
                 const q = sub3(p, centre);
                 const h = dot3(q, n);
@@ -457,6 +464,7 @@ function surfaceOf(record) {
         };
         const surface = {
             kind: 'spline',
+            describe: () => ({ kind: 'spline' }),
             toUv: (point) => {
                 let best = grid[0];
                 let bestDistance = Infinity;
@@ -1019,7 +1027,9 @@ function tessellateFace(records, face, edgeCache) {
     if (!loops.length) return null;
     const surface = surfaceRecord ? surfaceOf(surfaceRecord) : null;
     if (surface?.fit) surface.fit(loops.flat());
-    return (surface && onSurface(surface, loops)) || fromBoundary(loops);
+    const piece = (surface && onSurface(surface, loops)) || fromBoundary(loops);
+    if (piece) piece.surface = surface ? surface.describe() : null;
+    return piece;
 }
 
 // A face on a surface this can't evaluate: its boundary, triangulated in
@@ -1277,10 +1287,12 @@ export function readBrepBodies(bytes) {
         const positions = [];
         const normals = [];
         const faceStarts = [];
+        const surfaces = [];
         for (const face of faces) {
             let piece = null;
             try { piece = tessellateFace(records, records[face], edgeCache); } catch { piece = null; }
             faceStarts.push(positions.length / 9);
+            surfaces.push(piece?.surface || null);
             if (!piece) continue;
             positions.push(...piece.positions);
             normals.push(...piece.normals);
@@ -1303,7 +1315,17 @@ export function readBrepBodies(bytes) {
             }
             return out;
         };
+        // What each face lies on, placed as the body is.
+        const placed = surfaces.map((surface) => {
+            if (!surface || !move) return surface;
+            const out = { ...surface };
+            const origin = move([0, 0, 0]);
+            if (out.point) out.point = move(out.point);
+            for (const key of ['axis', 'normal']) if (out[key]) out[key] = unit3(sub3(move(out[key]), origin));
+            return out;
+        });
         bodies.push({
+            surfaces: placed,
             triangles: place(positions, false),
             normals: place(normals, true),
             faceStarts: Uint32Array.from(faceStarts),

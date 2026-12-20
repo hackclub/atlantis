@@ -267,7 +267,7 @@ function bodyObject(body, label) {
         // Pushed back a little so the edges drawn on its faces stay visible.
         polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
     }));
-    mesh.userData = { body: true, faceStarts: body.faceStarts, label: `Face of ${label}` };
+    mesh.userData = { body: true, faceStarts: body.faceStarts, surfaces: body.faceSurfaces || null, label: `Face of ${label}` };
     group.add(mesh);
     if (body.edges) {
         const edges = new THREE.BufferGeometry();
@@ -1133,7 +1133,18 @@ export function init(card, app = FUSION) {
             // Flat when every piece faces the same way, within half a degree.
             const flat = triangles.every((t) => t.getArea() < area * 1e-9 || t.getNormal(new THREE.Vector3()).dot(normal) > 0.99996);
             const segments = triangles.flatMap((t) => [[t.a, t.b], [t.b, t.c], [t.c, t.a]]);
-            return { type: flat ? 'Plane' : 'Face', area, normal: flat ? normal : null, centre, triangles, segments, label: hit.object.userData.label };
+            // The face's exact surface, where the reader found it, placed
+            // as the body is now.
+            const exact = hit.object.userData.surfaces?.[face] || null;
+            let surface = null;
+            if (exact && exact.kind !== 'spline') {
+                const turn = new THREE.Matrix3().setFromMatrix4(matrix);
+                surface = { ...exact };
+                if (exact.point) surface.point = new THREE.Vector3(...exact.point).applyMatrix4(matrix);
+                for (const key of ['axis', 'normal']) if (exact[key]) surface[key] = new THREE.Vector3(...exact[key]).applyMatrix3(turn).normalize();
+            }
+            const type = surface ? surface.kind[0].toUpperCase() + surface.kind.slice(1) : flat ? 'Plane' : 'Face';
+            return { type, area, normal: flat ? normal : null, centre, triangles, segments, surface, label: hit.object.userData.label };
         }
 
         function mark(pick) {
@@ -1167,6 +1178,11 @@ export function init(card, app = FUSION) {
 
         const areaText = (squareCentimetres) => `${(squareCentimetres * 100).toFixed(2)} mm\u00b2`;
         const describe = (pick) => {
+            const s = pick.surface;
+            if (s?.kind === 'cylinder') return `Cylinder \u2300 ${lengthText(s.radius * 2)}`;
+            if (s?.kind === 'sphere') return `Sphere \u2300 ${lengthText(s.radius * 2)}`;
+            if (s?.kind === 'cone') return `Cone ${s.angle.toFixed(1)}\u00b0`;
+            if (s?.kind === 'torus') return `Fillet R ${lengthText(s.minor)}`;
             if (pick.triangles) return `${pick.type === 'Plane' ? 'Flat face' : 'Face'} ${areaText(pick.area)}`;
             if (pick.type === 'Point') return 'Point';
             if (pick.type === 'Circle') return `Circle \u2300 ${lengthText(pick.radius * 2)}`;
@@ -1179,6 +1195,11 @@ export function init(card, app = FUSION) {
             const rows = [];
             const [one, two] = picks;
             if (!two) {
+                const s = one.surface;
+                if (s?.kind === 'cylinder' || s?.kind === 'sphere') rows.push(['Diameter', lengthText(s.radius * 2)], ['Radius', lengthText(s.radius)]);
+                if (s?.kind === 'cone') rows.push(['Half angle', `${s.angle.toFixed(2)}\u00b0`]);
+                if (s?.kind === 'torus') rows.push(['Radius', lengthText(s.minor)], ['Around', lengthText(s.major)]);
+                if (s?.axis) rows.push(['Axis', ['x', 'y', 'z'].map((axis) => s.axis[axis].toFixed(3)).join(', ')]);
                 if (one.triangles) {
                     rows.push(['Area', areaText(one.area)]);
                     if (one.normal) rows.push(['Normal', ['x', 'y', 'z'].map((axis) => one.normal[axis].toFixed(3)).join(', ')]);
@@ -1196,6 +1217,17 @@ export function init(card, app = FUSION) {
             const { gap, pair } = closestBetween(one, two);
             const delta = pair[1].clone().sub(pair[0]);
             rows.push(['Distance', lengthText(gap)]);
+            // Exact surfaces: the distance between two parallel axes, or
+            // from an axis to a plane along it.
+            const [a, b] = [one.surface, two.surface];
+            const lineGap = (p, d, q) => q.clone().sub(p).cross(d).length();
+            if (a?.axis && b?.axis && Math.abs(a.axis.dot(b.axis)) > 0.99996) {
+                rows.push(['Axis to axis', lengthText(lineGap(a.point, a.axis, b.point))]);
+            }
+            const axisPlane = (axis, plane) => (axis?.axis && plane?.kind === 'plane' && Math.abs(axis.axis.dot(plane.normal)) < 1e-4
+                ? Math.abs(axis.point.clone().sub(plane.point).dot(plane.normal)) : null);
+            const toPlane = axisPlane(a, b) ?? axisPlane(b, a);
+            if (toPlane !== null) rows.push(['Axis to plane', lengthText(toPlane)]);
             // Two parallel flat faces: how far apart their planes are.
             if (one.normal && two.normal && Math.abs(one.normal.dot(two.normal)) > 0.99996) {
                 rows.push(['Plane to Plane', lengthText(Math.abs(one.normal.dot(two.centre.clone().sub(one.centre))))]);
