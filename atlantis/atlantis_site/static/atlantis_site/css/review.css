@@ -3223,6 +3223,13 @@ html.rv-fusion-locked { overflow: hidden; }
     .root-page .rv-fusion-tools { max-width: calc(100% - 200px); }
 }
 
+/* On a phone the tools take two rows: they sit over the ViewCube, which
+   moves down below them and shrinks a little. */
+@media (max-width: 560px) {
+    .root-page .rv-fusion-tools { z-index: 4; }
+    .root-page .rv-fusion-cube { top: 76px; transform: scale(0.8); transform-origin: top right; }
+}
+
 /* ---------- Project files (a project uploaded as a .zip) ---------- */
 
 /* The archive's folders and files as a tree, in the CAD cards' colours, with
