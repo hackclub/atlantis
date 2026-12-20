@@ -789,10 +789,12 @@ def _joint(data, transforms, name_of):
 			return None
 		sides.append(path)
 	cs = entities[0].get("matedCS") or {}
+	# Onshape's examples name the axes xAxis and zAxis; its published schema
+	# names them getxAxis and getzAxis, so either is taken.
 	try:
 		origin = [float(v) for v in cs["origin"]]
-		x_axis = [float(v) for v in cs["xAxis"]]
-		z_axis = [float(v) for v in cs["zAxis"]]
+		x_axis = [float(v) for v in (cs.get("xAxis") or cs["getxAxis"])]
+		z_axis = [float(v) for v in (cs.get("zAxis") or cs["getzAxis"])]
 	except (KeyError, TypeError, ValueError):
 		return None
 	if len(origin) != 3 or len(x_axis) != 3 or len(z_axis) != 3:
