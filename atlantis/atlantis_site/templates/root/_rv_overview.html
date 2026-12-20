@@ -193,6 +193,9 @@
 {% if ship.project.solidworks_preview_url %}
     {% include "root/_rv_solidworks.html" %}
 {% endif %}
+{% if ship.project.onshape_document %}
+    {% include "root/_rv_onshape.html" %}
+{% endif %}
 {% if ship.project.zip_preview_url %}
     {% include "root/_rv_zip.html" %}
 {% endif %}

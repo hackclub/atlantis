@@ -3128,6 +3128,21 @@ html.rv-fusion-locked { overflow: hidden; }
 
 .root-page .rv-fusion-step-label[hidden] { display: none; }
 
+/* A timeline loaded on request (Onshape's feature list). */
+.root-page .rv-fusion-load-timeline {
+    margin-right: 8px;
+    padding: 4px 10px;
+    border: 1px solid var(--fu-line);
+    border-radius: 4px;
+    background: var(--fu-panel-solid);
+    color: var(--fu-ink);
+    font: inherit;
+    font-size: 12.5px;
+    cursor: pointer;
+}
+.root-page .rv-fusion-load-timeline:hover:not(:disabled) { border-color: var(--fu-pick-line); }
+.root-page .rv-fusion-load-timeline:disabled { cursor: progress; opacity: 0.7; }
+
 @media (max-width: 720px) {
     .root-page .rv-fusion-stage { height: 360px; }
     .root-page .rv-fusion-browser { width: 180px; }
@@ -3531,3 +3546,86 @@ html.rv-fusion-locked { overflow: hidden; }
 }
 .root-page .rv-fusion-status.has-picture { flex-direction: column; gap: 10px; }
 .root-page .rv-fusion-picture.is-stage { width: auto; max-width: min(100%, 420px); max-height: 70%; }
+
+/* Onshape preview: the document's Part Studios and Assemblies as tabs along
+   the bottom, as Onshape lays them out, the viewer above them, and the
+   reviewer's Onshape connection below. */
+.root-page .rv-onshape { border-top: 1px solid var(--oc-line); color: var(--fu-ink); }
+.root-page .rv-onshape-status { margin: 0; padding: 16px 12px; font-size: 13px; color: var(--fu-ink-2); }
+.root-page .rv-onshape-status[hidden],
+.root-page .rv-onshape-connect[hidden],
+.root-page .rv-onshape-preview[hidden],
+.root-page .rv-onshape-tabs[hidden],
+.root-page .rv-onshape-foot[hidden],
+.root-page .rv-onshape-foot form[hidden] { display: none; }
+.root-page .rv-onshape-connect {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 0 12px 14px;
+}
+.root-page .rv-onshape-button {
+    padding: 6px 12px;
+    border: 1px solid var(--oc-tide);
+    border-radius: 4px;
+    background: var(--oc-tide);
+    color: #fff;
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.root-page .rv-onshape-hint { font-size: 11.5px; color: var(--fu-ink-3); }
+.root-page .rv-onshape-tabs {
+    display: flex;
+    gap: 2px;
+    padding: 0 8px;
+    overflow-x: auto;
+    border-top: 1px solid var(--fu-line);
+    background: var(--fu-head);
+}
+.root-page .rv-onshape-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 220px;
+    padding: 6px 10px;
+    border: 0;
+    border-top: 2px solid transparent;
+    background: none;
+    color: var(--fu-ink-2);
+    font: inherit;
+    font-size: 12px;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.root-page .rv-onshape-tab svg { flex-shrink: 0; }
+.root-page .rv-onshape-tab-name { overflow: hidden; text-overflow: ellipsis; }
+.root-page .rv-onshape-tab:hover { background: var(--fu-hover); }
+.root-page .rv-onshape-tab.is-selected {
+    border-top-color: var(--oc-tide);
+    background: var(--fu-panel-solid);
+    color: var(--fu-ink);
+    font-weight: 600;
+}
+.root-page .rv-onshape-foot {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 6px 12px;
+    border-top: 1px solid var(--fu-line-soft);
+    font-size: 11.5px;
+    color: var(--fu-ink-3);
+}
+.root-page .rv-onshape-foot a { color: var(--oc-tide); }
+.root-page .rv-onshape-foot form { margin: 0 0 0 auto; }
+.root-page .rv-onshape-link-button {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--fu-ink-3);
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+}
