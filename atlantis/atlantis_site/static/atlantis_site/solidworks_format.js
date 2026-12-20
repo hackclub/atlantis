@@ -616,8 +616,13 @@ export async function readSolidWorksAssembly(buffer, { part = null, status = () 
     } catch {
         joints = [];
     }
+    // Which part is fixed in place isn't read from the file; SolidWorks
+    // fixes the first part put in an assembly unless told otherwise, so
+    // that one holds still and the rest move about it.
+    const grounded = joints.length && components.length > 1 ? [1] : [];
     return {
         joints,
+        grounded,
         name: name ? unescape(name) : null,
         rootName: null,
         references: [],
