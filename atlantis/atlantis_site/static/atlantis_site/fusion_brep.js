@@ -306,12 +306,86 @@ function curveOf(record) {
         const at = record.findIndex(([tag, value]) => tag === 'id' && (value === 'nubs' || value === 'nurbs'));
         if (at < 0) return null;
         const spline = readSpline(record, at);
-        return (t) => evalSpline(spline, t);
+        const curve = (t) => evalSpline(spline, t);
+        curve.spline = true;
+        return curve;
     }
     return null;
 }
 
 // ---------- surfaces ----------
+
+// How far apart grid lines go round an arc of this radius (cm) so that a
+// chord strays from it by about 0.04 mm at most: 7.5 degrees on small
+// arcs, finer on big ones, down to under 2 degrees.
+function angleStep(radius) {
+    const r = Math.abs(radius);
+    if (!(r > 0.004)) return Math.PI / 24;
+    return Math.min(Math.PI / 24, Math.max(Math.PI / 96, 2 * Math.acos(1 - 0.004 / r)));
+}
+
+// A sphere: longitude round the pole from `rawA`, latitude from the equator.
+function sphereSurface(centre, radius, rawA, rawPole) {
+    const pole = unit3(rawPole);
+    const a = unit3(sub3(rawA, scale3(pole, dot3(rawA, pole))));
+    const b = cross3(pole, a);
+    return {
+        kind: 'sphere',
+        describe: () => ({ kind: 'sphere', point: centre, radius }),
+        toUv: (p) => {
+            const q = sub3(p, centre);
+            return [Math.atan2(dot3(q, b), dot3(q, a)), Math.asin(Math.max(-1, Math.min(1, dot3(q, pole) / radius)))];
+        },
+        fromUv: ([lon, lat]) => add3(centre, scale3(add3(scale3(add3(scale3(a, Math.cos(lon)), scale3(b, Math.sin(lon))), Math.cos(lat)),
+            scale3(pole, Math.sin(lat))), radius)),
+        normal: (p) => unit3(sub3(p, centre)),
+        periodic: [true, false],
+        step: [angleStep(radius), angleStep(radius)],
+    };
+}
+
+// A vertex blend (where three fillets meet) has no surface this reads, but
+// where the fillets have one radius it is a piece of a sphere: the sphere
+// through its boundary, when one fits to within 1% of its radius.
+function sphereThrough(points) {
+    if (points.length < 8) return null;
+    const c = scale3(points.reduce((sum, p) => add3(sum, p), [0, 0, 0]), 1 / points.length);
+    // |p - c|^2 = 2 x.(p - c) + k, by least squares (in x and k).
+    const m = Array.from({ length: 4 }, () => [0, 0, 0, 0, 0]);
+    for (const p of points) {
+        const q = sub3(p, c);
+        const row = [2 * q[0], 2 * q[1], 2 * q[2], 1];
+        const rhs = dot3(q, q);
+        for (let i = 0; i < 4; i++) {
+            for (let j = 0; j < 4; j++) m[i][j] += row[i] * row[j];
+            m[i][4] += row[i] * rhs;
+        }
+    }
+    for (let i = 0; i < 4; i++) {
+        let pivot = i;
+        for (let r = i + 1; r < 4; r++) if (Math.abs(m[r][i]) > Math.abs(m[pivot][i])) pivot = r;
+        [m[i], m[pivot]] = [m[pivot], m[i]];
+        if (Math.abs(m[i][i]) < 1e-18) return null;
+        for (let r = 0; r < 4; r++) {
+            if (r === i) continue;
+            const f = m[r][i] / m[i][i];
+            for (let k = i; k < 5; k++) m[r][k] -= f * m[i][k];
+        }
+    }
+    const x = [0, 1, 2, 3].map((i) => m[i][4] / m[i][i]);
+    const centre = add3(c, [x[0], x[1], x[2]]);
+    const radius = Math.sqrt(Math.max(0, x[3] + dot3(x.slice(0, 3), x.slice(0, 3))));
+    if (!(radius > 0)) return null;
+    let worst = 0;
+    for (const p of points) worst = Math.max(worst, Math.abs(length3(sub3(p, centre)) - radius));
+    const span = Math.max(...points.map((p) => length3(sub3(p, c))));
+    if (worst > radius * 0.01 || radius > span * 20) return null;
+    // The pole across the patch, so the patch sits on the equator, away
+    // from the poles where longitude pinches.
+    const out = unit3(sub3(c, centre));
+    const pole = across(out);
+    return sphereSurface(centre, radius, out, pole);
+}
 
 // A surface record as what tessellating a face on it needs: `toUv` and
 // `fromUv` map between space and the surface's parameters, `normal` is its
@@ -365,7 +439,7 @@ function surfaceOf(record) {
                 return unit3(sub3(radial, scale3(axis, surface.slope)));
             },
             periodic: [true, false],
-            step: [Math.PI / 24, Infinity],
+            get step() { return [angleStep(Math.max(Math.abs(surface.radius), 1e-6)), Infinity]; },
             fit(points) {
                 // r = radius + slope * h, by least squares over the boundary.
                 let sh = 0; let sr = 0; let shh = 0; let shr = 0;
@@ -390,23 +464,7 @@ function surfaceOf(record) {
     }
     if (type === 'sphere-surface') {
         const [centre, rawA, rawPole] = vectors;
-        const radius = Math.abs(numbers[0]);
-        const pole = unit3(rawPole);
-        const a = unit3(sub3(rawA, scale3(pole, dot3(rawA, pole))));
-        const b = cross3(pole, a);
-        return {
-            kind: 'sphere',
-            describe: () => ({ kind: 'sphere', point: centre, radius }),
-            toUv: (p) => {
-                const q = sub3(p, centre);
-                return [Math.atan2(dot3(q, b), dot3(q, a)), Math.asin(Math.max(-1, Math.min(1, dot3(q, pole) / radius)))];
-            },
-            fromUv: ([lon, lat]) => add3(centre, scale3(add3(scale3(add3(scale3(a, Math.cos(lon)), scale3(b, Math.sin(lon))), Math.cos(lat)),
-                scale3(pole, Math.sin(lat))), radius)),
-            normal: (p) => unit3(sub3(p, centre)),
-            periodic: [true, false],
-            step: [Math.PI / 24, Math.PI / 24],
-        };
+        return sphereSurface(centre, Math.abs(numbers[0]), rawA, rawPole);
     }
     if (type === 'torus-surface') {
         const [centre, rawNormal, rawA] = vectors;
@@ -435,7 +493,7 @@ function surfaceOf(record) {
                 return unit3(sub3(q, ring));
             },
             periodic: [true, true],
-            step: [Math.PI / 24, Math.PI / 12],
+            step: [angleStep(Math.abs(major) + Math.abs(minor)), Math.min(Math.PI / 12, angleStep(minor))],
         };
     }
     if (type === 'spline-surface') {
@@ -918,7 +976,9 @@ function edgePoints(records, edge) {
     if (!fits(from, to) && fits(-startParam, -endParam)) { from = -startParam; to = -endParam; }
     else if (reversed && !fits(from, to) && fits(endParam, startParam)) { from = endParam; to = startParam; }
     if (from === to && distance3(start, end) < 1e-9) to = from + TWO_PI; // a whole circle
-    const pieces = Math.min(96, Math.max(2, Math.ceil(Math.abs(to - from) / (Math.PI / 36))));
+    // A spline's parameter is a length, not an angle: it gets a fixed
+    // number of pieces, enough for the curves blends and lofts make.
+    const pieces = curve.spline ? 24 : Math.min(96, Math.max(2, Math.ceil(Math.abs(to - from) / (Math.PI / 36))));
     const out = [start];
     for (let n = 1; n < pieces; n++) out.push(curve(from + ((to - from) * n) / pieces));
     out.push(end);
@@ -1025,7 +1085,7 @@ function tessellateFace(records, face, edgeCache) {
     const surfaceRecord = records[fp[6]];
     const loops = faceLoops(records, face, edgeCache);
     if (!loops.length) return null;
-    const surface = surfaceRecord ? surfaceOf(surfaceRecord) : null;
+    const surface = (surfaceRecord ? surfaceOf(surfaceRecord) : null) || sphereThrough(loops.flat());
     if (surface?.fit) surface.fit(loops.flat());
     const piece = (surface && onSurface(surface, loops)) || fromBoundary(loops);
     if (piece) piece.surface = surface ? surface.describe() : null;
@@ -1097,6 +1157,7 @@ function onSurface(surface, loops) {
     const around = unwrapped.filter(({ turns }) => wrapAxis >= 0 && turns[wrapAxis] !== 0);
     let outer;
     let holes;
+    let outerRing = null;
     if (around.length) {
         // The face goes all the way round (a band of a cylinder, say): its
         // domain is cut open at u0, between the loop or loops that go round,
@@ -1144,6 +1205,7 @@ function onSurface(surface, loops) {
         const areas = unwrapped.map(({ uv }) => Math.abs(signedArea(uv)));
         const outerIndex = areas.indexOf(Math.max(...areas));
         outer = unwrapped[outerIndex].uv;
+        outerRing = loops[outerIndex];
         facing = Math.sign(signedArea(outer)) || 1;
         const box = [0, 1].map((axis) => [Math.min(...outer.map((p) => p[axis])), Math.max(...outer.map((p) => p[axis]))]);
         holes = unwrapped.filter((_, k) => k !== outerIndex).map(({ uv }) => uv.map((p) => p.slice())).map((uv) => {
@@ -1218,14 +1280,48 @@ function onSurface(surface, loops) {
             for (let j = lo[1]; j <= hi[1]; j++) {
                 const piece = lo[1] === hi[1] ? column : clipBand(column, 1, cuts[1][j], cuts[1][j + 1]);
                 if (piece.length < 3) continue;
-                for (let k = 1; k + 1 < piece.length; k++) {
-                    if (Math.abs(signedArea([piece[0], piece[k], piece[k + 1]])) < 1e-14) continue;
-                    triangles.push([corner(piece[0]), corner(piece[k]), corner(piece[k + 1])]);
+                // Ear-clipped, not fanned: a fan from a corner on a run of
+                // the boundary's points (an arc along a grid line) makes
+                // slivers with no area in the parameters but some in space,
+                // which counts the strip between the arc and its chord twice.
+                const ears = piece.length === 3 ? [[0, 1, 2]] : triangulate(piece, piece.map((_, n) => n));
+                for (const [x, y, z] of ears) {
+                    const flatArea = Math.abs(signedArea([piece[x], piece[y], piece[z]]));
+                    const reach = Math.max(...[[x, y], [y, z], [z, x]].map(([m, n]) => Math.hypot(piece[m][0] - piece[n][0], piece[m][1] - piece[n][1])));
+                    if (flatArea < 1e-14 || flatArea < reach * reach * 1e-9) continue;
+                    triangles.push([corner(piece[x]), corner(piece[y]), corner(piece[z])]);
                 }
             }
         }
     }
-    return emit(triangles, normalAt);
+    const out = emit(triangles, normalAt);
+    // A spline's parameters can fold over or pinch to a point (a blend's
+    // surface often does), so the side it faces is checked in space too: the
+    // face as a whole must face the way its outer loop says (Newell's normal
+    // of the loop, which ACIS runs anticlockwise about the outward normal).
+    if (surface.kind === 'spline' && outerRing) {
+        let ring = [0, 0, 0];
+        for (let i = 0; i < outerRing.length; i++) {
+            const a = outerRing[i];
+            const b = outerRing[(i + 1) % outerRing.length];
+            ring = add3(ring, [(a[1] - b[1]) * (a[2] + b[2]), (a[2] - b[2]) * (a[0] + b[0]), (a[0] - b[0]) * (a[1] + b[1])]);
+        }
+        let facingNow = [0, 0, 0];
+        const p = out.positions;
+        for (let i = 0; i + 8 < p.length; i += 9) {
+            facingNow = add3(facingNow, cross3([p[i + 3] - p[i], p[i + 4] - p[i + 1], p[i + 5] - p[i + 2]], [p[i + 6] - p[i], p[i + 7] - p[i + 1], p[i + 8] - p[i + 2]]));
+        }
+        if (dot3(facingNow, ring) < 0) {
+            for (let i = 0; i + 8 < p.length; i += 9) {
+                for (let k = 0; k < 3; k++) {
+                    [p[i + 3 + k], p[i + 6 + k]] = [p[i + 6 + k], p[i + 3 + k]];
+                    [out.normals[i + 3 + k], out.normals[i + 6 + k]] = [out.normals[i + 6 + k], out.normals[i + 3 + k]];
+                }
+            }
+            for (let i = 0; i < out.normals.length; i++) out.normals[i] = -out.normals[i];
+        }
+    }
+    return out;
 }
 
 // ---------- bodies ----------
