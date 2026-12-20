@@ -1212,6 +1212,13 @@ export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenL
         step(object);
     }
 
+    // An assembly whose parts are all components of their own is left with
+    // nothing to show, so it isn't listed (FreeCAD lists the parts under it).
+    const placed = new Set([...movingOf.values()].map((c) => c.part));
+    for (let k = components.length - 1; k > 0; k--) {
+        const c = components[k];
+        if (placed.has(c.part) && c === componentOf.get(c.part) && !c.bodies.length && !c.sketches.length && !c.hidden.length) components.splice(k, 1);
+    }
     const { joints, grounded } = readJoints(objects, order, { components, componentFor, partOf, partMatrix, placementOf, toCm });
 
     return {
