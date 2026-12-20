@@ -1402,8 +1402,10 @@ export function init(card, app = FUSION) {
             }
             if (one) rows.push(['Faces', String(one.body.faceStarts?.length || 0)]);
             const fromMesh = [exact ? null : 'Volume', grams !== null && !exact ? 'mass' : null, 'size'].filter(Boolean);
+            // A hidden Fusion body is drawn from its exact shape, not a display mesh.
+            const source = shown.every(({ body }) => body.fromBrep) ? 'the triangles drawn from its exact shape' : 'the display mesh';
             showSheet({ icon: one ? BODY_ICON : COMPONENT_ICON, title: 'Properties', name: one ? one.name : (design.name || design.rootName || 'Design'),
-                rows, note: `Read-only. ${fromMesh.join(', ').replace(/^./, (c) => c.toUpperCase())} ${fromMesh.length > 1 ? 'come' : 'comes'} from the display mesh${exact ? '' : `, so curved faces make ${fromMesh.length > 1 ? 'them' : 'it'} a little smaller than ${app.name}'s`}.` });
+                rows, note: `Read-only. ${fromMesh.join(', ').replace(/^./, (c) => c.toUpperCase())} ${fromMesh.length > 1 ? 'come' : 'comes'} from ${source}${exact ? '' : `, so curved faces make ${fromMesh.length > 1 ? 'them' : 'it'} a little smaller than ${app.name}'s`}.` });
         }
         const tree = el('ul', 'rv-fusion-tree');
         const root = entry({
