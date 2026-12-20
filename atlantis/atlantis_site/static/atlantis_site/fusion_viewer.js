@@ -728,9 +728,172 @@ export function init(card, app = FUSION) {
         gizmo.setSpace('local');
         const pivotStart = new THREE.Matrix4();
         const selectedStart = new THREE.Matrix4();
+
+        // ---- assemblies: a part moves only as its joints allow ----
+        // design.joints (from the Onshape reader, for one) lists joints
+        // between components: a type, the two components' indexes (null for
+        // the ground) and the joint's frame in the design's coordinates.
+        // Components fastened together move as one cluster; from the
+        // grounded ones out, each other cluster hangs off the joint that
+        // reaches it first, so it moves as that joint allows and carries
+        // what hangs off it.
+        const componentGroups = [];
+        let mechanism = null;
+        const DOF = {
+            fastened: { move: [0, 0, 0], turn: [0, 0, 0], label: 'Fastened' },
+            revolute: { move: [0, 0, 0], turn: [0, 0, 1], label: 'Revolute' },
+            slider: { move: [0, 0, 1], turn: [0, 0, 0], label: 'Slider' },
+            cylindrical: { move: [0, 0, 1], turn: [0, 0, 1], label: 'Cylindrical' },
+            pinSlot: { move: [1, 0, 0], turn: [0, 0, 1], label: 'Pin slot' },
+            planar: { move: [1, 1, 0], turn: [0, 0, 1], label: 'Planar' },
+            ball: { move: [0, 0, 0], turn: [1, 1, 1], label: 'Ball' },
+        };
+        function buildMechanism() {
+            const joints = (design.joints || []).filter((joint) => joint && (joint.a !== joint.b));
+            if (!joints.length || !componentGroups.length) return null;
+            model.updateMatrixWorld(true);
+            const toModel = model.matrixWorld.clone().invert();
+            const start = new Map(componentGroups.map((g) => [g, toModel.clone().multiply(g.matrixWorld)]));
+            // Clusters: components joined by fastened joints, by union-find.
+            const parent = componentGroups.map((_, k) => k);
+            const find = (k) => (parent[k] === k ? k : (parent[k] = find(parent[k])));
+            const key = (index) => (index === null || index === undefined ? -1 : find(index));
+            for (const joint of joints) {
+                if (joint.type === 'fastened' && joint.a !== null && joint.b !== null) parent[find(joint.a)] = find(joint.b);
+            }
+            const clusters = new Map();
+            componentGroups.forEach((group, k) => {
+                if (!k) return; // the root component's own bodies stay put
+                const c = find(k);
+                if (!clusters.has(c)) clusters.set(c, { id: c, groups: [], joint: null, parent: null, children: [], locked: false, extra: [] });
+                clusters.get(c).groups.push(group);
+            });
+            const grounded = new Set((design.grounded || []).map((k) => find(k)));
+            // A joint to the ground (null) grounds its other side when fastened.
+            for (const joint of joints) {
+                if (joint.type !== 'fastened') continue;
+                if (joint.a === null && joint.b !== null) grounded.add(find(joint.b));
+                if (joint.b === null && joint.a !== null) grounded.add(find(joint.a));
+            }
+            const frameOf = (joint) => {
+                const z = new THREE.Vector3(...joint.z).normalize();
+                const x = new THREE.Vector3(...joint.x);
+                x.addScaledVector(z, -x.dot(z)).normalize();
+                const y = new THREE.Vector3().crossVectors(z, x);
+                return new THREE.Matrix4().makeBasis(x, y, z).setPosition(...joint.origin);
+            };
+            const links = joints.filter((joint) => joint.type !== 'fastened' || joint.a === null || joint.b === null)
+                .map((joint) => ({ ...joint, ka: key(joint.a), kb: key(joint.b), frame: frameOf(joint) }))
+                .filter((joint) => joint.ka !== joint.kb);
+            // Out from the ground: the first joint to reach a cluster is its
+            // own; any more joints between placed clusters must agree with it
+            // (two hinges on one axis do), or the cluster is locked.
+            const placed = new Set();
+            const queue = [];
+            const root = (c) => { placed.add(c); queue.push(c); };
+            for (const c of grounded) if (clusters.has(c)) { clusters.get(c).locked = true; root(c); }
+            for (const link of links) {
+                if (link.ka === -1 && clusters.has(link.kb) && !placed.has(link.kb)) { clusters.get(link.kb).joint = link; root(link.kb); }
+                if (link.kb === -1 && clusters.has(link.ka) && !placed.has(link.ka)) { clusters.get(link.ka).joint = link; root(link.ka); }
+            }
+            const walk = () => {
+                while (queue.length) {
+                    const c = queue.shift();
+                    for (const link of links) {
+                        const other = link.ka === c ? link.kb : link.kb === c ? link.ka : null;
+                        if (other === null || other === -1 || !clusters.has(other)) continue;
+                        const cluster = clusters.get(other);
+                        if (!placed.has(other)) {
+                            cluster.joint = link;
+                            cluster.parent = c;
+                            clusters.get(c)?.children.push(other);
+                            placed.add(other);
+                            queue.push(other);
+                        } else if (cluster.joint !== link && clusters.get(c)?.joint !== link && cluster.parent !== null
+                            && cluster.parent !== c && clusters.get(c)?.parent !== other) {
+                            cluster.extra.push(link);
+                        }
+                    }
+                }
+            };
+            walk();
+            // What is left floats free, carrying what hangs off it.
+            for (const c of clusters.keys()) if (!placed.has(c)) { root(c); walk(); }
+            for (const cluster of clusters.values()) {
+                for (const link of cluster.extra) {
+                    const own = cluster.joint;
+                    const same = own && link.type === own.type && Math.abs(new THREE.Vector3().setFromMatrixColumn(link.frame, 2)
+                        .dot(new THREE.Vector3().setFromMatrixColumn(own.frame, 2))) > 0.9999;
+                    if (!same) cluster.locked = true;
+                }
+            }
+            const clusterOf = (object) => {
+                for (let o = object; o; o = o.parent) {
+                    const k = componentGroups.indexOf(o);
+                    if (k > 0) return clusters.get(find(k));
+                }
+                return null;
+            };
+            // Where a group is now, against where it started (design space).
+            const moved = (group) => toModel.clone().multiply(group.matrixWorld).multiply(start.get(group).clone().invert());
+            return {
+                clusterOf,
+                // Everything that moves with the cluster: its groups and those
+                // of every cluster hanging off it.
+                movers(cluster) {
+                    const out = [];
+                    const visit = (c) => { out.push(...c.groups); c.children.forEach((k) => visit(clusters.get(k))); };
+                    visit(cluster);
+                    return out;
+                },
+                // The cluster's joint frame where it is now, in world space,
+                // and the motion it allows; null for no joint.
+                motion(cluster) {
+                    if (cluster.locked) return { locked: true, label: cluster.joint ? DOF[cluster.joint.type]?.label : 'Grounded' };
+                    const joint = cluster.joint;
+                    if (!joint) return null;
+                    const dof = DOF[joint.type];
+                    if (!dof) return { free: true, label: joint.label || 'Not enforced' };
+                    const parentGroup = cluster.parent !== null && cluster.parent !== undefined ? clusters.get(cluster.parent)?.groups[0] : null;
+                    model.updateMatrixWorld(true);
+                    const placedFrame = (parentGroup ? moved(parentGroup) : new THREE.Matrix4()).multiply(joint.frame);
+                    return { ...dof, name: joint.name, frame: model.matrixWorld.clone().multiply(placedFrame) };
+                },
+                count: joints.length,
+            };
+        }
+        let movers = [];
+        const moverStarts = new Map();
+        let motion = null;
+        // The gizmo shows only the handles the joint allows.
+        function fitGizmo() {
+            const mode = gizmo.getMode();
+            const allowed = motion && motion.frame ? (mode === 'rotate' ? motion.turn : motion.move) : [1, 1, 1];
+            const locked = motion?.locked;
+            gizmo.showX = !locked && Boolean(allowed[0]);
+            gizmo.showY = !locked && Boolean(allowed[1]);
+            gizmo.showZ = !locked && Boolean(allowed[2]);
+            modeButtons.forEach((b) => {
+                const own = motion && motion.frame ? (b.dataset.fusionMode === 'rotate' ? motion.turn : motion.move) : [1, 1, 1];
+                b.hidden = !selected || locked || !own.some(Boolean);
+            });
+            if (motion && motion.frame && !allowed.some(Boolean)) {
+                const other = mode === 'rotate' ? 'translate' : 'rotate';
+                const otherAllowed = other === 'rotate' ? motion.turn : motion.move;
+                if (otherAllowed.some(Boolean)) {
+                    gizmo.setMode(other);
+                    modeButtons.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.fusionMode === other)));
+                    fitGizmo();
+                }
+            }
+        }
         function placePivot() {
             pivot.position.copy(centreOfMass(selected));
             model.getWorldQuaternion(pivot.quaternion);
+            if (motion?.frame) {
+                // At the joint, lined up with it.
+                motion.frame.decompose(pivot.position, pivot.quaternion, new THREE.Vector3());
+            }
             pivot.updateMatrixWorld();
         }
 
@@ -740,16 +903,38 @@ export function init(card, app = FUSION) {
         };
         function select(object) {
             if (selected) rows.get(selected)?.classList.remove('is-selected');
+            if (mechanism === null && design.joints?.length) mechanism = buildMechanism() || false;
+            // In an assembly with joints, a part is picked up with its cluster
+            // (what is fastened to it) and moves as the cluster's joint allows.
+            const cluster = object && mechanism ? mechanism.clusterOf(object) : null;
             selected = object && isShown(object) ? object : null;
+            motion = cluster && selected ? mechanism.motion(cluster) : null;
+            movers = cluster && selected ? mechanism.movers(cluster) : selected ? [selected] : [];
             if (selected) {
                 placePivot();
-                gizmo.attach(pivot);
+                if (motion?.locked) gizmo.detach();
+                else gizmo.attach(pivot);
                 rows.get(selected)?.classList.add('is-selected');
             } else {
                 gizmo.detach();
             }
             modeButtons.forEach((b) => { b.hidden = !selected; });
+            fitGizmo();
+            showMotion();
             render();
+        }
+        // A line under the toolbar saying what the joint lets the part do.
+        const motionNote = el('p', 'rv-fusion-motion');
+        motionNote.hidden = true;
+        stage.append(motionNote);
+        function showMotion() {
+            if (!motion || !selected) { motionNote.hidden = true; return; }
+            const name = motion.name ? ` (${motion.name})` : '';
+            motionNote.textContent = motion.locked
+                ? `${motion.label === 'Grounded' ? 'Grounded' : `Held by its joints${name}`}: it can't move here.`
+                : motion.free ? `Its joint${name} isn't one this preview can follow, so it moves freely.`
+                    : `${motion.label} joint${name}: it moves only as the joint allows, and what hangs off it follows.`;
+            motionNote.hidden = false;
         }
         const changed = () => {
             if (selected && !isShown(selected)) select(null);
@@ -760,22 +945,30 @@ export function init(card, app = FUSION) {
         gizmo.addEventListener('mouseDown', () => {
             onGizmo = true;
             if (picks.length) setPicks([]);
-            if (!home.has(selected)) home.set(selected, { position: selected.position.clone(), quaternion: selected.quaternion.clone() });
             resetButton.hidden = false;
             pivot.updateMatrixWorld();
             pivotStart.copy(pivot.matrixWorld).invert();
-            selected.updateMatrixWorld();
+            moverStarts.clear();
+            for (const object of movers) {
+                if (!home.has(object)) home.set(object, { position: object.position.clone(), quaternion: object.quaternion.clone() });
+                object.updateMatrixWorld();
+                moverStarts.set(object, object.matrixWorld.clone());
+            }
             selectedStart.copy(selected.matrixWorld);
         });
         gizmo.addEventListener('objectChange', () => {
             pivot.updateMatrixWorld();
-            const matrix = pivot.matrixWorld.clone().multiply(pivotStart).multiply(selectedStart)
-                .premultiply(selected.parent.matrixWorld.clone().invert());
-            matrix.decompose(selected.position, selected.quaternion, selected.scale);
+            const delta = pivot.matrixWorld.clone().multiply(pivotStart);
+            for (const object of movers) {
+                const matrix = delta.clone().multiply(moverStarts.get(object))
+                    .premultiply(object.parent.matrixWorld.clone().invert());
+                matrix.decompose(object.position, object.quaternion, object.scale);
+            }
         });
         modeButtons.forEach((b) => b.addEventListener('click', () => {
             gizmo.setMode(b.dataset.fusionMode);
             modeButtons.forEach((other) => other.setAttribute('aria-pressed', String(other === b)));
+            fitGizmo();
         }));
         resetButton.addEventListener('click', () => {
             for (const [object, start] of home) {
@@ -1190,6 +1383,7 @@ export function init(card, app = FUSION) {
         components.forEach((component, index) => {
             const group = new THREE.Group();
             model.add(group);
+            componentGroups[index] = group;
             let parent = root.children;
             if (index) {
                 // Fusion shows each placed copy (an occurrence) of a

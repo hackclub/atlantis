@@ -229,10 +229,21 @@ function designOf(data) {
         if (!groups.has(top)) groups.set(top, { name: top, label: top, bodies: [], sketches: [], planes: [], hidden: [] });
         const name = occurrence.path.length > 1 ? occurrence.path.slice(1).join(' / ') : (part.name || top);
         const body = bodyOf(part, name, occurrence.transform);
-        if (occurrence.hidden) body.hidden = true;
+        // Hiding a part in its Part Studio doesn't hide it in an assembly.
+        body.hidden = Boolean(occurrence.hidden);
         groups.get(top).bodies.push(body);
     }
-    return { ...base, components: [{ name: null, bodies: [], sketches: [], planes: [], hidden: [] }, ...groups.values()] };
+    const components = [{ name: null, bodies: [], sketches: [], planes: [], hidden: [] }, ...groups.values()];
+    // Mates as joints between the components, frames in centimetres.
+    const indexOf = (name) => { const k = components.findIndex((c, i) => i && c.name === name); return k > 0 ? k : null; };
+    const cm = (v) => v.map((x) => x * 100);
+    const joints = (data.joints || []).map((joint) => ({
+        name: joint.name, type: joint.type, label: joint.label,
+        a: indexOf(joint.a), b: indexOf(joint.b),
+        origin: cm(joint.origin), x: joint.x, z: joint.z,
+    })).filter((joint) => joint.a !== null && joint.b !== null);
+    const grounded = (data.fixed || []).map(indexOf).filter((k) => k !== null);
+    return { ...base, components, joints, grounded };
 }
 
 export function init(card) {

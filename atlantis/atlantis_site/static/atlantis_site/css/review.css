@@ -2963,6 +2963,24 @@ html.rv-fusion-locked { overflow: hidden; }
 /* The Display and Inspect menus in the toolbar. */
 .root-page .rv-fusion-tool-menu { position: relative; display: inline-flex; }
 .root-page .rv-fusion-tools:has([aria-expanded="true"]) { z-index: 6; }
+/* What an assembly joint lets the selected part do. */
+.root-page .rv-fusion-motion {
+    position: absolute;
+    z-index: 3;
+    left: 50%;
+    bottom: 10px;
+    transform: translateX(-50%);
+    max-width: min(520px, calc(100% - 40px));
+    margin: 0;
+    padding: 5px 10px;
+    border: 1px solid var(--fu-line);
+    border-radius: 4px;
+    background: var(--fu-panel-solid);
+    color: var(--fu-ink);
+    font-size: 12px;
+    text-align: center;
+}
+.root-page .rv-fusion-motion[hidden] { display: none; }
 .root-page .rv-fusion-tool-menu[hidden] { display: none; }
 .root-page .rv-fusion-tool[aria-expanded="true"] { background: var(--fu-panel-solid); border-color: var(--fu-pick-line); }
 .root-page .rv-fusion-menu {
