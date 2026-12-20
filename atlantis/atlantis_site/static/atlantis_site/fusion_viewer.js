@@ -863,6 +863,7 @@ export function init(card, app = FUSION) {
             };
         }
         let movers = [];
+        let explodedOffset = () => null;
         const moverStarts = new Map();
         let motion = null;
         // The gizmo shows only the handles the joint allows.
@@ -950,7 +951,12 @@ export function init(card, app = FUSION) {
             pivotStart.copy(pivot.matrixWorld).invert();
             moverStarts.clear();
             for (const object of movers) {
-                if (!home.has(object)) home.set(object, { position: object.position.clone(), quaternion: object.quaternion.clone() });
+                if (!home.has(object)) {
+                    const position = object.position.clone();
+                    const offset = explodedOffset(object);
+                    if (offset) position.sub(offset);
+                    home.set(object, { position, quaternion: object.quaternion.clone() });
+                }
                 object.updateMatrixWorld();
                 moverStarts.set(object, object.matrixWorld.clone());
             }
@@ -973,6 +979,8 @@ export function init(card, app = FUSION) {
         resetButton.addEventListener('click', () => {
             for (const [object, start] of home) {
                 object.position.copy(start.position);
+                const offset = explodedOffset(object);
+                if (offset) object.position.add(offset);
                 object.quaternion.copy(start.quaternion);
             }
             home.clear();
@@ -2302,6 +2310,9 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
             });
         }
         let applied = [];
+        // Where a part would be without the exploded view, so that Reset
+        // puts parts moved while exploded back where they started.
+        explodedOffset = (part) => applied.find((entry) => entry.part === part)?.offset || null;
         function applyExplode() {
             applied.forEach(({ part, offset }) => part.position.sub(offset));
             applied = [];
