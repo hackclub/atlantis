@@ -411,8 +411,9 @@ function closestBetween(one, two) {
 
 // The unit most of the design's parameters use, for showing measurements.
 // Fusion stores lengths in centimetres.
-function designUnit(timeline) {
+function designUnit(timeline, fallback = 'mm') {
     const counts = { mm: 0, cm: 0, in: 0 };
+    if (!timeline) return fallback;
     for (const step of timeline) {
         for (const parameter of step.parameters) {
             const unit = parameter.expression.trim().match(/(mm|cm|in)$/);
@@ -617,17 +618,22 @@ export function init(card, app = FUSION) {
         // that are drawn but start switched off.
         const hiddenCount = design.hiddenBodies.length + components.reduce((total, c) => total + c.bodies.filter((b) => b.hidden).length, 0);
         const sketchCount = components.reduce((total, c) => total + c.sketches.length, 0);
-        summary.textContent = [
-            `${bodyCount} bod${bodyCount === 1 ? 'y' : 'ies'}`,
+        // A program can name its own parts and leave out sketches it doesn't draw.
+        const [one, many] = app.bodyWords || ['body', 'bodies'];
+        const summarize = () => { summary.textContent = [
+            `${bodyCount} ${bodyCount === 1 ? one : many}`,
             hiddenCount ? `${hiddenCount} hidden` : null,
-            `${sketchCount} sketch${sketchCount === 1 ? '' : 'es'}`,
-            app.history(design.timeline.length),
-            components.length > 1 ? `${components.length} components` : null,
+            app.noSketches ? null : `${sketchCount} sketch${sketchCount === 1 ? '' : 'es'}`,
+            // A timeline the app loads on request isn't counted until then.
+            design.timeline ? app.history(design.timeline.length) : null,
+            // (Onshape's root holds no parts of its own, so it isn't counted.)
+            components.length > 1 ? (app.componentWord ? `${components.length - 1} ${app.componentWord}` : `${components.length} components`) : null,
             design.references.length ? `${design.references.length} referenced designs` : null,
-        ].filter(Boolean).join(' · ');
+        ].filter(Boolean).join(' · '); };
+        summarize();
 
         const viewer = components.some((c) => c.bodies.length || c.sketches.some((s) => s.lines))
-            ? scene(design, components, designUnit(design.timeline))
+            ? scene(design, components, designUnit(design.timeline, design.unit))
             : null;
         if (!viewer) {
             status(design.components
@@ -642,7 +648,11 @@ export function init(card, app = FUSION) {
                 statusLine.classList.add('has-picture');
             }
         }
-        timeline(design.timeline, viewer);
+        if (design.timeline) {
+            timeline(design.timeline, viewer);
+        } else {
+            timelineOnRequest(design, viewer, summarize);
+        }
     }
 
     function scene(design, components, unit) {
@@ -1045,7 +1055,9 @@ export function init(card, app = FUSION) {
         // The root component holds Document Settings and Named Views, then
         // each component (the root first) its Origin, Bodies and Sketches,
         // with the other components nested under the root as occurrences.
-        const fusion = app.name === 'Fusion';
+        // Properties and the parameter list, for the programs whose readers
+        // give them (Fusion's and Onshape's).
+        const fusion = app.properties ?? app.name === 'Fusion';
         const drawn = [];
         const infoButton = (label, open) => {
             const info = button('rv-fusion-info', INFO_ICON, `Properties of ${label}`);
@@ -1057,26 +1069,34 @@ export function init(card, app = FUSION) {
         // display mesh, with the mass the design's physical material gives.
         function showProperties(one) {
             const shown = one ? [one] : drawn.filter(({ object }) => isShown(object));
-            const density = design.material?.density;
+            // Each body's own material where the program gives one (Onshape),
+            // else the design's (Fusion).
+            const densityOf = (body) => body.density || design.material?.density || null;
+            const densities = [...new Set(shown.map(({ body }) => densityOf(body)))];
+            const density = densities.length === 1 ? densities[0] : null;
+            let grams = shown.every(({ body }) => densityOf(body)) ? 0 : null;
             let volume = 0;
             let area = 0;
             let closed = true;
             const box = new THREE.Box3();
             for (const { body, object } of shown) {
                 const geometry = object.children[0].geometry;
-                const mass = massOf(geometry);
-                closed = closed && mass.closed;
-                volume += mass.volume;
+                const solid = massOf(geometry);
+                closed = closed && solid.closed;
+                volume += solid.volume;
+                if (grams !== null) grams += solid.volume * densityOf(body);
                 area += body.area ?? surfaceArea(geometry);
                 geometry.computeBoundingBox();
                 box.union(geometry.boundingBox);
             }
             const rows = [];
             if (!one) rows.push(['Bodies', String(shown.length), 'Shown bodies (light bulb on)']);
-            if (closed && density) rows.push(['Mass', `${grouped(volume * density, 3)} g`, 'Volume times the physical material\'s density']);
+            if (closed && grams !== null) rows.push(['Mass', `${grouped(grams, 3)} g`, 'Volume times the physical material\'s density']);
             rows.push(['Volume', closed ? `${grouped(volume * 1000, 2)} mm\u00b3` : 'open mesh', closed ? 'From the display mesh' : 'A body here is not closed, so it has no volume to show']);
-            rows.push(['Area', `${grouped(area * 100, 2)} mm\u00b2`, 'Fusion\'s own surface area where the file names the body']);
-            if (density) rows.push(['Density', `${density.toFixed(3)} g/cm\u00b3`, 'The design\'s physical material']);
+            rows.push(['Area', `${grouped(area * 100, 2)} mm\u00b2`, `${app.name}'s own surface area where the file names the body, else the display mesh's`]);
+            const materials = [...new Set(shown.map(({ body }) => body.material).filter(Boolean))].join(', ');
+            if (materials) rows.push(['Material', materials]);
+            if (density) rows.push(['Density', `${density.toFixed(3)} g/cm\u00b3`, 'The physical material\'s']);
             const look = one ? one.body.appearanceName : [...new Set(shown.map(({ body }) => body.appearanceName).filter(Boolean))].join(', ');
             if (look) rows.push(['Appearance', look]);
             if (!box.isEmpty()) {
@@ -1085,7 +1105,7 @@ export function init(card, app = FUSION) {
             }
             if (one) rows.push(['Faces', String(one.body.faceStarts?.length || 0)]);
             showSheet({ icon: one ? BODY_ICON : COMPONENT_ICON, title: 'Properties', name: one ? one.name : (design.name || design.rootName || 'Design'),
-                rows, note: `Read-only. Volume${density ? ', mass' : ''} and size come from the display mesh, so curved faces make them a little smaller than Fusion's.${density ? ' The density is the design\'s physical material\'s.' : ''}` });
+                rows, note: `Read-only. Volume${grams !== null ? ', mass' : ''} and size come from the display mesh, so curved faces make them a little smaller than ${app.name}'s.` });
         }
         const tree = el('ul', 'rv-fusion-tree');
         const root = entry({
@@ -1100,15 +1120,19 @@ export function init(card, app = FUSION) {
         settings.children.append(setLeaf(entry({ label: `Units: ${unit}`, icon: SETTING_ICON })).item);
         // Every parameter the design saved, as Fusion's Change Parameters
         // lists them (read-only).
-        const parameters = fusion ? design.timeline.flatMap((step) => step.parameters.map((parameter) => ({ ...parameter, step }))) : [];
-        if (parameters.length) {
+        // A timeline loaded on request adds this once it arrives.
+        const listParameters = (steps) => {
+            const parameters = fusion ? steps.flatMap((step) => step.parameters.map((parameter) => ({ ...parameter, step }))) : [];
+            if (!parameters.length) return;
             settings.children.append(setLeaf(entry({ label: 'Parameters', icon: SETTING_ICON, note: String(parameters.length),
                 onSelect: () => showSheet({ icon: SETTING_ICON, title: 'Parameters', name: `${parameters.length} saved`,
                     rows: parameters.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
                         .map((parameter) => [`${parameter.name} \u00b7 ${parameter.step.name}`, parameter.expression, roleLabel(parameter.role)]),
                     note: 'Read-only, as saved: each parameter, the feature it belongs to and its expression. Hover a row for what it sets.' }),
                 selectTitle: 'List every parameter in the design' })).item);
-        }
+        };
+        if (design.timeline) listParameters(design.timeline);
+        else timelineArrived = listParameters;
         root.children.append(settings.item);
         const views = entry({ label: 'Named Views', icon: FOLDER_ICON, open: false });
         for (const [label, direction] of [['TOP', [0, 1, 0.0001]], ['FRONT', [0, 0, 1]], ['RIGHT', [1, 0, 0]], ['HOME', [1, 0.8, 1]]]) {
@@ -1169,7 +1193,8 @@ export function init(card, app = FUSION) {
             if (component.bodies.length || hidden.length) {
                 const bodies = new THREE.Group();
                 group.add(bodies);
-                const folder = entry({ label: 'Bodies', icon: FOLDER_ICON, object: bodies, onChange: changed,
+                // Onshape calls them parts.
+                const folder = entry({ label: app.bodiesLabel || 'Bodies', icon: FOLDER_ICON, object: bodies, onChange: changed,
                     note: String(component.bodies.length + hidden.length) });
                 parent.append(folder.item);
                 const items = [
@@ -1737,6 +1762,8 @@ export function init(card, app = FUSION) {
     }
 
     let clearStep = () => {};
+    // Set by the scene when the timeline is loaded on request.
+    let timelineArrived = null;
     function hideFeature() {
         if (dialog.hidden) return false;
         dialog.hidden = true;
@@ -1744,6 +1771,37 @@ export function init(card, app = FUSION) {
         return true;
     }
     escapes.push(hideFeature);
+
+    // A timeline that costs a request (Onshape's feature list) waits for a
+    // click; then it is drawn as any other.
+    function timelineOnRequest(design, viewer, summarize) {
+        const bar = card.querySelector('[data-fusion-timeline]');
+        const label = bar.querySelector('[data-fusion-step]');
+        const load = button('rv-fusion-load-timeline', '', app.timelineButtonTitle || 'Load the timeline');
+        load.removeAttribute('aria-label');
+        load.textContent = app.timelineButton || 'Load the timeline';
+        label.replaceChildren(load);
+        label.hidden = false;
+        load.addEventListener('click', async () => {
+            load.disabled = true;
+            load.textContent = 'Loading…';
+            try {
+                const steps = await app.loadTimeline();
+                if (destroyed) return;
+                design.timeline = steps;
+                label.replaceChildren();
+                label.hidden = true;
+                summarize();
+                timelineArrived?.(steps);
+                timeline(steps, viewer);
+            } catch (error) {
+                if (destroyed) return;
+                load.disabled = false;
+                load.textContent = app.timelineButton || 'Load the timeline';
+                label.append(` Couldn't load it: ${error.body?.message || error.message}`);
+            }
+        });
+    }
 
     function timeline(steps, viewer) {
         const bar = card.querySelector('[data-fusion-timeline]');

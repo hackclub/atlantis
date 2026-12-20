@@ -98,6 +98,20 @@ LAPSE_REDIRECT_URI = os.environ.get(
 LDDB_API_BASE_URL = os.environ.get("LDDB_API_BASE_URL", "https://assay.lapse.hackclub.com/api")
 LDDB_API_KEY = os.environ.get("LDDB_API_KEY", "")
 
+# Onshape, for previewing an Onshape link on the review pages. Every call to
+# Onshape's API needs a signed-in identity, so each reviewer connects their own
+# account (OAuth2: register an app in Onshape's Developer Portal with only the
+# read scope and this site's /root/onshape/callback as its redirect URL). A
+# site-wide API key pair, if set, stands in for reviewers who haven't
+# connected. With neither, Onshape links get no preview.
+ONSHAPE_CLIENT_ID = os.environ.get("ONSHAPE_CLIENT_ID", "")
+ONSHAPE_CLIENT_SECRET = os.environ.get("ONSHAPE_CLIENT_SECRET", "")
+ONSHAPE_REDIRECT_URI = os.environ.get("ONSHAPE_REDIRECT_URI", "")
+ONSHAPE_ACCESS_KEY = os.environ.get("ONSHAPE_ACCESS_KEY", "")
+ONSHAPE_SECRET_KEY = os.environ.get("ONSHAPE_SECRET_KEY", "")
+ONSHAPE_API_BASE_URL = os.environ.get("ONSHAPE_API_BASE_URL", "https://cad.onshape.com")
+ONSHAPE_OAUTH_BASE_URL = os.environ.get("ONSHAPE_OAUTH_BASE_URL", "https://oauth.onshape.com")
+
 # Lookout (lookout.hackclub.com) — legacy. Superseded by Lapse and kept working
 # for recordings already in flight and the hours already logged from them; see
 # the legacy drawer on the project page. The token is optional now, because a

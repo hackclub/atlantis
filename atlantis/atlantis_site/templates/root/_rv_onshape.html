@@ -1,0 +1,80 @@
+{% comment %}
+An Onshape document, previewed in the viewer the CAD cards use. An Onshape
+link has no file behind it, so the page asks this site, which asks Onshape's
+API as the reviewer (their connected Onshape account, see onshape.py) for
+each tab's parts and features, and keeps what it gets per tab version so
+nobody pays for the same read twice. The document's Part Studios and
+Assemblies are tabs along the bottom, as in Onshape. Nothing is fetched until
+the card is open and on screen. Needs the import map in _stl_loader.html.
+{% endcomment %}
+{% load static %}
+<details class="rv-card rv-card-fusion rv-card-onshape" data-card="onshape" open
+         data-onshape-url="{% url 'onshape_document' ship.project.id %}">
+    <summary>
+        <span class="rv-card-title">Onshape preview</span>
+        <span class="rv-card-summary" data-onshape-summary>Loads when shown</span>
+        <span class="rv-card-key"></span>
+    </summary>
+    <div class="rv-onshape">
+        <p class="rv-onshape-status" data-onshape-status>Waiting to open the document&hellip;</p>
+        <form class="rv-onshape-connect" data-onshape-connect method="post" action="{% url 'onshape_connect' %}" hidden>
+            {% csrf_token %}
+            <input type="hidden" name="next" value="{{ request.get_full_path }}">
+            <button type="submit" class="rv-onshape-button">Connect Onshape</button>
+            <span class="rv-onshape-hint">Read-only. The preview reads the document as you, so it counts against your own Onshape API allowance.</span>
+        </form>
+        <div class="rv-onshape-preview" data-onshape-preview hidden></div>
+        <nav class="rv-onshape-tabs" data-onshape-tabs aria-label="Tabs in the Onshape document" hidden></nav>
+        <div class="rv-onshape-foot" data-onshape-foot hidden>
+            <span data-onshape-as></span>
+            <a data-onshape-link href="#" target="_blank" rel="noopener noreferrer">Open in Onshape</a>
+            <form method="post" action="{% url 'onshape_disconnect' %}" data-onshape-disconnect hidden>
+                {% csrf_token %}
+                <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                <button type="submit" class="rv-onshape-link-button">Disconnect Onshape</button>
+            </form>
+        </div>
+    </div>
+    <template data-onshape-viewer-template>
+        {% include "root/_rv_cad_viewer.html" with pane_title="Features" up_title="Which axis points up (Onshape designs are Z up)" history_label="Feature list" %}
+    </template>
+</details>
+<script>
+    (function () {
+        const card = document.currentScript.previousElementSibling;
+        const src = "{% static 'atlantis_site/onshape_viewer.js' %}";
+        let started = false;
+
+        function start() {
+            if (started || !card.open) return;
+            started = true;
+            import(src)
+                .then((viewer) => viewer.init(card))
+                .catch(() => {
+                    started = false;
+                    card.querySelector('[data-onshape-status]').textContent = "Couldn't load the viewer. Reopen this panel to try again.";
+                });
+        }
+
+        // As the other CAD cards do: once the open card comes within 200px of
+        // the window, or when a closed one is opened, after the page (and its
+        // import map) has parsed.
+        function watch() {
+            if ('IntersectionObserver' in window) {
+                const observer = new IntersectionObserver((entries) => {
+                    if (entries.some((entry) => entry.isIntersecting)) start();
+                }, { rootMargin: '200px' });
+                observer.observe(card);
+            } else {
+                start();
+            }
+            card.addEventListener('toggle', start);
+        }
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', watch);
+        } else {
+            watch();
+        }
+    })();
+</script>
