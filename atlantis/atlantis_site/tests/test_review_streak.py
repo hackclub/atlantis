@@ -37,7 +37,7 @@ class ReviewStreakTests(BaseTestCase):
 		self.ships = [make_ship(self.project) for _ in range(5)]
 
 	def _decide(self, ship, verdict="approved"):
-		data = {"feedback": "nice", "internal_notes": "", "approved": verdict}
+		data = {"feedback": "nice", "internal_notes": "reviewed", "approved": verdict}
 		if verdict == "approved":
 			data.update(t1_checklist())
 		return self.client.post(reverse("t1_decision", args=[ship.id]), data, follow=True)

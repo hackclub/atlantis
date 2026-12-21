@@ -1133,6 +1133,39 @@ def build_metrics(now):
         minutes for ship_id, minutes in submitted_minutes.items() if ship_id in pushed_ship_ids
     ))
 
+    # Hours per project, averaged over the projects that have shipped at all
+    # and over those T3 has approved (any finalized ship, the same projects the
+    # "reviews to pass T3" cards count). Both read the footage that went out in
+    # the project's ships, every ship included, the way "Hours shipped" adds it
+    # up, so the two cards are one measure over two sets of projects. The T3
+    # card also gives what those projects' Airtable records carry, the
+    # "finalized" reading of the same hours.
+    shipped_seconds_by_project = dict(
+        Timelapse.objects.filter(journal__ship__isnull=False)
+        .values_list("journal__ship__project_id")
+        .order_by()
+        .annotate(total=Sum("tracked_seconds"))
+    )
+    shipped_project_ids = set(Ship.objects.values_list("project_id", flat=True))
+    finalized_ship_projects = dict(
+        Ship.objects.filter(status=Ship.ShipStatus.FINALIZED).values_list("id", "project_id")
+    )
+    t3_approved_project_ids = set(finalized_ship_projects.values())
+
+    def avg_shipped_hours(project_ids):
+        if not project_ids:
+            return None
+        seconds = sum(shipped_seconds_by_project.get(pid) or 0 for pid in project_ids)
+        return _hours(seconds / 60 / len(project_ids))
+
+    avg_hours_t3_approved_finalized = (
+        _hours(sum(
+            minutes for ship_id, minutes in submitted_minutes.items()
+            if ship_id in finalized_ship_projects
+        ) / len(t3_approved_project_ids))
+        if t3_approved_project_ids else None
+    )
+
     queue_history, queue_forecasts = _queue_history(now, today)
 
     ships_stats = {
@@ -1147,6 +1180,11 @@ def build_metrics(now):
         "shipped_hours": _hours(shipped_minutes),
         "shipped_devlogs": shipped_journals.count(),
         "finalized_hours": finalized_hours,
+        "shipped_projects": len(shipped_project_ids),
+        "avg_hours_per_shipped_project": avg_shipped_hours(shipped_project_ids),
+        "t3_approved_projects": len(t3_approved_project_ids),
+        "avg_hours_per_t3_approved_project": avg_shipped_hours(t3_approved_project_ids),
+        "avg_finalized_hours_per_t3_approved_project": avg_hours_t3_approved_finalized,
         "last_7": ships_last_7,
         "last_30": ships_last_30,
         "today": ships_today.count(),

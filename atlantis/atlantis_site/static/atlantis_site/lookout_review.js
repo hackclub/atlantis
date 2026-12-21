@@ -623,11 +623,35 @@
             timeline.setPointerCapture(event.pointerId);
             seek(rec, timeFrom(event.clientX));
         });
+        /* Where the pointer is, as recorded time: the figure a deduction
+         * starting there is counted from. */
+        var hover = timeline.querySelector('[data-hover]');
+        function showHover(clientX) {
+            if (!hover) return;
+            var at = timeFrom(clientX);
+            hover.textContent = shortDuration(videoToTracked(at)) + ' in';
+            var video = document.createElement('span');
+            video.className = 'ta-hover-video';
+            video.textContent = formatTimecode(at);
+            hover.appendChild(video);
+            // Shifted by the same fraction it sits at, so it never overhangs
+            // either end of the bar.
+            var atPercent = percent(at, rec.videoSeconds);
+            hover.style.left = atPercent + '%';
+            hover.style.transform = 'translateX(-' + atPercent + '%)';
+            hover.hidden = false;
+        }
+
         timeline.addEventListener('pointermove', function (event) {
             if (dragging) seek(rec, timeFrom(event.clientX));
+            showHover(event.clientX);
+        });
+        timeline.addEventListener('pointerleave', function () {
+            if (hover && !dragging) hover.hidden = true;
         });
         timeline.addEventListener('pointerup', function () {
             dragging = false;
+            if (hover && !timeline.matches(':hover')) hover.hidden = true;
         });
         timeline.addEventListener('keydown', function (event) {
             var step = event.shiftKey ? 10 : 1;

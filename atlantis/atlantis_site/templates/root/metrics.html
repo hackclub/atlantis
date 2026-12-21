@@ -332,6 +332,16 @@
                 <div class="stat-label">Hours shipped</div>
                 <div class="stat-sub">{{ ships.shipped_devlogs|default:0 }} lapse{{ ships.shipped_devlogs|pluralize }} &middot; {{ ships.finalized_hours|default:0 }}h finalized</div>
             </div>
+            <div class="stat-card accent">
+                <div class="stat-value">{% if ships.avg_hours_per_shipped_project is not None %}{{ ships.avg_hours_per_shipped_project }}h{% else %}&mdash;{% endif %}</div>
+                <div class="stat-label">Avg hours per shipped project</div>
+                <div class="stat-sub">across {{ ships.shipped_projects|default:0 }} project{{ ships.shipped_projects|pluralize }} with a ship</div>
+            </div>
+            <div class="stat-card good">
+                <div class="stat-value">{% if ships.avg_hours_per_t3_approved_project is not None %}{{ ships.avg_hours_per_t3_approved_project }}h{% else %}&mdash;{% endif %}</div>
+                <div class="stat-label">Avg hours per T3-approved project</div>
+                <div class="stat-sub">across {{ ships.t3_approved_projects|default:0 }} project{{ ships.t3_approved_projects|pluralize }}{% if ships.avg_finalized_hours_per_t3_approved_project is not None %} &middot; {{ ships.avg_finalized_hours_per_t3_approved_project }}h finalized each{% endif %}</div>
+            </div>
             <div class="stat-card good">
                 <div class="stat-value">{{ ships.airtable_hours|default:0 }}h</div>
                 <div class="stat-label">Hours pushed to Airtable</div>

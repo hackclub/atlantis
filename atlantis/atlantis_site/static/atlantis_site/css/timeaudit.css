@@ -457,6 +457,30 @@
     z-index: 2;
 }
 
+/* "12m in" above the point under the pointer. */
+.root-page .ta-hover {
+    position: absolute;
+    bottom: calc(100% + 6px);
+    padding: 3px 7px;
+    border-radius: 4px;
+    background: var(--oc-ink);
+    color: var(--oc-surface);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    pointer-events: none;
+    z-index: 3;
+}
+
+.root-page .ta-hover[hidden] {
+    display: none;
+}
+
+.root-page .ta-hover-video {
+    opacity: 0.65;
+    margin-left: 5px;
+}
+
 .root-page .ta-legend {
     display: flex;
     gap: 12px;

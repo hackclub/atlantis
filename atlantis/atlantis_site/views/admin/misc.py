@@ -1,10 +1,14 @@
+from datetime import datetime, time, timedelta
+
 from django.shortcuts import render
-from django.db.models import Q
+from django.db.models import Count, Q
 from django.core.paginator import Paginator
+from django.utils.dateparse import parse_date
 
 from django.contrib.auth.models import User
 
-from ...models import AuditLog, Project, Ship, TimelapseReview
+from ... import weeks
+from ...models import AuditLog, Project, Ship, T1, T2, TimelapseReview
 from ..helpers import check_perms, display_name, format_minutes, staff_member_required
 
 # What a reviewer lead audits: the decisions reviewers make and what is said
@@ -207,4 +211,104 @@ def payout_gaps(request):
         "underpaid": underpaid,
         "underpaid_total": sum(row.short for row in underpaid),
         "unchecked": unchecked,
+    })
+
+
+# The grants that put someone on the T1 or T2 desk, so they can be picked on
+# the review counts page before they have written anything.
+REVIEW_COUNT_PERMS = ["t1_review", "t2_review", "baller"]
+
+
+def _review_count_candidates():
+    """Everyone who can write T1 or T2 reviews, or has written one."""
+    return (
+        User.objects.filter(
+            Q(user_permissions__codename__in=REVIEW_COUNT_PERMS)
+            | Q(groups__permissions__codename__in=REVIEW_COUNT_PERMS)
+            | Q(t1_reviews__isnull=False)
+            | Q(t2_reviews__isnull=False)
+        )
+        .distinct()
+        .select_related("hackclub_profile")
+    )
+
+
+def _parse_day(raw):
+    try:
+        return parse_date(raw)
+    except ValueError:
+        return None
+
+
+def _counts_by_reviewer(model, reviewer_ids, since, until):
+    return dict(
+        model.objects.filter(reviewer_id__in=reviewer_ids, reviewed_at__gte=since, reviewed_at__lt=until)
+        .values("reviewer_id")
+        .annotate(n=Count("id"))
+        .values_list("reviewer_id", "n")
+    )
+
+
+@staff_member_required
+@check_perms(["atlantis_site.organizer"])
+def review_counts(request):
+    """How many T1 and T2 reviews the chosen reviewers did between two dates.
+
+    `?reviewer=` (repeated) is a user ID; `?start=` and `?end=` are
+    YYYY-MM-DD days in the program's timezone, the one the weeks and the
+    reviewer boards are cut in, and both days count in full. A rolled-back
+    review is deleted, so it never counts.
+    """
+    raw_ids = request.GET.getlist("reviewer")
+    chosen_ids = {int(r) for r in raw_ids if r.isdigit()}
+    start_raw = request.GET.get("start", "").strip()
+    end_raw = request.GET.get("end", "").strip()
+
+    candidates = sorted(_review_count_candidates(), key=lambda u: display_name(u).lower())
+    for user in candidates:
+        user.name = display_name(user)
+        user.chosen = user.pk in chosen_ids
+
+    error = None
+    rows = None
+    totals = None
+    if raw_ids or start_raw or end_raw:
+        start, end = _parse_day(start_raw), _parse_day(end_raw)
+        if not chosen_ids:
+            error = "Pick at least one reviewer."
+        elif start is None or end is None:
+            error = "Give a start and an end date as YYYY-MM-DD."
+        elif start > end:
+            error = "The start date is after the end date."
+        else:
+            zone = weeks.zone()
+            since = datetime.combine(start, time.min, tzinfo=zone)
+            # Midnight after the end day, so all of the end day counts.
+            until = datetime.combine(end + timedelta(days=1), time.min, tzinfo=zone)
+            t1 = _counts_by_reviewer(T1, chosen_ids, since, until)
+            t2 = _counts_by_reviewer(T2, chosen_ids, since, until)
+            rows = [
+                {
+                    "reviewer": user,
+                    "t1": t1.get(user.pk, 0),
+                    "t2": t2.get(user.pk, 0),
+                    "total": t1.get(user.pk, 0) + t2.get(user.pk, 0),
+                }
+                for user in candidates
+                if user.chosen
+            ]
+            totals = {
+                "t1": sum(r["t1"] for r in rows),
+                "t2": sum(r["t2"] for r in rows),
+                "total": sum(r["total"] for r in rows),
+            }
+
+    return render(request, "root/review_counts.html", {
+        "candidates": candidates,
+        "start": start_raw,
+        "end": end_raw,
+        "error": error,
+        "rows": rows,
+        "totals": totals,
+        "zone_name": weeks.zone().key,
     })

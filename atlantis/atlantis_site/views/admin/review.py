@@ -369,7 +369,7 @@ def can_roll_back(user):
 @staff_member_required
 @check_perms(T1_VIEW_PERMS)
 def review_dash(request):
-    ships = decorate_rows("t1", QUEUES["t1"].pending())
+    ships = decorate_rows("t1", QUEUES["t1"].pending(request.user))
     context = dash_context(request, "t1", ships)
     ships, filters = filter_rows(request, "t1", ships)
     context.update(filters, pending_count=len(ships))
@@ -469,6 +469,11 @@ def t1_decision(request, ship_id):
     # Asking for changes is only useful if the shipper is told which ones.
     if changes_requested and not feedback:
         messages.error(request, "Say what needs changing in the feedback before requesting changes.")
+        return redirect("review_project", ship_id=ship_id)
+
+    # An approval speaks for itself; any other verdict needs a reason on file.
+    if not approved and not internal_notes:
+        messages.error(request, "Write internal notes before rejecting or requesting changes.")
         return redirect("review_project", ship_id=ship_id)
 
     with transaction.atomic():
@@ -670,7 +675,7 @@ def t2_rollback_block(t2):
 @staff_member_required
 @check_perms(T2_VIEW_PERMS)
 def ysws_review_dash(request):
-    ships = decorate_rows("t2", QUEUES["t2"].pending())
+    ships = decorate_rows("t2", QUEUES["t2"].pending(request.user))
     context = dash_context(request, "t2", ships)
     ships, filters = filter_rows(request, "t2", ships)
     context.update(filters, pending_count=len(ships))
@@ -1036,6 +1041,7 @@ def fraud_review_project(request, ship_id):
         # there, and the approval sends their version.
         "generated_justification": build_generated_justification(ship),
         "justification_max": T3_JUSTIFICATION_MAX_LENGTH,
+        "feedback_max": REVIEW_FEEDBACK_MAX_LENGTH,
         "airtable_submission": AirtableSubmission.objects.filter(ship=ship).first(),
         "owner": owner,
         "subject": subject,
@@ -1058,11 +1064,22 @@ def t3_decision(request, ship_id):
     reviewer = request.user
     decision = request.POST.get("decision", "").strip()
     internal_notes = request.POST.get("internal_notes", "").strip()
+    # The note to the shipper. Only a return sends it; an approval drops it.
+    feedback = request.POST.get("feedback", "").replace("\r\n", "\n").strip()
     # Textareas post CRLF; the generated text, and Airtable, use LF.
     justification = request.POST.get("justification", "").replace("\r\n", "\n").strip()
 
     if len(justification) > T3_JUSTIFICATION_MAX_LENGTH:
         messages.error(request, f"Justification too long (max {T3_JUSTIFICATION_MAX_LENGTH} char)")
+        return redirect("fraud_review_project", ship_id=ship_id)
+
+    if len(feedback) > REVIEW_FEEDBACK_MAX_LENGTH:
+        messages.error(request, f"Note to the shipper too long (max {REVIEW_FEEDBACK_MAX_LENGTH} char)")
+        return redirect("fraud_review_project", ship_id=ship_id)
+
+    # An approval speaks for itself; a return needs a reason on file.
+    if decision in (T3.Decision.RETURN_T1, T3.Decision.RETURN_T2) and not internal_notes:
+        messages.error(request, "Write internal notes before returning this ship.")
         return redirect("fraud_review_project", ship_id=ship_id)
 
     payout_time_raw = request.POST.get("payout_time", "0").strip()
@@ -1193,6 +1210,8 @@ def t3_decision(request, ship_id):
             payout_layers=payout_layers,
             # Only an approval sends anything, so a return keeps none.
             justification=justification if decision == T3.Decision.APPROVE else "",
+            # And the other way round: the note goes out with a return only.
+            feedback=feedback if decision != T3.Decision.APPROVE else "",
             airtable_screenshot=airtable_screenshot,
         )
 
@@ -1215,7 +1234,15 @@ def t3_decision(request, ship_id):
 
     owner_profile = getattr(ship.project.owner, "hackclub_profile", None)
     owner_slack_id = owner_profile.slack_id if owner_profile else ""
-    run_in_background(send_slack_dm, f"Your project <https://atlantis.hackclub.com/projects/{ship.project.id}|{ship.project.title}> has been finalized and you've received {payout_layers} pearls for it!", owner_slack_id) if decision == T3.Decision.APPROVE else run_in_background(send_slack_dm, f"Your project <https://atlantis.hackclub.com/projects/{ship.project.id}|{ship.project.title}> has been {message}!", owner_slack_id)
+    project_ref = f"<https://atlantis.hackclub.com/projects/{ship.project.id}|{ship.project.title}>"
+    if decision == T3.Decision.APPROVE:
+        dm = f"Your project {project_ref} has been finalized and you've received {payout_layers} pearls for it!"
+    else:
+        dm = f"Your project {project_ref} has been {message}!"
+        # Last, because feedback_line's blockquote runs to the end of the message.
+        if t3.feedback:
+            dm += f" {feedback_line(t3.feedback)}"
+    run_in_background(send_slack_dm, dm, owner_slack_id)
 
     record_audit(request, "t3_decision", target=f"Ship #{ship.id} ({ship.project.title})", metadata={
         "ship_id": ship.id,

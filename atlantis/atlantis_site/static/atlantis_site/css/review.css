@@ -2672,6 +2672,680 @@
     margin: 0;
 }
 
+/* ---------- Fusion preview ---------- */
+
+/* Laid out like Fusion itself: the canvas on a soft backdrop with the browser
+   floating over its top left, and the timeline as a bar of feature icons
+   along the bottom. The theme follows the browser's colour scheme: light
+   uses Fusion's own greys, dark the admin's colours. */
+.root-page .rv-card-fusion {
+    --fu-backdrop: linear-gradient(#fbfcfd, #d3dae2);
+    --fu-panel: rgba(255, 255, 255, 0.94);
+    --fu-panel-solid: #ffffff;
+    --fu-head: #eef1f4;
+    --fu-bar: #e9ecef;
+    --fu-line: #c3cad2;
+    --fu-line-soft: #dde2e7;
+    --fu-ink: #2b3138;
+    --fu-ink-2: #4b545e;
+    --fu-ink-3: #8a929b;
+    --fu-hover: #e3eefa;
+    --fu-pick: #d4e6f9;
+    --fu-pick-line: #6aa5e0;
+    --fu-warn: #8a5a00;
+    --fu-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+}
+
+@media (prefers-color-scheme: dark) {
+    .root-page .rv-card-fusion {
+        --fu-backdrop: linear-gradient(#24364a, #0b1724);
+        --fu-panel: rgba(17, 31, 48, 0.94);
+        --fu-panel-solid: var(--oc-surface);
+        --fu-head: var(--oc-surface-2);
+        --fu-bar: var(--oc-surface);
+        --fu-line: var(--oc-line-2);
+        --fu-line-soft: var(--oc-line);
+        --fu-ink: var(--oc-ink);
+        --fu-ink-2: var(--oc-ink-2);
+        --fu-ink-3: var(--oc-ink-3);
+        --fu-hover: var(--oc-surface-2);
+        --fu-pick: var(--oc-tide-soft);
+        --fu-pick-line: var(--oc-tide);
+        --fu-warn: var(--oc-warn);
+        --fu-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+    }
+}
+
+.root-page .rv-fusion {
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--oc-line);
+    color: var(--fu-ink);
+}
+
+/* Full page: the viewer covers the window until Esc or the button. */
+.root-page .rv-fusion.is-fullpage {
+    position: fixed;
+    z-index: 1000;
+    inset: 0;
+    border-top: 0;
+    background: var(--fu-bar);
+}
+
+.root-page .rv-fusion.is-fullpage .rv-fusion-stage { flex: 1; height: auto; }
+.root-page .rv-fusion.is-fullpage .rv-fusion-browser-body { max-height: calc(100vh - 160px); }
+html.rv-fusion-locked { overflow: hidden; }
+
+.root-page .rv-fusion-stage {
+    position: relative;
+    height: 440px;
+    min-width: 0;
+    overflow: hidden;
+    background: var(--fu-backdrop);
+}
+
+.root-page .rv-fusion-stage canvas {
+    display: block;
+    cursor: grab;
+}
+
+.root-page .rv-fusion-browser {
+    position: absolute;
+    z-index: 2;
+    top: 8px;
+    left: 8px;
+    width: 230px;
+    max-height: calc(100% - 16px);
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--fu-line);
+    border-radius: 4px;
+    background: var(--fu-panel);
+    box-shadow: var(--fu-shadow);
+    color: var(--fu-ink);
+    font-size: 12px;
+}
+
+.root-page .rv-fusion-browser > details {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+}
+
+.root-page .rv-fusion-pane-title {
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--fu-line-soft);
+    background: var(--fu-head);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--fu-ink-2);
+    cursor: pointer;
+    list-style: none;
+}
+
+.root-page .rv-fusion-pane-title::-webkit-details-marker { display: none; }
+.root-page .rv-fusion-pane-title::before { content: "\25BE  "; }
+.root-page .rv-fusion-browser > details:not([open]) .rv-fusion-pane-title::before { content: "\25B8  "; }
+.root-page .rv-fusion-browser > details:not([open]) .rv-fusion-pane-title { border-bottom: 0; }
+
+.root-page .rv-fusion-browser-body {
+    overflow-y: auto;
+    max-height: 380px;
+    padding: 3px 0;
+}
+
+.root-page .rv-fusion-tree,
+.root-page .rv-fusion-children {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.root-page .rv-fusion-children { padding-left: 14px; display: none; }
+.root-page .rv-fusion-node.is-open > .rv-fusion-children { display: block; }
+
+.root-page .rv-fusion-row {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    height: 22px;
+    padding: 0 6px 0 2px;
+    white-space: nowrap;
+}
+
+.root-page .rv-fusion-row:hover { background: var(--fu-hover); }
+.root-page .rv-fusion-row.is-selected { background: var(--fu-pick); box-shadow: inset 2px 0 var(--fu-pick-line); }
+
+.root-page .rv-fusion-row button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--fu-ink-3);
+    cursor: pointer;
+}
+
+.root-page .rv-fusion-row button:focus-visible {
+    outline: 2px solid var(--oc-tide);
+    outline-offset: 1px;
+}
+
+.root-page .rv-fusion-caret svg { transition: transform 120ms ease; }
+.root-page .rv-fusion-node.is-open > .rv-fusion-row .rv-fusion-caret svg { transform: rotate(90deg); }
+.root-page .rv-fusion-node.is-leaf > .rv-fusion-row .rv-fusion-caret { visibility: hidden; }
+
+/* The light bulb: lit yellow when shown, a grey outline when hidden. */
+.root-page .rv-fusion-bulb .bulb-glass { fill: #ffd84a; stroke: #a7861a; stroke-width: 0.9; }
+.root-page .rv-fusion-bulb[aria-pressed="false"] .bulb-glass { fill: none; stroke: var(--fu-ink-3); }
+.root-page .rv-fusion-bulb[disabled] { cursor: default; opacity: 0.7; }
+.root-page .rv-fusion-bulb-gap { width: 16px; flex-shrink: 0; }
+
+.root-page .rv-fusion-icon { display: inline-flex; flex-shrink: 0; }
+
+.root-page .rv-fusion-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.root-page .rv-fusion-name.is-selectable { cursor: pointer; }
+.root-page .rv-fusion-node.is-off > .rv-fusion-row .rv-fusion-name { color: var(--fu-ink-3); }
+.root-page .rv-fusion-node.is-unavailable > .rv-fusion-row { cursor: help; }
+.root-page .rv-fusion-node.is-unavailable > .rv-fusion-row .rv-fusion-name { font-style: italic; }
+.root-page .rv-fusion-node.is-unavailable > .rv-fusion-row .rv-fusion-count { font-size: 10.5px; white-space: nowrap; }
+
+.root-page .rv-fusion-count {
+    font-size: 11px;
+    color: var(--fu-ink-3);
+}
+
+.root-page .rv-fusion-note {
+    margin: 4px 8px;
+    font-size: 11px;
+    color: var(--fu-ink-3);
+}
+
+.root-page .rv-fusion-status {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0;
+    padding: 20px 20px 20px 250px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--fu-ink-2);
+}
+
+.root-page .rv-fusion-status[hidden],
+.root-page .rv-fusion-dialog[hidden],
+.root-page .rv-fusion-tool[hidden] { display: none; }
+
+.root-page .rv-fusion-tools {
+    position: absolute;
+    z-index: 3;
+    top: 8px;
+    right: 8px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 4px;
+    max-width: calc(100% - 260px);
+}
+
+/* Fusion's ViewCube, with its home button at the top left. */
+.root-page .rv-fusion-cube {
+    position: absolute;
+    z-index: 3;
+    top: 40px;
+    right: 4px;
+    width: 128px;
+    height: 128px;
+}
+
+.root-page .rv-fusion-cube canvas {
+    position: absolute;
+    top: 12px;
+    left: 12px;
+}
+
+.root-page .rv-fusion-stage .rv-fusion-cube canvas { cursor: pointer; }
+
+/* The home button and the four turn arrows sit around the cube. */
+.root-page .rv-fusion-cube-home,
+.root-page .rv-fusion-cube-turn {
+    position: absolute;
+    display: inline-flex;
+    width: 18px;
+    height: 18px;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: 0;
+    border-radius: 3px;
+    background: none;
+    color: var(--fu-ink-3);
+    cursor: pointer;
+}
+
+.root-page .rv-fusion-cube-home { top: 0; left: 0; width: 22px; height: 22px; color: var(--fu-ink-2); }
+.root-page .rv-fusion-cube-turn svg { width: 11px; height: 11px; }
+.root-page .rv-fusion-cube-turn.is-up { top: 0; left: 55px; }
+.root-page .rv-fusion-cube-turn.is-down { bottom: 0; left: 55px; transform: rotate(180deg); }
+.root-page .rv-fusion-cube-turn.is-left { top: 55px; left: 0; transform: rotate(-90deg); }
+.root-page .rv-fusion-cube-turn.is-right { top: 55px; right: 0; transform: rotate(90deg); }
+.root-page .rv-fusion-cube-home:hover,
+.root-page .rv-fusion-cube-turn:hover { background: var(--fu-hover); color: var(--fu-pick-line); }
+
+.root-page .rv-fusion-tool {
+    padding: 3px 9px;
+    border: 1px solid var(--fu-line);
+    border-radius: 4px;
+    background: var(--fu-panel);
+    color: var(--fu-ink);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.root-page .rv-fusion-tool:hover { background: var(--fu-panel-solid); border-color: var(--fu-pick-line); }
+.root-page .rv-fusion-tool[aria-pressed="true"] { background: var(--fu-pick); border-color: var(--fu-pick-line); }
+
+/* The Display and Inspect menus in the toolbar. */
+.root-page .rv-fusion-tool-menu { position: relative; display: inline-flex; }
+.root-page .rv-fusion-tools:has([aria-expanded="true"]) { z-index: 6; }
+/* What an assembly joint lets the selected part do. */
+.root-page .rv-fusion-motion {
+    position: absolute;
+    z-index: 3;
+    left: 50%;
+    bottom: 10px;
+    transform: translateX(-50%);
+    max-width: min(520px, calc(100% - 40px));
+    margin: 0;
+    padding: 5px 10px;
+    border: 1px solid var(--fu-line);
+    border-radius: 4px;
+    background: var(--fu-panel-solid);
+    color: var(--fu-ink);
+    font-size: 12px;
+    text-align: center;
+}
+.root-page .rv-fusion-motion[hidden] { display: none; }
+.root-page .rv-fusion-tool-menu[hidden] { display: none; }
+.root-page .rv-fusion-tool[aria-expanded="true"] { background: var(--fu-panel-solid); border-color: var(--fu-pick-line); }
+.root-page .rv-fusion-menu {
+    position: absolute;
+    z-index: 5;
+    top: calc(100% + 4px);
+    right: 0;
+    display: flex;
+    flex-direction: column;
+    min-width: 190px;
+    padding: 4px 0;
+    border: 1px solid var(--fu-line);
+    border-radius: 4px;
+    background: var(--fu-panel-solid);
+    box-shadow: 0 6px 18px rgba(20, 28, 38, 0.18);
+}
+.root-page .rv-fusion-menu[hidden] { display: none; }
+.root-page .rv-fusion-menu-item {
+    padding: 5px 12px 5px 28px;
+    border: 0;
+    background: none;
+    color: var(--fu-ink);
+    font: inherit;
+    font-size: 12.5px;
+    text-align: left;
+    cursor: pointer;
+    position: relative;
+}
+.root-page .rv-fusion-menu-item:hover,
+.root-page .rv-fusion-menu-item:focus-visible { background: var(--fu-pick); outline: none; }
+.root-page .rv-fusion-menu-item[aria-checked="true"]::before {
+    content: "\2713";
+    position: absolute;
+    left: 10px;
+}
+.root-page .rv-fusion-menu-line { height: 1px; margin: 4px 0; background: var(--fu-line); }
+
+/* Section and overhang analysis panels. */
+.root-page .rv-fusion-segmented { display: flex; gap: 4px; margin-bottom: 8px; }
+.root-page .rv-fusion-segmented .rv-fusion-tool:last-child { margin-left: auto; }
+.root-page .rv-fusion-slider { width: 100%; margin: 2px 0 8px; accent-color: var(--fu-pick-line); }
+.root-page .rv-fusion-swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    margin-right: 6px;
+    border-radius: 2px;
+    vertical-align: -1px;
+}
+.root-page .rv-fusion-swatch.is-support { background: #e5483a; }
+.root-page .rv-fusion-swatch.is-contact { background: #3a78d8; }
+
+/* The right-hand column under the ViewCube. The feature dialog and the
+   measurements open at its bottom, stacked so they never cover the cube or
+   each other. */
+.root-page .rv-fusion-panels {
+    position: absolute;
+    z-index: 3;
+    top: 172px;
+    right: 8px;
+    bottom: 8px;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    gap: 8px;
+    width: 280px;
+    pointer-events: none;
+}
+
+.root-page .rv-fusion-dialog {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    pointer-events: auto;
+    border: 1px solid var(--fu-line);
+    border-radius: 4px;
+    background: var(--fu-panel);
+    box-shadow: var(--fu-shadow);
+    font-size: 12px;
+}
+
+.root-page .rv-fusion-dialog-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 4px 5px 8px;
+    border-bottom: 1px solid var(--fu-line-soft);
+    background: var(--fu-head);
+}
+
+.root-page .rv-fusion-dialog-title {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: var(--fu-ink-2);
+}
+
+.root-page .rv-fusion-dialog-title svg { flex-shrink: 0; width: 18px; height: 18px; }
+
+.root-page .rv-fusion-dialog-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 400;
+    letter-spacing: 0;
+    color: var(--fu-ink-3);
+}
+
+.root-page .rv-fusion-dialog-close {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 3px;
+    background: none;
+    color: var(--fu-ink-2);
+    font-size: 16px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.root-page .rv-fusion-dialog-close:hover { background: var(--fu-hover); }
+.root-page .rv-fusion-dialog-body { padding: 6px 10px 8px; }
+.root-page .rv-fusion-params { margin: 0; }
+
+.root-page .rv-fusion-param {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 0;
+}
+
+.root-page .rv-fusion-param dt { color: var(--fu-ink-2); }
+
+.root-page .rv-fusion-param dd {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    margin: 0;
+}
+
+.root-page .rv-fusion-param-value {
+    min-width: 72px;
+    padding: 2px 6px;
+    border: 1px solid var(--fu-line);
+    border-radius: 3px;
+    background: var(--fu-panel-solid);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+}
+
+.root-page .rv-fusion-param-name { min-width: 28px; font-size: 10.5px; color: var(--fu-ink-3); }
+
+.root-page .rv-fusion-dialog-empty,
+.root-page .rv-fusion-dialog-note { margin: 4px 0 0; color: var(--fu-ink-2); }
+.root-page .rv-fusion-dialog-note { margin-top: 8px; font-size: 11px; color: var(--fu-ink-3); }
+
+/* Non-numeric settings, shown as Fusion shows a drop-down's choice. */
+.root-page .rv-fusion-settings { margin-bottom: 4px; padding-bottom: 4px; border-bottom: 1px solid var(--fu-line-soft); }
+.root-page .rv-fusion-setting { color: var(--fu-ink); }
+
+.root-page .rv-fusion-measure { flex-shrink: 0; max-height: 60%; }
+.root-page .rv-fusion-measure .rv-fusion-param-value { min-width: 96px; }
+
+/* The timeline bar. */
+.root-page .rv-fusion-timeline {
+    padding: 5px 8px 4px;
+    border-top: 1px solid var(--fu-line);
+    background: var(--fu-bar);
+    color: var(--fu-ink);
+}
+
+.root-page .rv-fusion-steps {
+    display: flex;
+    align-items: center;
+    gap: 1px;
+    min-width: 0;
+    padding: 3px 2px 5px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--fu-line) transparent;
+}
+
+.root-page .rv-fusion-steps::-webkit-scrollbar { height: 6px; }
+.root-page .rv-fusion-steps::-webkit-scrollbar-thumb { border-radius: 3px; background: var(--fu-line); }
+
+.root-page .rv-fusion-step {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    background: none;
+    cursor: pointer;
+}
+
+.root-page .rv-fusion-step:hover { background: var(--fu-panel-solid); border-color: var(--fu-line); }
+.root-page .rv-fusion-step.is-current { background: var(--fu-pick); border-color: var(--fu-pick-line); }
+
+.root-page .rv-fusion-step-label {
+    margin: 0;
+    padding: 4px 0;
+    font-size: 12.5px;
+    color: var(--fu-warn);
+}
+
+.root-page .rv-fusion-step-label[hidden] { display: none; }
+
+/* A timeline loaded on request (Onshape's feature list). */
+.root-page .rv-fusion-load-timeline {
+    margin-right: 8px;
+    padding: 4px 10px;
+    border: 1px solid var(--fu-line);
+    border-radius: 4px;
+    background: var(--fu-panel-solid);
+    color: var(--fu-ink);
+    font: inherit;
+    font-size: 12.5px;
+    cursor: pointer;
+}
+.root-page .rv-fusion-load-timeline:hover:not(:disabled) { border-color: var(--fu-pick-line); }
+.root-page .rv-fusion-load-timeline:disabled { cursor: progress; opacity: 0.7; }
+
+@media (max-width: 720px) {
+    .root-page .rv-fusion-stage { height: 360px; }
+    .root-page .rv-fusion-browser { width: 180px; }
+    .root-page .rv-fusion-status { padding-left: 200px; }
+    .root-page .rv-fusion-tools { max-width: calc(100% - 200px); }
+}
+
+/* On a phone the tools take two rows: they sit over the ViewCube, which
+   moves down below them and shrinks a little. */
+@media (max-width: 560px) {
+    .root-page .rv-fusion-tools { z-index: 4; }
+    .root-page .rv-fusion-cube { top: 76px; transform: scale(0.8); transform-origin: top right; }
+}
+
+/* ---------- Project files (a project uploaded as a .zip) ---------- */
+
+/* The archive's folders and files as a tree, in the CAD cards' colours, with
+   the viewer for a picked design underneath. */
+.root-page .rv-zip { border-top: 1px solid var(--oc-line); color: var(--fu-ink); }
+
+.root-page .rv-zip-files {
+    max-height: 260px;
+    overflow: auto;
+    padding: 6px 0;
+    background: var(--fu-panel-solid);
+}
+
+.root-page .rv-zip-status {
+    margin: 6px 12px;
+    font-size: 13px;
+    color: var(--fu-ink-2);
+}
+.root-page .rv-zip-status[hidden] { display: none; }
+
+.root-page .rv-zip-load {
+    margin: 4px 12px 8px;
+    padding: 5px 12px;
+    font: inherit;
+    font-size: 12.5px;
+    color: var(--fu-ink);
+    background: var(--fu-head);
+    border: 1px solid var(--fu-line);
+    border-radius: 4px;
+    cursor: pointer;
+}
+.root-page .rv-zip-load:hover { background: var(--fu-hover); }
+
+.root-page .rv-zip-tree,
+.root-page .rv-zip-children { list-style: none; margin: 0; padding: 0; }
+.root-page .rv-zip-children { padding-left: 18px; }
+
+.root-page .rv-zip-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-height: 24px;
+    padding: 0 12px;
+    font: inherit;
+    font-size: 12.5px;
+    color: inherit;
+    text-align: left;
+    background: none;
+    border: 0;
+    white-space: nowrap;
+}
+.root-page summary.rv-zip-row { cursor: pointer; list-style: none; }
+.root-page summary.rv-zip-row::-webkit-details-marker { display: none; }
+.root-page summary.rv-zip-row::before { content: "\25B8"; width: 10px; color: var(--fu-ink-3); }
+.root-page .rv-zip-folder[open] > summary.rv-zip-row::before { content: "\25BE"; }
+.root-page .rv-zip-row svg { flex-shrink: 0; }
+.root-page button.rv-zip-row { cursor: pointer; }
+.root-page .rv-zip-row:hover { background: var(--fu-hover); }
+.root-page .rv-zip-row:focus-visible { outline: 2px solid var(--fu-pick-line); outline-offset: -2px; }
+.root-page .rv-zip-row.is-selected { background: var(--fu-pick); box-shadow: inset 2px 0 var(--fu-pick-line); }
+/* Files line up with the names of the folders beside them. */
+.root-page .rv-zip-file { padding-left: 28px; }
+
+.root-page .rv-zip-name { overflow: hidden; text-overflow: ellipsis; }
+.root-page .rv-zip-tag {
+    padding: 0 6px;
+    font-size: 10.5px;
+    line-height: 16px;
+    color: var(--fu-pick-line);
+    border: 1px solid var(--fu-pick-line);
+    border-radius: 8px;
+}
+.root-page .rv-zip-tag.is-muted { color: var(--fu-ink-3); border-color: var(--fu-line); }
+.root-page .rv-zip-size { margin-left: auto; padding-left: 12px; font-size: 11px; color: var(--fu-ink-3); }
+
+.root-page .rv-zip-preview[hidden] { display: none; }
+.root-page .rv-zip-viewer-head {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 6px 12px;
+    font-size: 12.5px;
+    background: var(--fu-head);
+    border-top: 1px solid var(--oc-line);
+}
+.root-page .rv-zip-viewer-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.root-page .rv-zip-viewer-summary { color: var(--fu-ink-3); white-space: nowrap; }
+
+/* A text file from the archive, as it is. */
+.root-page .rv-zip-image {
+    display: flex;
+    justify-content: center;
+    padding: 12px;
+    background: #fff;
+}
+
+.root-page .rv-zip-image img {
+    max-width: 100%;
+    max-height: 440px;
+    height: auto;
+}
+
+.root-page .rv-zip-text {
+    max-height: 440px;
+    margin: 0;
+    padding: 10px 12px;
+    overflow: auto;
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: var(--fu-ink);
+    background: var(--fu-panel-solid);
+}
+
 /* ============================================================
    Narrow screens
 
@@ -2931,4 +3605,107 @@
     .root-page .celebrate-callout {
         animation: none !important;
     }
+}
+
+/* Fusion preview: a body's or the design's Properties button in the browser,
+   the Properties and Parameters sheets, and the picture Fusion saved. */
+.root-page .rv-fusion-row .rv-fusion-info { opacity: 0.55; }
+.root-page .rv-fusion-row:hover .rv-fusion-info,
+.root-page .rv-fusion-row .rv-fusion-info:focus-visible { opacity: 1; color: var(--oc-tide); }
+.root-page .rv-fusion-sheet .rv-fusion-param-value { min-width: 96px; }
+.root-page .rv-fusion-sheet .rv-fusion-param[title] { cursor: help; }
+.root-page .rv-fusion-picture {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-height: 240px;
+    object-fit: contain;
+    border: 1px solid var(--fu-line-soft);
+    border-radius: 3px;
+    background: #fff;
+}
+.root-page .rv-fusion-status.has-picture { flex-direction: column; gap: 10px; }
+.root-page .rv-fusion-picture.is-stage { width: auto; max-width: min(100%, 420px); max-height: 70%; }
+
+/* Onshape preview: the document's Part Studios and Assemblies as tabs along
+   the bottom, as Onshape lays them out, the viewer above them, and the
+   reviewer's Onshape connection below. */
+.root-page .rv-onshape { border-top: 1px solid var(--oc-line); color: var(--fu-ink); }
+.root-page .rv-onshape-status { margin: 0; padding: 16px 12px; font-size: 13px; color: var(--fu-ink-2); }
+.root-page .rv-onshape-status[hidden],
+.root-page .rv-onshape-connect[hidden],
+.root-page .rv-onshape-preview[hidden],
+.root-page .rv-onshape-tabs[hidden],
+.root-page .rv-onshape-foot[hidden],
+.root-page .rv-onshape-foot form[hidden] { display: none; }
+.root-page .rv-onshape-connect {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 0 12px 14px;
+}
+.root-page .rv-onshape-button {
+    padding: 6px 12px;
+    border: 1px solid var(--oc-tide);
+    border-radius: 4px;
+    background: var(--oc-tide);
+    color: #fff;
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+}
+.root-page .rv-onshape-hint { font-size: 11.5px; color: var(--fu-ink-3); }
+.root-page .rv-onshape-tabs {
+    display: flex;
+    gap: 2px;
+    padding: 0 8px;
+    overflow-x: auto;
+    border-top: 1px solid var(--fu-line);
+    background: var(--fu-head);
+}
+.root-page .rv-onshape-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 220px;
+    padding: 6px 10px;
+    border: 0;
+    border-top: 2px solid transparent;
+    background: none;
+    color: var(--fu-ink-2);
+    font: inherit;
+    font-size: 12px;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.root-page .rv-onshape-tab svg { flex-shrink: 0; }
+.root-page .rv-onshape-tab-name { overflow: hidden; text-overflow: ellipsis; }
+.root-page .rv-onshape-tab:hover { background: var(--fu-hover); }
+.root-page .rv-onshape-tab.is-selected {
+    border-top-color: var(--oc-tide);
+    background: var(--fu-panel-solid);
+    color: var(--fu-ink);
+    font-weight: 600;
+}
+.root-page .rv-onshape-foot {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 6px 12px;
+    border-top: 1px solid var(--fu-line-soft);
+    font-size: 11.5px;
+    color: var(--fu-ink-3);
+}
+.root-page .rv-onshape-foot a { color: var(--oc-tide); }
+.root-page .rv-onshape-foot form { margin: 0 0 0 auto; }
+.root-page .rv-onshape-link-button {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--fu-ink-3);
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
 }

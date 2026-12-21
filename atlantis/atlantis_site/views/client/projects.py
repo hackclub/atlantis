@@ -606,6 +606,10 @@ def project_detail(request, project_id):
         t2 = ship.t2_reviews.order_by('-reviewed_at').first()
         if t2 and t2.feedback:
             candidates.append((t2.reviewed_at, t2.feedback))
+        # Only returns carry a T3 note; an approval's is always blank.
+        t3 = ship.t3_reviews.order_by('-reviewed_at').first()
+        if t3 and t3.feedback:
+            candidates.append((t3.reviewed_at, t3.feedback))
         return max(candidates, key=lambda x: x[0])[1] if candidates else ""
 
     # What a reviewer wrote is for the person who shipped it — a visitor's

@@ -1,0 +1,60 @@
+{% comment %}
+A quick look inside an uploaded Fusion design, laid out like Fusion: the
+browser over the canvas (bodies and sketches as Fusion last drew them, each
+with a light bulb), a move gizmo on the selected body or component, a
+measurement of whatever is clicked, and the
+timeline along the bottom (or a note that there is none, for a
+direct-modelled design). Clicking a feature shows its parameters. The file is
+fetched and read in the browser when the card is open and on screen, so a
+reviewer who never looks downloads nothing. Needs the import map in
+_stl_loader.html.
+{% endcomment %}
+{% load static %}
+<details class="rv-card rv-card-fusion" data-card="fusion" open
+         data-fusion-url="{{ ship.project.fusion_preview_url }}">
+    <summary>
+        <span class="rv-card-title">Fusion preview</span>
+        <span class="rv-card-summary" data-fusion-summary>Loads when shown</span>
+        <span class="rv-card-key"></span>
+    </summary>
+    {% include "root/_rv_cad_viewer.html" with pane_title="Browser" up_title="Which axis points up (read from the design, Z up if it doesn't say)" history_label="Timeline" %}
+</details>
+<script>
+    (function () {
+        const card = document.currentScript.previousElementSibling;
+        const src = "{% static 'atlantis_site/fusion_viewer.js' %}";
+        let started = false;
+
+        function start() {
+            if (started || !card.open) return;
+            started = true;
+            import(src)
+                .then((viewer) => viewer.init(card))
+                .catch(() => {
+                    started = false;
+                    card.querySelector('[data-fusion-status]').textContent = "Couldn't load the viewer. Reopen this panel to try again.";
+                });
+        }
+
+        // Started once the open card comes within 200px of the window, or when
+        // a closed one is opened. Not before the page has parsed, since the
+        // import map the viewer needs comes at the end of it.
+        function watch() {
+            if ('IntersectionObserver' in window) {
+                const observer = new IntersectionObserver((entries) => {
+                    if (entries.some((entry) => entry.isIntersecting)) start();
+                }, { rootMargin: '200px' });
+                observer.observe(card);
+            } else {
+                start();
+            }
+            card.addEventListener('toggle', start);
+        }
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', watch);
+        } else {
+            watch();
+        }
+    })();
+</script>

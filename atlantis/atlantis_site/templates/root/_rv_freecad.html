@@ -1,0 +1,60 @@
+{% comment %}
+A quick look inside an uploaded FreeCAD document, in the Fusion preview's
+viewer (_rv_fusion.html): the browser over the canvas (each body, part and
+sketch with a light bulb, hidden ones switched off as they were saved), a
+move gizmo, measuring, and the feature history along the bottom, each
+feature's settings and dimensions a click away. A .FCStd has exact shapes
+and no display meshes, so OpenCascade (occt-import-js, from data-occt-base)
+triangulates them in the browser. Nothing is fetched until the card is open
+and on screen. Needs the import map in _stl_loader.html.
+{% endcomment %}
+{% load static %}
+<details class="rv-card rv-card-fusion rv-card-freecad" data-card="freecad" open
+         data-fusion-url="{{ ship.project.freecad_preview_url }}"
+         data-occt-base="https://cdn.jsdelivr.net/npm/occt-import-js@0.0.23/dist/">
+    <summary>
+        <span class="rv-card-title">FreeCAD preview</span>
+        <span class="rv-card-summary" data-fusion-summary>Loads when shown</span>
+        <span class="rv-card-key"></span>
+    </summary>
+    {% include "root/_rv_cad_viewer.html" with pane_title="Model" up_title="Which axis points up (FreeCAD designs are Z up)" history_label="Features" %}
+</details>
+<script>
+    (function () {
+        const card = document.currentScript.previousElementSibling;
+        const src = "{% static 'atlantis_site/freecad_viewer.js' %}";
+        let started = false;
+
+        function start() {
+            if (started || !card.open) return;
+            started = true;
+            import(src)
+                .then((viewer) => viewer.init(card))
+                .catch(() => {
+                    started = false;
+                    card.querySelector('[data-fusion-status]').textContent = "Couldn't load the viewer. Reopen this panel to try again.";
+                });
+        }
+
+        // Started once the open card comes within 200px of the window, or when
+        // a closed one is opened. Not before the page has parsed, since the
+        // import map the viewer needs comes at the end of it.
+        function watch() {
+            if ('IntersectionObserver' in window) {
+                const observer = new IntersectionObserver((entries) => {
+                    if (entries.some((entry) => entry.isIntersecting)) start();
+                }, { rootMargin: '200px' });
+                observer.observe(card);
+            } else {
+                start();
+            }
+            card.addEventListener('toggle', start);
+        }
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', watch);
+        } else {
+            watch();
+        }
+    })();
+</script>

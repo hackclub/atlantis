@@ -1,0 +1,59 @@
+{% comment %}
+A quick look inside an uploaded SolidWorks part or assembly, in the Fusion
+preview's viewer (_rv_fusion.html): the browser over the canvas (each part
+of an assembly with a light bulb), a move gizmo, measuring, and the feature
+list along the bottom, each feature's dimensions a click away. It is drawn
+from the display meshes SolidWorks saves in the file (SolidWorks 2015 and
+later), and an assembly keeps a copy of its parts', so nothing needs
+converting and no part files are needed. Nothing is fetched until the card
+is open and on screen. Needs the import map in _stl_loader.html.
+{% endcomment %}
+{% load static %}
+<details class="rv-card rv-card-fusion rv-card-solidworks" data-card="solidworks" open
+         data-fusion-url="{{ ship.project.solidworks_preview_url }}">
+    <summary>
+        <span class="rv-card-title">SolidWorks preview</span>
+        <span class="rv-card-summary" data-fusion-summary>Loads when shown</span>
+        <span class="rv-card-key"></span>
+    </summary>
+    {% include "root/_rv_cad_viewer.html" with pane_title="Model" up_title="Which axis points up (Z up to start; SolidWorks itself shows designs Y up)" history_label="Features" %}
+</details>
+<script>
+    (function () {
+        const card = document.currentScript.previousElementSibling;
+        const src = "{% static 'atlantis_site/solidworks_viewer.js' %}";
+        let started = false;
+
+        function start() {
+            if (started || !card.open) return;
+            started = true;
+            import(src)
+                .then((viewer) => viewer.init(card))
+                .catch(() => {
+                    started = false;
+                    card.querySelector('[data-fusion-status]').textContent = "Couldn't load the viewer. Reopen this panel to try again.";
+                });
+        }
+
+        // Started once the open card comes within 200px of the window, or when
+        // a closed one is opened. Not before the page has parsed, since the
+        // import map the viewer needs comes at the end of it.
+        function watch() {
+            if ('IntersectionObserver' in window) {
+                const observer = new IntersectionObserver((entries) => {
+                    if (entries.some((entry) => entry.isIntersecting)) start();
+                }, { rootMargin: '200px' });
+                observer.observe(card);
+            } else {
+                start();
+            }
+            card.addEventListener('toggle', start);
+        }
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', watch);
+        } else {
+            watch();
+        }
+    })();
+</script>

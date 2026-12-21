@@ -389,6 +389,68 @@ class Project(models.Model):
 		return media_url(self.editor_model_url)
 
 	@property
+	def fusion_preview_url(self):
+		"""Where the review pages fetch an uploaded Fusion design to preview it.
+
+		Only files stored here: a link to another site can't be read from the
+		page, so it gets no preview.
+		"""
+		key = self.editor_model_url
+		if not key or key.startswith(("http://", "https://")):
+			return ""
+		if os.path.splitext(key)[1].lower() not in (".f3d", ".f3z"):
+			return ""
+		return media_url(key)
+
+	@property
+	def freecad_preview_url(self):
+		"""Where the review pages fetch an uploaded FreeCAD document to preview
+		it. Like the Fusion preview, only for files stored here.
+		"""
+		key = self.editor_model_url
+		if not key or key.startswith(("http://", "https://")):
+			return ""
+		if os.path.splitext(key)[1].lower() != ".fcstd":
+			return ""
+		return media_url(key)
+
+	@property
+	def solidworks_preview_url(self):
+		"""Where the review pages fetch an uploaded SolidWorks part or assembly
+		to preview it. Not drawings, which hold no shapes of their own. Like
+		the other previews, only for files stored here.
+		"""
+		key = self.editor_model_url
+		if not key or key.startswith(("http://", "https://")):
+			return ""
+		if os.path.splitext(key)[1].lower() not in (".sldprt", ".sldasm"):
+			return ""
+		return media_url(key)
+
+	@property
+	def onshape_document(self):
+		"""The ids in the project's Onshape link, or None when it isn't one.
+
+		The review pages preview it through Onshape's API (onshape.py), since
+		an Onshape link has no file behind it to fetch.
+		"""
+		from .onshape import parse_document_link
+		return parse_document_link(self.editor_model_url)
+
+	@property
+	def zip_preview_url(self):
+		"""Where the review pages fetch a project uploaded as a .zip, to list
+		what is in it and preview the CAD files there. Only for
+		files stored here, as with the CAD previews.
+		"""
+		key = self.editor_model_url
+		if not key or key.startswith(("http://", "https://")):
+			return ""
+		if os.path.splitext(key)[1].lower() != ".zip":
+			return ""
+		return media_url(key)
+
+	@property
 	def image_display_url(self):
 		return media_url(self.image_url)
 	
@@ -588,6 +650,10 @@ class T3(models.Model):
 	)
 
 	internal_notes = models.CharField(blank=True)
+
+	# The note DM'd to the shipper with a return, and shown with the ship on
+	# their project page. Blank on approvals: the finalized DM carries no note.
+	feedback = models.TextField(blank=True, default="")
 
 	# The override-hours justification as the T3 reviewer approved it, sent to
 	# Airtable in place of the generated one. Blank on returns, and on approvals
@@ -1242,6 +1308,63 @@ class LapseAccount(models.Model):
 	@property
 	def is_usable(self):
 		return bool(self.access_token) and not self.is_expired
+
+
+class OnshapeAccount(models.Model):
+	"""A reviewer's connection to their Onshape account, for the Onshape preview.
+
+	One per user, made when they come back from Onshape's authorize page. The
+	preview calls Onshape as the reviewer, so its calls count against their
+	own plan's API allowance rather than one shared key's (see onshape.py).
+	The token is kept as the Lapse and HCA ones are: Fernet-encrypted at rest,
+	never rendered, sent nowhere but Onshape.
+
+	Onshape's access tokens last an hour and come with a refresh token that
+	lasts as long as the reviewer's grant, so an expired one is renewed on the
+	next call instead of asking them to connect again.
+	"""
+	user = models.OneToOneField(
+		settings.AUTH_USER_MODEL,
+		on_delete=models.CASCADE,
+		related_name="onshape_account",
+	)
+	# Who Onshape says the token belongs to, so a reviewer can see which of
+	# their accounts is connected.
+	onshape_user_id = models.CharField(max_length=64, blank=True, default="")
+	name = models.CharField(max_length=120, blank=True, default="")
+
+	encrypted_token = models.TextField(blank=True, default="")
+	expires_at = models.DateTimeField(null=True, blank=True)
+
+	connected_at = models.DateTimeField(auto_now_add=True)
+	updated_at = models.DateTimeField(auto_now=True)
+
+	def __str__(self):
+		return f"Onshape account {self.name or self.onshape_user_id} for {self.user_id}"
+
+	def save_token(self, token):
+		from .crypto import encrypt_token
+		from .onshape import token_expires_at
+
+		self.encrypted_token = encrypt_token(token)
+		self.expires_at = token_expires_at(token)
+
+	def token(self):
+		from .crypto import decrypt_token
+		return decrypt_token(self.encrypted_token) or {}
+
+	def forget_token(self):
+		"""Drop a credential Onshape has refused, so the card asks the
+		reviewer to connect again rather than failing the same way each time."""
+		self.encrypted_token = ""
+		self.expires_at = timezone.now()
+		self.save(update_fields=["encrypted_token", "expires_at", "updated_at"])
+
+	def has_token(self):
+		return bool(self.encrypted_token)
+
+	def is_expired(self):
+		return bool(self.expires_at and self.expires_at <= timezone.now())
 
 
 # internal timelapse review

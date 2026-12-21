@@ -57,6 +57,7 @@ over nothing.
             <a href="{% url 'manage_projects' %}"{% nav_current 'manage_projects' %}>projects</a>
             <a href="{% url 'challenge_dash' %}"{% nav_current 'challenge_dash' %}>streaks</a>
             <a href="{% url 'audit_log' %}"{% nav_current 'audit_log' %}>audit log</a>
+            <a href="{% url 'review_counts' %}"{% nav_current 'review_counts' %}>review counts</a>
         {% endif %}
         {% if perms.atlantis_site.metrics or perms.atlantis_site.organizer %}
             <a href="{% url 'metrics' %}"{% nav_current 'metrics' %}>metrics</a>

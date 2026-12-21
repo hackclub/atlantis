@@ -8,7 +8,8 @@ from django.utils.html import escape
 
 from .. import challenge
 from ..models import (
-	AuditLog, InternalComment, Project, Ship, T1, T2, T3, TimelapseAnnotation,
+	REVIEW_FEEDBACK_MAX_LENGTH, AuditLog, InternalComment, Project, Ship, T1, T2, T3,
+	TimelapseAnnotation,
 )
 from ..checklists import T1_CHECKLIST, T3_CHECKLIST
 from ..views.helpers import payable_minutes_for_ship
@@ -177,7 +178,7 @@ class T1DecisionTests(BaseTestCase):
 		)
 
 	def test_request_changes_is_not_held_to_the_checklist(self):
-		data = {"feedback": "fix the tolerances", "internal_notes": "", "approved": "changes"}
+		data = {"feedback": "fix the tolerances", "internal_notes": "tolerances too tight", "approved": "changes"}
 		self.client.post(reverse("t1_decision", args=[self.ship.id]), data)
 		self.ship.refresh_from_db()
 		self.assertEqual(self.ship.status, Ship.ShipStatus.CHANGES_REQUESTED)
@@ -226,6 +227,24 @@ class T1DecisionTests(BaseTestCase):
 	def test_internal_notes_length_limit(self):
 		self._decide(internal_notes="x" * 1001)
 		self.assertEqual(T1.objects.count(), 0)
+
+	def test_approval_needs_no_internal_notes(self):
+		self._decide(internal_notes="")
+		self.ship.refresh_from_db()
+		self.assertEqual(self.ship.status, Ship.ShipStatus.T2_QUEUE)
+		self.assertEqual(T1.objects.get().internal_notes, "")
+
+	def test_other_verdicts_need_internal_notes(self):
+		for verdict in ("denied", "changes"):
+			with self.subTest(verdict=verdict):
+				response = self._decide(approved=verdict, feedback="needs work", internal_notes="  ")
+				self.ship.refresh_from_db()
+				self.assertEqual(self.ship.status, Ship.ShipStatus.T1_QUEUE)
+				self.assertEqual(T1.objects.count(), 0)
+				self.assertIn(
+					"Write internal notes before rejecting or requesting changes.",
+					message_texts(response),
+				)
 
 	def test_feedback_length_limit(self):
 		# Long enough for a thorough write-up, short enough for one Slack message.
@@ -666,6 +685,21 @@ class T3DecisionTests(BaseTestCase):
 		self.author.hackclub_profile.refresh_from_db()
 		return self.author.hackclub_profile.layers
 
+	def test_approval_needs_no_internal_notes(self):
+		self._decide(internal_notes="")
+		self.ship.refresh_from_db()
+		self.assertEqual(self.ship.status, Ship.ShipStatus.FINALIZED)
+		self.assertEqual(T3.objects.get().internal_notes, "")
+
+	def test_returns_need_internal_notes(self):
+		for decision in (T3.Decision.RETURN_T1, T3.Decision.RETURN_T2):
+			with self.subTest(decision=decision):
+				response = self._decide(decision=decision, internal_notes="  ")
+				self.ship.refresh_from_db()
+				self.assertEqual(self.ship.status, Ship.ShipStatus.T3_QUEUE)
+				self.assertFalse(T3.objects.exists())
+				self.assertIn("Write internal notes before returning this ship.", message_texts(response))
+
 	def test_approve_finalizes_and_pays_out(self):
 		self._decide(payout_time="120")
 		self.ship.refresh_from_db()
@@ -892,6 +926,40 @@ class T3DecisionTests(BaseTestCase):
 	def test_slack_dm_sent(self):
 		self._decide()
 		self.slack_dm_mocks["review"].assert_called_once()
+
+	def test_a_return_dms_the_note_to_the_shipper(self):
+		for decision in (T3.Decision.RETURN_T1, T3.Decision.RETURN_T2):
+			with self.subTest(decision=decision):
+				ship = make_ship(self.project, status=Ship.ShipStatus.T3_QUEUE)
+				self.slack_dm_mocks["review"].reset_mock()
+				self._decide(ship=ship, decision=decision, feedback="Add a photo\r\nof the print.")
+				self.assertEqual(T3.objects.get(ship=ship).feedback, "Add a photo\nof the print.")
+				text, slack_id = self.slack_dm_mocks["review"].call_args.args
+				self.assertEqual(slack_id, "U0AUTHOR")
+				self.assertTrue(text.endswith(">>> Add a photo\nof the print."))
+
+	def test_a_return_without_a_note_dms_as_before(self):
+		self._decide(decision=T3.Decision.RETURN_T2)
+		text, _ = self.slack_dm_mocks["review"].call_args.args
+		self.assertTrue(text.endswith("has been returned to T2 reviewers!"))
+
+	def test_an_approval_never_sends_or_keeps_the_note(self):
+		self._decide(feedback="this should go nowhere")
+		self.assertEqual(T3.objects.get().feedback, "")
+		text, _ = self.slack_dm_mocks["review"].call_args.args
+		self.assertIn("has been finalized", text)
+		self.assertNotIn("this should go nowhere", text)
+
+	def test_an_overlong_note_is_refused(self):
+		self._decide(decision=T3.Decision.RETURN_T2, feedback="x" * (REVIEW_FEEDBACK_MAX_LENGTH + 1))
+		self.assertFalse(T3.objects.exists())
+		self.slack_dm_mocks["review"].assert_not_called()
+
+	def test_the_return_note_shows_on_the_owners_project_page(self):
+		self._decide(decision=T3.Decision.RETURN_T1, feedback="Thicker walls, please.")
+		self.client.force_login(self.author)
+		response = self.client.get(reverse("project_detail", args=[self.project.id]))
+		self.assertEqual(response.context["ships"][0].latest_feedback, "Thicker walls, please.")
 
 	def test_an_uploaded_airtable_screenshot_is_stored_on_the_review_only(self):
 		original = self.project.image_url
@@ -1227,6 +1295,82 @@ class ReviewPageEvidenceTests(BaseTestCase):
 		self.assertRedirects(response, page)
 		self.assertIn("Couldn't find this T1 review's post in the checkpoint channel.", message_texts(response))
 		self.assertEqual(T1.objects.get().checkpoint_permalink, "")
+
+	def test_only_an_uploaded_fusion_design_gets_a_preview(self):
+		"""The page reads the file itself, so a link elsewhere can't be previewed."""
+		for value, previewed in (
+			("editor_models/abc.f3d", True),
+			("editor_models/abc.F3Z", True),
+			("editor_models/abc.sldprt", False),
+			("https://a360.co/abc", False),
+			("https://example.com/abc.f3d", False),
+		):
+			with self.subTest(value=value):
+				self.project.editor_model_url = value
+				self.project.save()
+				response = self._page()
+				if previewed:
+					self.assertContains(response, f'data-fusion-url="{reverse("serve_media", args=[value])}"')
+				else:
+					self.assertNotContains(response, "data-fusion-url")
+
+	def test_only_an_uploaded_freecad_document_gets_a_preview(self):
+		"""As with Fusion: the page reads the file itself, so only a stored
+		.FCStd is previewed, and it never also gets the Fusion card."""
+		for value, previewed in (
+			("editor_models/abc.fcstd", True),
+			("editor_models/abc.FCStd", True),
+			("editor_models/abc.f3d", False),
+			("editor_models/abc.zip", False),
+			("https://example.com/abc.FCStd", False),
+		):
+			with self.subTest(value=value):
+				self.project.editor_model_url = value
+				self.project.save()
+				response = self._page()
+				url = reverse("serve_media", args=[value])
+				if previewed:
+					self.assertContains(response, 'data-card="freecad"')
+					self.assertContains(response, f'data-fusion-url="{url}"', count=1)
+					self.assertContains(response, "atlantis_site/freecad_viewer.js")
+					self.assertContains(response, 'data-occt-base="https://cdn.jsdelivr.net/npm/occt-import-js@')
+				else:
+					self.assertNotContains(response, 'data-card="freecad"')
+
+	def test_an_uploaded_zip_gets_a_file_list(self):
+		"""A zip is read in the page too, so only a stored one gets the card,
+		and the viewer for the designs inside comes with it."""
+		for value, listed in (
+			("editor_models/abc.zip", True),
+			("editor_models/abc.ZIP", True),
+			("editor_models/abc.fcstd", False),
+			("https://example.com/abc.zip", False),
+		):
+			with self.subTest(value=value):
+				self.project.editor_model_url = value
+				self.project.save()
+				response = self._page()
+				if listed:
+					self.assertContains(response, 'data-card="zipfiles"')
+					self.assertContains(response, f'data-zip-url="{reverse("serve_media", args=[value])}"')
+					self.assertContains(response, "atlantis_site/zip_viewer.js")
+					self.assertContains(response, "data-zip-viewer-template")
+					# The designs inside are previewed in the pane, not in
+					# cards of their own.
+					self.assertNotContains(response, 'data-card="freecad"')
+					self.assertNotContains(response, 'data-card="fusion"')
+				else:
+					self.assertNotContains(response, 'data-card="zipfiles"')
+
+	def test_the_cad_cards_share_one_viewer_markup(self):
+		for value, card in (("editor_models/abc.f3d", "fusion"), ("editor_models/abc.fcstd", "freecad")):
+			with self.subTest(value=value):
+				self.project.editor_model_url = value
+				self.project.save()
+				response = self._page()
+				self.assertContains(response, f'data-card="{card}"')
+				self.assertContains(response, "data-fusion-stage", count=1)
+				self.assertContains(response, "data-fusion-pane-title", count=1)
 
 	def test_a_recording_nobody_described_says_so(self):
 		self.assertContains(self._page(), "No description from Lookout review")

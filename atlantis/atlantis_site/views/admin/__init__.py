@@ -1,5 +1,5 @@
 from ...views.admin.dashboard import admin_dash
-from ...views.admin.misc import audit_log, review_audit, payout_audit, payout_gaps
+from ...views.admin.misc import audit_log, review_audit, payout_audit, payout_gaps, review_counts
 from ...views.admin.metrics import metrics
 from ...views.admin.queue import review_heartbeat
 from ...views.admin.review import review_dash, review_next, review_project, t1_decision, t1_rollback, review_checkpoint_post
@@ -10,11 +10,12 @@ from ...views.admin.timelapse_review import timelapse_review_dash, timelapse_rev
 from ...views.admin.shop import shop_dash, create_item, edit_item, delete_item, reorder_categories, fulfillment_dash, update_order_status, view_order_address
 from ...views.admin.reviewer_shop import reviewer_shop_dash, buy_reviewer_item, create_reviewer_item, edit_reviewer_item, delete_reviewer_item
 from ...views.admin.management import users, backfill_emails, invite_to_channels, unfinished_hours_csv, edit_user, set_user_ban, view_user_address, manage_projects, admin_edit_project, db_delete_project, db_delete_projects, db_delete_journal
+from ...views.admin.onshape import onshape_connect, onshape_callback, onshape_disconnect, onshape_document, onshape_tab, onshape_features
 from ...views.admin.challenge import challenge_dash, challenge_user, grant_saver, remove_hours, undo_hour_removal, override_week, extend_final_week, extend_prep_weeks, buffer_rescued_csv
 
 __all__ = [
     "admin_dash", 
-    "audit_log", "review_audit", "payout_audit", "payout_gaps", "metrics",
+    "audit_log", "review_audit", "payout_audit", "payout_gaps", "review_counts", "metrics",
     "review_dash", "review_next", "review_project", "t1_decision", "t1_rollback", "review_checkpoint_post",
     "ysws_review_dash", "ysws_review_next", "ysws_review_project", "t2_decision", "t2_rollback",
     "fraud_review_dash", "fraud_review_next", "fraud_review_project", "t3_decision", "t3_undo",
@@ -24,5 +25,6 @@ __all__ = [
     "shop_dash", "create_item", "edit_item", "delete_item", "reorder_categories", "fulfillment_dash", "update_order_status", "view_order_address",
     "reviewer_shop_dash", "buy_reviewer_item", "create_reviewer_item", "edit_reviewer_item", "delete_reviewer_item",
     "users", "backfill_emails", "invite_to_channels", "unfinished_hours_csv", "edit_user", "set_user_ban", "view_user_address", "manage_projects", "admin_edit_project", "db_delete_project", "db_delete_projects", "db_delete_journal",
+    "onshape_connect", "onshape_callback", "onshape_disconnect", "onshape_document", "onshape_tab", "onshape_features",
     "challenge_dash", "challenge_user", "grant_saver", "remove_hours", "undo_hour_removal", "override_week", "extend_final_week", "extend_prep_weeks", "buffer_rescued_csv",
 ]

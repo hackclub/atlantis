@@ -214,13 +214,26 @@
      * which is the thing the reviewer was going to have to do anyway.
      */
     function firePrerequisite(button) {
-        var selector = button.dataset.requires;
-        if (!selector) return false;
-        var field = document.querySelector(selector);
-        if (!field || field.value.trim()) return false;
-        field.focus();
-        toast(button.dataset.requiresMessage || 'Write the feedback first. It goes to the shipper.', 'bad');
-        return true;
+        var selectors = (button.dataset.requires || '').split(',');
+        for (var i = 0; i < selectors.length; i++) {
+            var selector = selectors[i].trim();
+            var field = selector && document.querySelector(selector);
+            if (!field || field.value.trim()) continue;
+            field.focus();
+            toast(field.dataset.missingMessage || button.dataset.requiresMessage
+                || 'Write the feedback first. It goes to the shipper.', 'bad');
+            return true;
+        }
+        return false;
+    }
+
+    // The same check for a mouse click. A field only some verdicts need can't
+    // carry `required`, so the button has to ask for it.
+    function setupPrerequisites() {
+        document.addEventListener('click', function (event) {
+            var button = event.target.closest && event.target.closest('button[data-requires]');
+            if (button && !button.disabled && firePrerequisite(button)) event.preventDefault();
+        });
     }
 
     /*
@@ -871,6 +884,7 @@
         setupDrafts();
         setupCards();
         setupChecklist();
+        setupPrerequisites();
         setupCounters();
         setupNotes();
         setupCopy();
