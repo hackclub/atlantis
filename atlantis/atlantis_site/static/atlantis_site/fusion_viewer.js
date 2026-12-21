@@ -4,6 +4,7 @@ import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { decompress } from 'fzstd';
 import { readFusionFile } from './fusion_format.js';
 import { createSolver } from './assembly_solver.js';
+import kernels from './cad_kernels.js';
 
 // Past this many parts moving together, a drag follows the joint tree
 // instead of solving every joint on each pointer move.
@@ -114,14 +115,14 @@ export const FUSION = {
     // Fusion only saves display meshes for what was shown when the file was
     // saved; a hidden body exists only as exact geometry, which this preview
     // doesn't draw.
-    hiddenNote: (label) => `${label}: hidden when saved, so not in the file's preview.`,
+    hiddenNote: (label) => `${label} was hidden when saved.`,
     noTimeline: 'No timeline: this design has no history.',
     history: (count) => (count ? `${count} timeline steps` : 'no timeline'),
     featureNote: () => 'Read-only, as saved.',
 };
 // A Fusion file keeps its modelling kernel's undo history with the B-rep,
 // and each timeline feature the state it ended on, so the shapes at any
-// step are read straight from it (fusion_history.js), as Fusion's own
+// step are read straight from it (cad_kernels/src/brep.rs), as Fusion's own
 // rollback shows them. Only a design whose bodies all sit in one component
 // rolls back its bodies; the others roll back their sketches only.
 function withHistory(design) {
@@ -144,7 +145,7 @@ function withHistory(design) {
         // A file can keep fewer states than features (the kernel merges
         // older ones); a step between two kept ones can't be shown as it was.
         if (number !== -Infinity && !states.states.includes(number)) {
-            return { bodies: null, note: "The file doesn't keep the bodies as they were here, so they're shown finished." };
+            return { bodies: null, note: 'Bodies shown finished: the file skips this step.' };
         }
         return {
             bodies: (await states(number)).map((body) => ({ component: at, body })),
@@ -194,7 +195,7 @@ function withComponentHistories(design) {
         return {
             bodies,
             replaces: (body) => replaced.has(body),
-            note: kept ? "Some components' files don't keep their bodies as they were here, so those are shown finished." : null,
+            note: kept ? 'Some bodies shown finished: their files skip this step.' : null,
         };
     };
     design.rollbackLive = true;
@@ -416,6 +417,13 @@ function decorate(node, icon, key = '') {
     return node;
 }
 const relabel = (node, words) => { (node.querySelector('.rv-fusion-label') || node).textContent = words; };
+
+// Sets a line's text; one that ends in an ellipsis is work under way, so
+// the line shows a spinner with it.
+export function showText(node, text) {
+    node.textContent = text || '';
+    node.classList.toggle('is-busy', /…$/.test(text || ''));
+}
 const reicon = (node, icon) => { const slot = node.querySelector('.rv-fusion-icon'); if (slot) slot.innerHTML = icon; };
 
 function button(className, html, title) {
@@ -439,6 +447,8 @@ export async function download(url, status) {
     const reader = response.body.getReader();
     const chunks = [];
     let received = 0;
+    // The size shows as soon as it is known, then how much has come.
+    status(`Downloading ${megabytes(received)}${total ? ` of ${megabytes(total)}` : ''}…`);
     for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -571,61 +581,17 @@ function describeCurve(segments) {
     return { type: 'Curve', length };
 }
 
-// The closest points of two segments (Ericson, Real-Time Collision Detection
-// 5.1.9). A point is a segment from itself to itself.
-function closestOnSegments(p1, q1, p2, q2) {
-    const d1 = q1.clone().sub(p1);
-    const d2 = q2.clone().sub(p2);
-    const r = p1.clone().sub(p2);
-    const a = d1.dot(d1);
-    const e = d2.dot(d2);
-    const f = d2.dot(r);
-    const clamp = (x) => Math.min(1, Math.max(0, x));
-    let s = 0;
-    let t = 0;
-    if (a > 1e-14 || e > 1e-14) {
-        if (a <= 1e-14) {
-            t = clamp(f / e);
-        } else {
-            const c = d1.dot(r);
-            if (e <= 1e-14) {
-                s = clamp(-c / a);
-            } else {
-                const b = d1.dot(d2);
-                const denominator = a * e - b * b;
-                s = denominator > 1e-14 ? clamp((b * f - c * e) / denominator) : 0;
-                t = (b * s + f) / e;
-                if (t < 0) { t = 0; s = clamp(-c / a); } else if (t > 1) { t = 1; s = clamp((b - c) / a); }
-            }
-        }
-    }
-    return [p1.clone().addScaledVector(d1, s), p2.clone().addScaledVector(d2, t)];
-}
-
+// The closest points of two picks, worked out in the WebAssembly module
+// (cad_kernels.js).
 function closestBetween(one, two) {
-    let best = null;
-    // A face also counts its inside: each end point of the other pick
-    // against each of its triangles.
-    const target = new THREE.Vector3();
-    for (const [face, other, flip] of [[one, two, false], [two, one, true]]) {
-        if (!face.triangles) continue;
-        const points = other.segments.flat();
-        for (const triangle of face.triangles) {
-            for (const point of points) {
-                triangle.closestPointToPoint(point, target);
-                const gap = target.distanceTo(point);
-                if (!best || gap < best.gap) best = { gap, pair: flip ? [point.clone(), target.clone()] : [target.clone(), point.clone()] };
-            }
-        }
-    }
-    for (const [a, b] of one.segments) {
-        for (const [c, d] of two.segments) {
-            const pair = closestOnSegments(a, b, c, d);
-            const gap = pair[0].distanceTo(pair[1]);
-            if (!best || gap < best.gap) best = { gap, pair };
-        }
-    }
-    return best;
+    const xyz = (v) => [v.x, v.y, v.z];
+    const flat = (pick) => ({
+        triangles: (pick.triangles || []).map((t) => [xyz(t.a), xyz(t.b), xyz(t.c)]),
+        segments: pick.segments.map(([a, b]) => [xyz(a), xyz(b)]),
+    });
+    const found = kernels.closestBetween(flat(one), flat(two));
+    if (!found) return { gap: 0, pair: [new THREE.Vector3(), new THREE.Vector3()] };
+    return { gap: found.gap, pair: found.pair.map((p) => new THREE.Vector3(...p)) };
 }
 
 // The unit most of the design's parameters use, for showing measurements.
@@ -780,7 +746,7 @@ export function init(card, app = FUSION) {
     const statusLine = card.querySelector('[data-fusion-status]');
     const summary = card.querySelector('[data-fusion-summary]');
     const dialog = card.querySelector('[data-fusion-dialog]');
-    const status = (text) => { statusLine.hidden = !text; statusLine.textContent = text || ''; };
+    const status = (text) => { statusLine.hidden = !text; showText(statusLine, text); };
     // Escape closes what is open, innermost first; each layer adds itself.
     const escapes = [];
 
@@ -1390,6 +1356,9 @@ export function init(card, app = FUSION) {
                 -((event.clientY - rect.top) / rect.height) * 2 + 1,
             ), camera);
             const pick = measureAt(event, rect);
+            // Clicking what is already picked (as a double click does)
+            // keeps it, rather than measuring it against itself.
+            if (pick && picks.length === 1 && pick.key === picks[0].key) return;
             if (pick) {
                 setPicks(picks.length === 1 ? [picks[0], pick] : [pick]);
             } else {
@@ -1483,11 +1452,12 @@ export function init(card, app = FUSION) {
                     new THREE.Vector3().fromBufferAttribute(position, k * 2 + 1).applyMatrix4(matrix),
                 ]);
             }
-            let pick = { ...describeCurve(segments), segments, label };
+            const key = `${hit.object.uuid} curve ${curve}`;
+            let pick = { ...describeCurve(segments), segments, label, key };
             for (const point of [segments[0][0], segments[segments.length - 1][1]]) {
                 const [x, y] = toScreen(point, rect);
                 if (Math.hypot(x - event.clientX, y - event.clientY) < 9) {
-                    pick = { type: 'Point', point, segments: [[point, point]], label };
+                    pick = { type: 'Point', point, segments: [[point, point]], label, key: `${key} point ${point.toArray()}` };
                     break;
                 }
             }
@@ -1532,7 +1502,7 @@ export function init(card, app = FUSION) {
                 for (const key of ['axis', 'normal']) if (exact[key]) surface[key] = new THREE.Vector3(...exact[key]).applyMatrix3(turn).normalize();
             }
             const type = surface ? surface.kind[0].toUpperCase() + surface.kind.slice(1) : flat ? 'Plane' : 'Face';
-            return { type, area, normal: flat ? normal : null, centre, triangles, segments, surface, label: hit.object.userData.label };
+            return { type, area, normal: flat ? normal : null, centre, triangles, segments, surface, label: hit.object.userData.label, key: `${hit.object.uuid} face ${face}` };
         }
 
         function mark(pick) {
@@ -3108,6 +3078,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         label.hidden = false;
         load.addEventListener('click', async () => {
             load.disabled = true;
+            load.classList.add('is-busy');
             relabel(load, 'Loading…');
             try {
                 const answer = await app.loadTimeline();
@@ -3124,6 +3095,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
             } catch (error) {
                 if (destroyed) return;
                 load.disabled = false;
+                load.classList.remove('is-busy');
                 relabel(load, app.timelineButton || 'Load the timeline');
                 label.append(` Couldn't load it: ${error.body?.message || error.message}`);
             }
@@ -3208,7 +3180,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         let token = 0;
         let pending = null;
         const say = (text) => {
-            label.textContent = text;
+            showText(label, text);
             label.hidden = !text;
             label.classList.toggle('is-rolled', Boolean(text));
         };
@@ -3246,13 +3218,13 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
                 say('');
                 return;
             }
-            const where = `At step ${at} of ${total}${at ? `, ${steps[at - 1].name}` : ''}.`;
+            const where = `Step ${at} of ${total}${at ? `: ${steps[at - 1].name}` : ''}.`;
             if (!design?.rollback) {
-                say(`${where} ${app.rollbackNote || 'Only sketches roll back: the file keeps just the finished model.'}`);
+                say(`${where} ${app.rollbackNote || 'Only sketches roll back in this file.'}`);
                 return;
             }
             if (!settle) { say(where); return; }
-            say(`${where} Loading the model as it was…`);
+            say(`${where} Loading…`);
             pending = setTimeout(async () => {
                 if (destroyed) return;
                 try {
@@ -3262,7 +3234,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
                     say(state.note ? `${where} ${state.note}` : where);
                 } catch (error) {
                     if (destroyed || mine !== token) return;
-                    say(`${where} Couldn't load the model as it was: ${error.body?.message || error.message}.`);
+                    say(`${where} Couldn't load this step: ${error.body?.message || error.message}.`);
                 }
             }, 200);
         };
