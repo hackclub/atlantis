@@ -8,7 +8,8 @@ from django.utils.html import escape
 
 from .. import challenge
 from ..models import (
-	AuditLog, InternalComment, Project, Ship, T1, T2, T3, TimelapseAnnotation,
+	REVIEW_FEEDBACK_MAX_LENGTH, AuditLog, InternalComment, Project, Ship, T1, T2, T3,
+	TimelapseAnnotation,
 )
 from ..checklists import T1_CHECKLIST, T3_CHECKLIST
 from ..views.helpers import payable_minutes_for_ship
@@ -925,6 +926,40 @@ class T3DecisionTests(BaseTestCase):
 	def test_slack_dm_sent(self):
 		self._decide()
 		self.slack_dm_mocks["review"].assert_called_once()
+
+	def test_a_return_dms_the_note_to_the_shipper(self):
+		for decision in (T3.Decision.RETURN_T1, T3.Decision.RETURN_T2):
+			with self.subTest(decision=decision):
+				ship = make_ship(self.project, status=Ship.ShipStatus.T3_QUEUE)
+				self.slack_dm_mocks["review"].reset_mock()
+				self._decide(ship=ship, decision=decision, feedback="Add a photo\r\nof the print.")
+				self.assertEqual(T3.objects.get(ship=ship).feedback, "Add a photo\nof the print.")
+				text, slack_id = self.slack_dm_mocks["review"].call_args.args
+				self.assertEqual(slack_id, "U0AUTHOR")
+				self.assertTrue(text.endswith(">>> Add a photo\nof the print."))
+
+	def test_a_return_without_a_note_dms_as_before(self):
+		self._decide(decision=T3.Decision.RETURN_T2)
+		text, _ = self.slack_dm_mocks["review"].call_args.args
+		self.assertTrue(text.endswith("has been returned to T2 reviewers!"))
+
+	def test_an_approval_never_sends_or_keeps_the_note(self):
+		self._decide(feedback="this should go nowhere")
+		self.assertEqual(T3.objects.get().feedback, "")
+		text, _ = self.slack_dm_mocks["review"].call_args.args
+		self.assertIn("has been finalized", text)
+		self.assertNotIn("this should go nowhere", text)
+
+	def test_an_overlong_note_is_refused(self):
+		self._decide(decision=T3.Decision.RETURN_T2, feedback="x" * (REVIEW_FEEDBACK_MAX_LENGTH + 1))
+		self.assertFalse(T3.objects.exists())
+		self.slack_dm_mocks["review"].assert_not_called()
+
+	def test_the_return_note_shows_on_the_owners_project_page(self):
+		self._decide(decision=T3.Decision.RETURN_T1, feedback="Thicker walls, please.")
+		self.client.force_login(self.author)
+		response = self.client.get(reverse("project_detail", args=[self.project.id]))
+		self.assertEqual(response.context["ships"][0].latest_feedback, "Thicker walls, please.")
 
 	def test_an_uploaded_airtable_screenshot_is_stored_on_the_review_only(self):
 		original = self.project.image_url

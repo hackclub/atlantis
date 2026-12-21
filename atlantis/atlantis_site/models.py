@@ -651,6 +651,10 @@ class T3(models.Model):
 
 	internal_notes = models.CharField(blank=True)
 
+	# The note DM'd to the shipper with a return, and shown with the ship on
+	# their project page. Blank on approvals: the finalized DM carries no note.
+	feedback = models.TextField(blank=True, default="")
+
 	# The override-hours justification as the T3 reviewer approved it, sent to
 	# Airtable in place of the generated one. Blank on returns, and on approvals
 	# from before it could be edited, which still send the generated text.

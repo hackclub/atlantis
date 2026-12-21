@@ -136,6 +136,17 @@
     </label>
 
     {% comment %}
+    DM'd to the shipper with a return to T1 or T2, and shown on their project
+    page. An approval ignores it: the finalized DM carries no note.
+    {% endcomment %}
+    <label class="rv-field">
+        <span class="rv-field-label">Note to the shipper <em>(sent on a return only)</em></span>
+        <textarea name="feedback" id="rv-feedback" rows="3" maxlength="{{ feedback_max }}"
+                  placeholder="What they should know about why it's going back. Not sent when approving."></textarea>
+        <span class="rv-counter" data-counter-for="rv-feedback" data-max="{{ feedback_max }}"></span>
+    </label>
+
+    {% comment %}
     Starts as the generated justification and is sent to HQ word for word on
     approval. Ignored on a return. Kept to the HQ standard: someone who wasn't
     part of the review should reach the same conclusion from it.

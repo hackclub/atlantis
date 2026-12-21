@@ -90,9 +90,15 @@
                             <p class="is-quiet">{{ event.review.justification|default:"none" }}</p>
                         </div>
                     {% elif event.type == "t3" %}
+                        {% if event.review.decision != "A" %}
+                            <div class="rv-history-field-block">
+                                <p class="rv-history-field">Note to the shipper</p>
+                                <p>{{ event.review.feedback|default:"none"|linebreaksbr }}</p>
+                            </div>
+                        {% endif %}
                         <div class="rv-history-field-block">
-                            <p class="rv-history-field">Feedback</p>
-                            <p>{{ event.review.internal_notes|default:"none" }}</p>
+                            <p class="rv-history-field">Internal notes</p>
+                            <p class="is-quiet">{{ event.review.internal_notes|default:"none" }}</p>
                         </div>
                     {% endif %}
                 </li>
