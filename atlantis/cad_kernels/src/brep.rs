@@ -10,11 +10,12 @@
 //! operation, then the old copies of what each changed.
 //!
 //! Every step follows the JavaScript it replaces, operation for operation,
-//! so the triangles come out the same to the last bit. Where JavaScript
+//! so the triangles come out the same to the last bit; helices (threads and
+//! coils) and extruded curves, which it couldn't read, are the exception. Where JavaScript
 //! would have thrown, a function here returns Err, and the caller does
 //! what the JavaScript's caller did with the exception.
 
-use crate::mesh::{self, Shape, Surface};
+use crate::mesh::{self, Helix, Shape, Surface};
 use crate::{hypot, jmax, jmin, or, truthy, V3};
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -124,6 +125,10 @@ pub struct Sab {
     s_ref: u32,
     s_nubs: u32,
     s_nurbs: u32,
+    s_helix_curve: u32,
+    s_helix_line: u32,
+    s_extruded: u32,
+    s_intcurve: u32,
     /// Whether each record (as saved) is a body: 0 unknown, 1 no, 2 yes.
     body: Vec<u8>,
     history: Option<History>,
@@ -137,6 +142,7 @@ struct SplineSurface {
     periodic: [bool; 2],
     step: [f64; 2],
     poles: [f64; 8],
+    derived: bool,
 }
 
 impl Drop for Sab {
@@ -297,6 +303,10 @@ pub fn read(bytes: &[u8]) -> Option<Sab> {
     let s_ref = intern(&mut names, &mut strs, b"ref");
     let s_nubs = intern(&mut names, &mut strs, b"nubs");
     let s_nurbs = intern(&mut names, &mut strs, b"nurbs");
+    let s_helix_curve = intern(&mut names, &mut strs, b"helix_int_cur");
+    let s_helix_line = intern(&mut names, &mut strs, b"helix_spl_line");
+    let s_extruded = intern(&mut names, &mut strs, b"cyl_spl_sur");
+    let s_intcurve = intern(&mut names, &mut strs, b"intcurve");
     let mut sab = Sab {
         toks,
         strs,
@@ -306,6 +316,10 @@ pub fn read(bytes: &[u8]) -> Option<Sab> {
         s_ref,
         s_nubs,
         s_nurbs,
+        s_helix_curve,
+        s_helix_line,
+        s_extruded,
+        s_intcurve,
         body: Vec::new(),
         history: None,
         splines: HashMap::new(),
@@ -768,6 +782,9 @@ impl Sab {
             return Ok(Some(Curve::Ellipse { centre, major, minor }));
         }
         if ty == b"intcurve-curve" {
+            if let Some(helix) = self.read_helix(rec, self.s_helix_curve) {
+                return Ok(Some(Curve::Helix(helix.curve)));
+            }
             let at = (0..self.rec_len(rec)).find(|&k| {
                 let (t, _) = self.tok(rec, k).unwrap();
                 t.tag == ID && (t.n as u32 == self.s_nubs || t.n as u32 == self.s_nurbs)
@@ -778,7 +795,71 @@ impl Sab {
         Ok(None)
     }
 
+    /// A record whose definition is the helix sub-type `name`: a curve
+    /// ("helix_int_cur") or the surface a straight line makes carried along
+    /// one ("helix_spl_line"). Both are written as their ranges, then the
+    /// helix's centre, major and minor radius vectors, pitch vector, taper
+    /// and axis; the surface then has its line's direction, in radii away
+    /// from the axis, in radii round it and in centimetres along it.
+    fn read_helix(&self, rec: &Rec, name: u32) -> Option<HelixDefinition> {
+        let len = self.rec_len(rec);
+        let start = (0..len).find(|&k| self.tok(rec, k).unwrap().0.tag == OPEN)?;
+        if !self.is_id(self.tok(rec, start + 1)?.0, name) {
+            return None;
+        }
+        let mut vectors: Vec<V3> = Vec::new();
+        let mut range = Vec::new();
+        let mut taper = 0.0;
+        for k in start + 1..len {
+            let (t, _) = self.tok(rec, k).unwrap();
+            match t.tag {
+                OPEN | CLOSE => break,
+                VEC3 => vectors.push(self.vecs[t.n as usize]),
+                D if vectors.is_empty() => range.push(t.n),
+                D if vectors.len() == 4 => taper = t.n,
+                _ => {}
+            }
+        }
+        let &[centre, major, minor, pitch, raw_axis, ..] = &vectors[..] else { return None };
+        let axis = unit3(raw_axis);
+        // Round, and rising along its axis: anything else isn't known here.
+        let (a, b) = (length3(major), length3(minor));
+        let rise = dot3(pitch, axis);
+        if !(a > 1e-9 && (a - b).abs() < a * 1e-6 && dot3(major, minor).abs() < a * a * 1e-6) {
+            return None;
+        }
+        if !(rise.abs() > 1e-9 && length3(sub3(pitch, scale3(axis, rise))) < rise.abs() * 1e-6) {
+            return None;
+        }
+        Some(HelixDefinition { curve: Helix { centre, major, minor, pitch, axis, taper }, line: vectors.get(5).copied(), range })
+    }
+
     // ---------- surfaces ----------
+
+    /// The surface a straight line makes carried along a helix (a thread's
+    /// flank), where the line runs straight out from or along the axis.
+    fn helix_surface(&self, rec: &Rec) -> Option<Face> {
+        let HelixDefinition { curve: helix, line, range } = self.read_helix(rec, self.s_helix_line)?;
+        let [out, round, along] = line?;
+        if round.abs() > 1e-6 || !(out.abs() > 1e-9 || along.abs() > 1e-9) {
+            return None;
+        }
+        let middle = match range[..] {
+            [from, to, ..] => (from + to) / 2.0,
+            _ => 0.0,
+        };
+        Some(Face {
+            surface: Surface {
+                shape: Shape::Helix { helix, out, along, middle },
+                periodic: [false, false],
+                step: [angle_step(length3(helix.major)), f64::INFINITY],
+                outside: 0.0,
+            },
+            describe: Describe::Spline,
+            cone: None,
+            derived: true,
+        })
+    }
 
     /// readSplineSurface: the numbers kernels.spline() was given.
     fn read_spline_surface(&self, rec: &Rec, at: usize) -> R<Vec<f64>> {
@@ -881,7 +962,64 @@ impl Sab {
                 return Ok(self.splines[&key]);
             }
         }
-        Ok(None)
+        // Not written out as a spline, but an extruded curve makes one.
+        let Some((name, key)) = self.tok(rec, start + 1) else { return Ok(None) };
+        if !self.is_id(name, self.s_extruded) {
+            return Ok(None);
+        }
+        if !self.splines.contains_key(&key) {
+            let made = self.read_extruded(rec, start).map(|numbers| SplineSurface { derived: true, ..spline_surface(&numbers) });
+            self.splines.insert(key, made);
+        }
+        Ok(self.splines[&key])
+    }
+
+    /// The surface a B-spline curve makes extruded along a direction
+    /// ("cyl_spl_sur"), as the B-spline surface it is: the curve's own
+    /// spline in u, straight in v. It is written as the curve, its range,
+    /// the direction, a point, then the surface's ranges in u and v.
+    fn read_extruded(&self, rec: &Rec, start: usize) -> Option<Vec<f64>> {
+        let mut depth = 0i64;
+        let mut curve = None;
+        let mut spline = None;
+        let mut direction = None;
+        let mut range = Vec::new();
+        for k in start..self.rec_len(rec) {
+            let (t, _) = self.tok(rec, k).unwrap();
+            match t.tag {
+                OPEN => depth += 1,
+                CLOSE => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                ID if depth == 1 && curve.is_none() && k > start + 1 => curve = Some(t.n as u32),
+                ID if depth == 2 && spline.is_none() && (t.n as u32 == self.s_nubs || t.n as u32 == self.s_nurbs) => spline = Some(k),
+                VEC3 if depth == 1 && direction.is_none() => direction = Some(self.vecs[t.n as usize]),
+                D if depth == 1 && direction.is_some() => range.push(t.n),
+                _ => {}
+            }
+        }
+        if curve != Some(self.s_intcurve) {
+            return None;
+        }
+        let &[_, _, from, to, ..] = &range[..] else { return None };
+        let direction = direction?;
+        if !(to > from) {
+            return None;
+        }
+        let s = self.read_spline(rec, spline?).ok()?;
+        let mut numbers = vec![s.degree, 1.0, s.knots.len() as f64];
+        numbers.extend_from_slice(&s.knots);
+        numbers.extend_from_slice(&[4.0, from, from, to, to, s.points.len() as f64, 2.0]);
+        for (&p, &w) in s.points.iter().zip(&s.weights) {
+            for v in [from, to] {
+                let q = add3(p, scale3(direction, v));
+                numbers.extend_from_slice(&[q[0], q[1], q[2], w, 1.0]);
+            }
+        }
+        Some(numbers)
     }
 
     /// surfaceOf.
@@ -896,11 +1034,17 @@ impl Sab {
             b"cone-surface" => cone_surface(v(0), v(1), v(2), d(1).unwrap_or(0.0), d(2).unwrap_or(1.0)).map(Some),
             b"sphere-surface" => sphere_surface(v(0), d(0).map(f64::abs).unwrap_or(f64::NAN), v(1), v(2)).map(Some),
             b"torus-surface" => torus_surface(v(0), v(1), v(2), d(0).unwrap_or(f64::NAN), d(1).unwrap_or(f64::NAN)).map(Some),
-            b"spline-surface" => Ok(self.spline_surface_for(rec)?.map(|s| Face {
-                surface: Surface { shape: Shape::Spline { handle: s.handle, poles: s.poles }, periodic: s.periodic, step: s.step, outside: 0.0 },
-                describe: Describe::Spline,
-                cone: None,
-            })),
+            b"spline-surface" => {
+                if let Some(helix) = self.helix_surface(rec) {
+                    return Ok(Some(helix));
+                }
+                Ok(self.spline_surface_for(rec)?.map(|s| Face {
+                    surface: Surface { shape: Shape::Spline { handle: s.handle, poles: s.poles }, periodic: s.periodic, step: s.step, outside: 0.0 },
+                    describe: Describe::Spline,
+                    cone: None,
+                    derived: s.derived,
+                }))
+            }
             _ => Ok(None),
         }
     }
@@ -947,7 +1091,7 @@ impl Sab {
         if from == to && distance3(start, end) < 1e-9 {
             to = from + TWO_PI;
         }
-        let pieces = if curve.is_spline() { 24.0 } else { jmin(96.0, jmax(2.0, ((to - from).abs() / (PI / 36.0)).ceil())) };
+        let pieces = curve.pieces(from, to);
         let mut out = vec![start];
         let mut n = 1.0;
         while n < pieces {
@@ -1037,6 +1181,10 @@ impl Sab {
             Some(rec) => self.surface_of(view, &rec)?,
             None => None,
         };
+        // One the boundary doesn't lie on (to 0.01 mm) was misread.
+        if face.as_ref().is_some_and(|f| f.derived && !flat.iter().all(|&p| f.surface.holds(p, 1e-3))) {
+            face = None;
+        }
         if face.is_none() {
             face = sphere_through(&flat)?;
         }
@@ -1299,17 +1447,65 @@ struct SplineCurve {
 enum Curve {
     Ellipse { centre: V3, major: V3, minor: V3 },
     Spline(SplineCurve),
+    Helix(Helix),
+}
+
+/// A helix as a record defines it: the curve, the line carried along it
+/// (for a surface) and the ranges written first.
+struct HelixDefinition {
+    curve: Helix,
+    line: Option<V3>,
+    range: Vec<f64>,
 }
 
 impl Curve {
-    fn is_spline(&self) -> bool {
-        matches!(self, Curve::Spline(_))
+    /// How many straight pieces to draw the curve in between two parameters.
+    fn pieces(&self, from: f64, to: f64) -> f64 {
+        match self {
+            Curve::Ellipse { .. } => jmin(96.0, jmax(2.0, ((to - from).abs() / (PI / 36.0)).ceil())),
+            // Usually 24, but a curve can wind round a thread many times.
+            Curve::Spline(s) => jmin(20000.0, jmax(24.0, (s.turning(from, to) / (PI / 24.0)).ceil())),
+            Curve::Helix(h) => jmin(20000.0, jmax(2.0, ((to - from).abs() / angle_step(length3(h.major))).ceil())),
+        }
     }
     fn at(&self, t: f64) -> R<V3> {
         match self {
             Curve::Ellipse { centre, major, minor } => Ok(unsafe { add3(*centre, add3(scale3(*major, cos(t)), scale3(*minor, sin(t)))) }),
             Curve::Spline(s) => eval_spline(s, t),
+            Curve::Helix(h) => Ok(h.at(t)),
         }
+    }
+}
+
+impl SplineCurve {
+    /// How far the curve turns between two parameters, by the angles its
+    /// control points turn through: never less than the curve itself does.
+    fn turning(&self, from: f64, to: f64) -> f64 {
+        let (lo, hi) = (jmin(from, to), jmax(from, to));
+        let reach = self.degree as usize + 1;
+        let mut turned = 0.0;
+        let mut last: Option<V3> = None;
+        let mut before: Option<V3> = None;
+        for (i, &p) in self.points.iter().enumerate() {
+            let (Some(&starts), Some(&ends)) = (self.knots.get(i), self.knots.get(i + reach)) else { break };
+            if starts >= hi || ends <= lo {
+                continue;
+            }
+            if let Some(q) = last {
+                let step = sub3(p, q);
+                // Points on top of one another have no direction.
+                if length3(step) < 1e-6 {
+                    continue;
+                }
+                let way = unit3(step);
+                if let Some(b) = before {
+                    turned += unsafe { acos(jmax(-1.0, jmin(1.0, dot3(b, way)))) };
+                }
+                before = Some(way);
+            }
+            last = Some(p);
+        }
+        turned
     }
 }
 
@@ -1425,6 +1621,9 @@ struct Face {
     surface: Surface,
     describe: Describe,
     cone: Option<V3>,
+    /// Worked out here from a definition, so only trusted where the face's
+    /// boundary lies on it.
+    derived: bool,
 }
 
 impl Face {
@@ -1486,6 +1685,7 @@ fn plane_surface(origin: Option<V3>, raw_normal: Option<V3>, raw_u: Option<V3>) 
         surface: Surface { shape: Shape::Plane { origin, n, u, v }, periodic: [false, false], step: [f64::INFINITY, f64::INFINITY], outside: 0.0 },
         describe: Describe::Plane { point: origin, normal: n },
         cone: None,
+        derived: false,
     })
 }
 
@@ -1507,6 +1707,7 @@ fn cone_surface(centre: Option<V3>, raw_axis: Option<V3>, major: Option<V3>, sin
         },
         describe: Describe::None,
         cone: Some(centre),
+        derived: false,
     })
 }
 
@@ -1522,6 +1723,7 @@ fn sphere_surface(centre: Option<V3>, radius: f64, raw_a: Option<V3>, raw_pole: 
         surface: Surface { shape: Shape::Sphere { centre, radius, a, b, pole }, periodic: [true, false], step: [step, step], outside: 0.0 },
         describe: Describe::Sphere { point: centre, radius },
         cone: None,
+        derived: false,
     })
 }
 
@@ -1543,6 +1745,7 @@ fn torus_surface(centre: Option<V3>, raw_normal: Option<V3>, raw_a: Option<V3>, 
         },
         describe: Describe::Torus { point: centre, axis: n, major, minor: minor.abs() },
         cone: None,
+        derived: false,
     })
 }
 
@@ -1620,6 +1823,7 @@ fn spline_surface(numbers: &[f64]) -> SplineSurface {
         periodic: [closed_u, closed_v],
         step: [if closed_u { TWO_PI / 48.0 } else { (u1 - u0) / 16.0 }, if closed_v { TWO_PI / 48.0 } else { (v1 - v0) / 16.0 }],
         poles: [flag(pole_v[0]), to_v(v0), flag(pole_v[1]), to_v(v1), flag(pole_u[0]), to_u(u0), flag(pole_u[1]), to_u(u1)],
+        derived: false,
     }
 }
 

@@ -132,6 +132,74 @@ pub enum Shape {
     Spline { handle: usize, poles: [f64; 8] },
     /// A grid surface kept in lib.rs, and the sign its normal takes.
     Grid { handle: usize, sign: f64 },
+    /// A straight line carried along a helix (a thread's flank): u is the
+    /// helix's angle, running on from turn to turn, v how far along the line.
+    /// `out` is the line's direction away from the axis, as a share of the
+    /// helix's radius, `along` its direction along the axis, and `middle`
+    /// the middle of the line.
+    Helix { helix: Helix, out: f64, along: f64, middle: f64 },
+}
+
+/// A helix: at angle t, `centre` + `major` cos t + `minor` sin t, plus
+/// `pitch` (a vector along the unit `axis`) for each turn, its radius
+/// growing by `taper` of itself each turn.
+#[derive(Clone, Copy)]
+pub struct Helix {
+    pub centre: V3,
+    pub major: V3,
+    pub minor: V3,
+    pub pitch: V3,
+    pub axis: V3,
+    pub taper: f64,
+}
+
+impl Helix {
+    fn spoke(&self, t: f64) -> V3 {
+        unsafe { add3(scale3(self.major, cos(t)), scale3(self.minor, sin(t))) }
+    }
+
+    /// The point at angle t, moved `out` radii from the axis and `along` it.
+    fn point(&self, t: f64, out: f64, along: f64) -> V3 {
+        let turns = t / TWO_PI;
+        let spoke = scale3(self.spoke(t), 1.0 + self.taper * turns + out);
+        add3(self.centre, add3(spoke, add3(scale3(self.pitch, turns), scale3(self.axis, along))))
+    }
+
+    pub fn at(&self, t: f64) -> V3 {
+        self.point(t, 0.0, 0.0)
+    }
+
+    /// The angle and the place along the line of a point on the surface a
+    /// line carried along the helix makes. The point's height says which
+    /// turn it is on.
+    fn to_uv(&self, p: V3, out: f64, along: f64, middle: f64) -> V2 {
+        let q = sub3(p, self.centre);
+        let x = dot3(q, self.major) / dot3(self.major, self.major);
+        let y = dot3(q, self.minor) / dot3(self.minor, self.minor);
+        let h = dot3(q, self.axis);
+        let rise = dot3(self.pitch, self.axis);
+        let angle = unsafe { atan2(y, x) };
+        let grown = hypot(&[x, y]) - 1.0;
+        let slanted = out.abs() > 1e-9;
+        let turns = if slanted {
+            (h - grown * along / out) / (rise - self.taper * along / out)
+        } else {
+            (h - along * middle) / rise
+        };
+        let t = angle + round(turns - angle / TWO_PI) * TWO_PI;
+        let v = if slanted { (grown - self.taper * t / TWO_PI) / out } else { (h - rise * t / TWO_PI) / along };
+        [t, v]
+    }
+
+    fn normal(&self, uv: V2, out: f64, along: f64) -> V3 {
+        let (t, v) = (uv[0], uv[1]);
+        let spoke = self.spoke(t);
+        let round = unsafe { sub3(scale3(self.minor, cos(t)), scale3(self.major, sin(t))) };
+        let radius = 1.0 + self.taper * t / TWO_PI + v * out;
+        let du = add3(scale3(round, radius), scale3(add3(self.pitch, scale3(spoke, self.taper)), 1.0 / TWO_PI));
+        let dv = add3(scale3(spoke, out), scale3(self.axis, along));
+        unit3(cross3(du, dv))
+    }
 }
 
 pub struct Surface {
@@ -177,6 +245,7 @@ impl Surface {
                 let (u, v) = crate::grid(*handle).to_uv(p);
                 [u, v]
             }
+            Shape::Helix { helix, out, along, middle } => helix.to_uv(p, *out, *along, *middle),
         }
     }
 
@@ -210,6 +279,7 @@ impl Surface {
                 s.eval(a, b)
             }
             Shape::Grid { handle, .. } => crate::grid(*handle).point(uv[0], uv[1]),
+            Shape::Helix { helix, out, along, .. } => helix.point(uv[0], uv[1] * out, uv[1] * along),
         }
     }
 
@@ -240,10 +310,27 @@ impl Surface {
                 let (u, v) = g.to_uv(p);
                 scale3(g.normal_at(u, v), *sign)
             }
+            Shape::Helix { helix, out, along, .. } => helix.normal(self.to_uv(p), *out, *along),
         }
     }
 
-    /// surface.normalUv, which only splines have.
+    /// Whether a point lies on the surface, to within `reach`.
+    pub fn holds(&self, p: V3, reach: f64) -> bool {
+        length3(sub3(self.from_uv(self.to_uv(p)), p)) <= reach
+    }
+
+    /// How many cells a face may be cut into along a parameter. An angle can
+    /// run for many turns (round a thread), each needing its full share.
+    fn most_cells(&self, axis: usize) -> f64 {
+        let turning = self.periodic[axis] || (axis == 0 && matches!(self.shape, Shape::Helix { .. }));
+        if turning {
+            20000.0
+        } else {
+            200.0
+        }
+    }
+
+    /// surface.normalUv, which only splines and helices have.
     fn normal_uv(&self, uv: V2) -> Option<V3> {
         match &self.shape {
             Shape::Spline { handle, .. } => {
@@ -251,6 +338,7 @@ impl Surface {
                 let (a, b) = (s.from_u(uv[0]), s.from_v(uv[1]));
                 Some(s.normal(a, b))
             }
+            Shape::Helix { helix, out, along, .. } => Some(helix.normal(uv, *out, *along)),
             _ => None,
         }
     }
@@ -697,7 +785,7 @@ pub fn on_surface(surface: &Surface, loops: &[Vec<V3>]) -> Option<Piece> {
             if !steps[axis].is_finite() {
                 return vec![lo, hi];
             }
-            let count = jmin(200.0, jmax(1.0, ((hi - lo) / steps[axis]).ceil()));
+            let count = jmin(surface.most_cells(axis), jmax(1.0, ((hi - lo) / steps[axis]).ceil()));
             // Array.from({ length: NaN }) is empty.
             if count.is_nan() {
                 return Vec::new();
