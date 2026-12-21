@@ -31,10 +31,12 @@ import base64
 import hashlib
 import hmac
 import logging
+import math
 import re
 import secrets
 import struct
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import timedelta
 from email.utils import formatdate
 from urllib.parse import urlencode, urlparse
@@ -47,6 +49,11 @@ from django.utils import timezone
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = 25
+# How long one page request may spend waiting on Onshape in all, so it
+# answers well inside the web server's own limit (60 s) instead of being cut
+# off there. What isn't back by then is reported as still loading ("slow")
+# and isn't remembered as a failure, so opening the tab again finishes it.
+_BUDGET = 40
 API_VERSION = "v9"
 # Onshape's own advice for versioned endpoints: ask for JSON at a low quality
 # so a redirect to a file download still comes back as one.
@@ -81,7 +88,8 @@ class OnshapeError(Exception):
 	`kind` says what the page should tell the reviewer: "connect" (no identity
 	to call with), "reconnect" (the token was refused), "forbidden" (this
 	identity can't open the document), "missing", "limited" (Onshape's API
-	allowance is spent) or "failed".
+	allowance is spent), "slow" (Onshape didn't answer in the time a page
+	request has; not remembered, so trying again can finish it) or "failed".
 	"""
 
 	def __init__(self, kind, message):
@@ -216,6 +224,11 @@ class Caller:
 	def __init__(self, account=None):
 		self.account = account
 		self.calls = 0
+		self.started = time.monotonic()
+
+	def _left(self):
+		"""Seconds this request still has for Onshape."""
+		return _BUDGET - (time.monotonic() - self.started)
 
 	@classmethod
 	def for_user(cls, user):
@@ -270,15 +283,19 @@ class Caller:
 		return headers
 
 	@staticmethod
-	def _fetch(url, headers):
+	def _fetch(url, headers, timeout=_TIMEOUT):
 		try:
-			return requests.get(url, headers=headers, timeout=_TIMEOUT, allow_redirects=False)
+			return requests.get(url, headers=headers, timeout=timeout, allow_redirects=False)
 		except requests.RequestException as exc:
 			return exc
 
 	@staticmethod
 	def _result(full_path, response):
 		"""The JSON of one answer, or the OnshapeError it stands for."""
+		if isinstance(response, OnshapeError):
+			return response
+		if isinstance(response, requests.Timeout):
+			return OnshapeError("slow", f"Onshape GET {full_path} took too long")
 		if isinstance(response, Exception):
 			return OnshapeError("failed", f"Onshape GET {full_path} failed: {response}")
 		status = response.status_code
@@ -310,16 +327,31 @@ class Caller:
 		pending = list(range(len(prepared)))
 		answers = [None] * len(prepared)
 		for attempt in (0, 1):
+			left = self._left()
+			if left < 2:
+				for k in pending:
+					answers[k] = OnshapeError("slow", f"No time left to ask Onshape for {prepared[k][0]}")
+				break
+			timeout = min(_TIMEOUT, left)
 			jobs = [(k, self._headers(prepared[k][0], prepared[k][1], bearer)) for k in pending]
-			self.calls += len(jobs)
 			if len(jobs) == 1:
+				self.calls += 1
 				k, headers = jobs[0]
-				answers[k] = self._fetch(prepared[k][2], headers)
+				answers[k] = self._fetch(prepared[k][2], headers, timeout)
 			else:
-				with ThreadPoolExecutor(max_workers=min(_PARALLEL, len(jobs))) as pool:
-					futures = {k: pool.submit(self._fetch, prepared[k][2], headers) for k, headers in jobs}
+				# Waits no longer than the time left: what is still running
+				# then is reported as slow, and its thread finishes on its own.
+				pool = ThreadPoolExecutor(max_workers=min(_PARALLEL, len(jobs)))
+				futures = {k: pool.submit(self._fetch, prepared[k][2], headers, timeout) for k, headers in jobs}
+				wait(list(futures.values()), timeout=left)
+				pool.shutdown(wait=False, cancel_futures=True)
+				# Only the requests that were sent count against the allowance.
+				self.calls += sum(1 for future in futures.values() if not future.cancelled())
 				for k, future in futures.items():
-					answers[k] = future.result()
+					if future.done() and not future.cancelled():
+						answers[k] = future.result()
+					else:
+						answers[k] = OnshapeError("slow", f"Onshape GET {prepared[k][0]} took too long")
 			refused = [k for k in pending if not isinstance(answers[k], Exception) and answers[k].status_code == 401]
 			if not refused:
 				break
@@ -402,6 +434,21 @@ def _point(value):
 	return [float(value[0]), float(value[1]), float(value[2])]
 
 
+def _appearance(value):
+	"""(colour, opacity 0..1) from an appearance object, as the tessellation
+	gives it ({color: base64 RGB, opacity: 0..255}) or the parts list does
+	({color: {red, green, blue}, opacity: 0..255}); a bare colour too."""
+	if not isinstance(value, dict) or "color" not in value:
+		return _colour(value), None
+	opacity = None
+	try:
+		if value.get("opacity") is not None:
+			opacity = max(0.0, min(1.0, float(value["opacity"]) / 255))
+	except (TypeError, ValueError):
+		opacity = None
+	return _colour(value.get("color")), opacity
+
+
 def _colour(value):
 	"""An appearance colour as sRGB 0..1, from Onshape's base64 RGBA, a list of
 	0..255 numbers, or {red, green, blue}."""
@@ -424,12 +471,17 @@ def _bodies_from_faces(faces):
 	"""Each part's triangles from a tessellatedfaces response, in centimetres
 	(what the viewer measures in), with where each face starts and the face's
 	own colour where it has one."""
+	# With outputIndexTable, the corners are listed once in "facetPoints"
+	# (the answer's, or a body's own) and each facet names three of them.
+	shared = []
 	if isinstance(faces, dict):
+		shared = faces.get("facetPoints") or []
 		faces = faces.get("bodies") or []
 	bodies = []
 	for body in faces if isinstance(faces, list) else []:
 		if not isinstance(body, dict) or not body.get("id"):
 			continue
+		table = body.get("facetPoints") or shared
 		positions = []
 		normals = []
 		face_starts = []
@@ -441,26 +493,61 @@ def _bodies_from_faces(faces):
 				continue
 			face_starts.append(len(positions) // 9)
 			face_ids.append(str(face.get("id") or "")[:40])
-			face_colours.append(_colour(face.get("color")) or None)
+			# A face's own appearance; the tessellation names it
+			# "appearance" (null when the face has none), older answers "color".
+			face_colours.append((_appearance(face["appearance"])[0] if face.get("appearance") else _colour(face.get("color"))) or None)
+			normals_from = len(normals)
+			smooth = {}
 			for facet in facets:
 				corners = facet.get("vertices") or []
+				indices = facet.get("indices") or []
+				if len(corners) != 3 and len(indices) == 3 and all(isinstance(k, int) and 0 <= k < len(table) for k in indices):
+					corners = [table[k] for k in indices]
 				if len(corners) != 3:
 					continue
-				for corner in corners:
-					positions.extend(v * 100 for v in _point(corner))
+				points = [_point(corner) for corner in corners]
+				for point in points:
+					positions.extend(v * 100 for v in point)
 				vertex_normals = facet.get("vertexNormals") or facet.get("normals") or []
 				if len(vertex_normals) == 3:
 					for normal in vertex_normals:
 						normals.extend(_point(normal))
+				elif len(indices) == 3 and len(facet.get("vertices") or []) != 3:
+					# No normals asked for: each corner's is the mean of its
+					# facets' within this face, so a curved face shades
+					# smoothly and the edges between faces stay sharp.
+					a, b, c = points
+					u = [b[i] - a[i] for i in range(3)]
+					w = [c[i] - a[i] for i in range(3)]
+					n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]]
+					for k in indices:
+						total = smooth.setdefault(k, [0.0, 0.0, 0.0])
+						for i in range(3):
+							total[i] += n[i]
+					normals.extend(("index", k) for k in indices)
+				elif facet.get("normal"):
+					normals.extend(_point(facet["normal"]) * 3)
 				else:
-					flat = _point(facet["normal"]) if facet.get("normal") else [0, 0, 0]
-					normals.extend(flat * 3)
+					normals.extend([0, 0, 0] * 3)
+			if smooth:
+				# Turn the placeholders into the summed, unit normals.
+				resolved = []
+				for item in normals[normals_from:]:
+					if isinstance(item, tuple):
+						n = smooth[item[1]]
+						length = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) or 1.0
+						resolved.extend(v / length for v in n)
+					else:
+						resolved.append(item)
+				normals[normals_from:] = resolved
 		if not positions:
 			continue
+		colour, opacity = _appearance(body["appearance"]) if body.get("appearance") else (_colour(body.get("color")), None)
 		bodies.append({
 			"id": str(body["id"])[:40],
 			"name": str(body.get("name") or "")[:200],
-			"color": _colour(body.get("color")),
+			"color": colour,
+			"opacity": opacity,
 			"positions": _floats(positions),
 			"normals": _floats(normals) if len(normals) == len(positions) else None,
 			"faceStarts": face_starts,
@@ -490,11 +577,12 @@ def _part_details(parts):
 				density = float(prop.get("value")) * scale if scale else None
 			except (TypeError, ValueError):
 				density = None
-		appearance = part.get("appearance") or {}
+		colour, opacity = _appearance(part.get("appearance") or {})
 		details[str(part["partId"])] = {
 			"name": str(part.get("name") or "")[:200],
 			"hidden": bool(part.get("isHidden")),
-			"color": _colour(appearance.get("color")),
+			"color": colour,
+			"opacity": opacity,
 			"material": str(material.get("displayName") or "")[:120],
 			"density": density,
 			"bodyType": str(part.get("bodyType") or "")[:20],
@@ -560,12 +648,21 @@ def _features(response):
 
 _FACE_PARAMS = {
 	"outputFaceAppearances": "true",
-	"outputVertexNormals": "true",
+	# Each corner once, in a table the facets index, and no normals: the
+	# reader works them out per face (see _bodies_from_faces). About a third
+	# of the JSON of corners and normals written out per facet.
+	"outputVertexNormals": "false",
 	"outputFacetNormals": "false",
 	"outputTextureCoordinates": "false",
-	"outputIndexTable": "false",
+	"outputIndexTable": "true",
 	"outputErrorFaces": "false",
 	"combineCompositePartConstituents": "false",
+	# Onshape's own display meshes are much finer than a preview needs: a
+	# small threaded part came back as 8.7 MB of JSON. Within 0.1 mm of the
+	# true surface and 15 degrees between facets it was 1.9 MB with the
+	# index table, and the gears and threads still read as they are.
+	"chordTolerance": "0.0001",
+	"angleTolerance": "0.26",
 }
 
 
@@ -578,7 +675,7 @@ def _mesh_key(did, eid, configuration, version):
 	configuration and version, shared by the Part Studio's own tab and every
 	assembly that uses it."""
 	config = hashlib.sha1(_default_configuration(configuration).encode()).hexdigest()[:12]
-	return f"onshape:mesh:{did}:{eid}:{config}:{version}"
+	return f"onshape:mesh2:{did}:{eid}:{config}:{version}"
 
 
 def _mesh_requests(did, wvm, wvmid, eid, configuration="", link=""):
@@ -605,6 +702,8 @@ def _meshed_parts(faces, parts):
 		body["name"] = detail.get("name") or body["name"]
 		body["hidden"] = detail.get("hidden", False)
 		body["color"] = detail.get("color") or body["color"]
+		if detail.get("opacity") is not None:
+			body["opacity"] = detail["opacity"]
 		body["material"] = detail.get("material", "")
 		body["density"] = detail.get("density")
 	return bodies
@@ -633,8 +732,9 @@ def _fetch_meshes(caller, wanted):
 	"""Meshed parts for each {key: (did, wvm, wvmid, eid, configuration,
 	link)} not cached yet, all fetched at once (two calls each). Returns
 	{key: bodies}, with [] for a source that couldn't be read; a failure that
-	is about the reviewer's connection is raised instead."""
-	found = {}
+	is about the reviewer's connection is raised instead. The keys of sources
+	Onshape was too slow with are in found["slow"]."""
+	found = {"slow": []}
 	missing = []
 	for key, source in wanted.items():
 		try:
@@ -656,6 +756,14 @@ def _fetch_meshes(caller, wanted):
 		if isinstance(faces, OnshapeError):
 			_remember_failure(key, faces)
 			found[key] = []
+			if faces.kind == "slow":
+				found["slow"].append(key)
+			continue
+		if isinstance(parts, OnshapeError) and parts.kind == "slow":
+			# The meshes came back but not the names: keep them for now, and
+			# don't remember them without names.
+			found[key] = _meshed_parts(faces, [])
+			found["slow"].append(key)
 			continue
 		# A parts list that fails only costs the names and materials.
 		bodies = _meshed_parts(faces, parts if not isinstance(parts, OnshapeError) else [])
@@ -669,7 +777,10 @@ def part_studio(caller, ref, tab):
 	time anyone opens it (or an assembly using it) at this version; none
 	after. The feature list is fetched apart, when it is asked for."""
 	key = _mesh_key(ref["did"], tab["id"], "", tab["microversion"] or ref["wvmid"])
-	bodies = _fetch_meshes(caller, {key: (ref["did"], ref["wvm"], ref["wvmid"], tab["id"], "", "")})[key]
+	found = _fetch_meshes(caller, {key: (ref["did"], ref["wvm"], ref["wvmid"], tab["id"], "", "")})
+	bodies = found[key]
+	if not bodies and found["slow"]:
+		raise OnshapeError("slow", "Onshape took too long to mesh this Part Studio")
 	if not bodies:
 		failure = cache.get(key)
 		if failure and failure.get("error"):
@@ -678,20 +789,125 @@ def part_studio(caller, ref, tab):
 
 
 def part_studio_features(caller, ref, tab):
-	"""A Part Studio's feature list: one call, only when a reviewer opens the
-	timeline, kept per version like everything else."""
-	key = f"onshape:features:{ref['did']}:{tab['id']}:{tab['microversion'] or ref['wvmid']}"
+	"""A Part Studio's feature list (see part_studio_history)."""
+	return part_studio_history(caller, ref, tab)["features"]
+
+
+def part_studio_history(caller, ref, tab):
+	"""A Part Studio's feature list and its sketches' curves: two calls made
+	at the same time, only when a reviewer opens the timeline, kept per
+	version like everything else. Sketches are a nicety, so a failed sketch
+	read leaves them out rather than failing the feature list."""
+	key = f"onshape:history:{ref['did']}:{tab['id']}:{tab['microversion'] or ref['wvmid']}"
 	cached = _remembered(key)
 	if cached is not None:
-		return cached["features"]
+		return cached
 	base = f"{_wvm_path(ref['did'], ref['wvm'], ref['wvmid'])}/e/{tab['id']}"
-	try:
-		features = _features(caller.get(f"/partstudios{base}/features", {"rollbackBarIndex": "-1", "noSketchGeometry": "true"}))
-	except OnshapeError as exc:
-		_remember_failure(key, exc)
-		raise
-	_remember(key, {"features": features})
-	return features
+	features_answer, sketches_answer = caller.many([
+		(f"/partstudios{base}/features", {"rollbackBarIndex": "-1", "noSketchGeometry": "true"}),
+		(f"/partstudios{base}/sketches", {"output3D": "true", "curvePoints": "true", "includeGeometry": "true"}),
+	])
+	if isinstance(features_answer, OnshapeError):
+		_remember_failure(key, features_answer)
+		raise features_answer
+	sketches_failed = isinstance(sketches_answer, OnshapeError)
+	history = {
+		"features": _features(features_answer),
+		"sketches": [] if sketches_failed else _sketches(sketches_answer),
+	}
+	# Without its sketches (a refusal or a slow answer), kept only briefly,
+	# so the next look tries them again.
+	cache.set(key, history, FAILURE_TTL if sketches_failed else FROZEN_TTL)
+	return history
+
+
+# Sketch curves, drawn as line pieces: a full circle in this many.
+SKETCH_SEGMENTS = 48
+# At most this many coordinates of sketch lines per Part Studio, so a sketch
+# of thousands of curves (engraved text, imported drawings) can't swell the
+# answer; the sketches after the limit are left out.
+_SKETCH_LIMIT = 300_000
+
+
+def _sketch_point(value):
+	"""[x, y, z] as the sketches call gives it, or None."""
+	if isinstance(value, (list, tuple)) and len(value) == 3 and all(isinstance(v, (int, float)) for v in value):
+		return [float(v) for v in value]
+	return None
+
+
+def _arc_sweep(entity, out, along, centre, end, radius):
+	"""An arc's angle, from its length where Onshape gives it, else from
+	where its end lies against the start and the direction it sets off in.
+	0 when neither is there, so the arc falls back to its sampled points."""
+	length = entity.get("curveLength")
+	if isinstance(length, (int, float)) and length > 0:
+		return float(length) / radius
+	if not end:
+		return 0
+	to_end = [e - c for e, c in zip(end, centre)]
+	x = sum(a * b for a, b in zip(to_end, out)) / (radius * radius)
+	y = sum(a * b for a, b in zip(to_end, along)) / (radius * radius)
+	sweep = math.atan2(y, x)
+	return sweep if sweep > 1e-9 else sweep + 2 * math.pi
+
+
+def _curve_points(entity):
+	"""Points along one sketch curve, in metres in the Part Studio's frame
+	(the sketches call gives them that way with output3D)."""
+	kind = entity.get("entityType")
+	start, end = _sketch_point(entity.get("startPoint")), _sketch_point(entity.get("endPoint"))
+	if kind == "lineSegment":
+		return [start, end] if start and end else []
+	if kind in ("circle", "arc"):
+		centre, tangent, radius = _sketch_point(entity.get("center")), _sketch_point(entity.get("startVector")), entity.get("radius")
+		if centre and start and tangent and isinstance(radius, (int, float)) and radius > 0:
+			length = math.sqrt(sum(v * v for v in tangent)) or 1.0
+			out = [s - c for s, c in zip(start, centre)]
+			along = [v / length * radius for v in tangent]
+			sweep = 2 * math.pi if kind == "circle" else _arc_sweep(entity, out, along, centre, end, radius)
+			if sweep:
+				pieces = max(2, math.ceil(SKETCH_SEGMENTS * abs(sweep) / (2 * math.pi)))
+				return [[centre[i] + math.cos(a) * out[i] + math.sin(a) * along[i] for i in range(3)]
+					for a in (sweep * k / pieces for k in range(pieces + 1))]
+	# Splines and the rest: the points Onshape samples along them where it
+	# gives some, else the start, quarter, middle and end it always gives.
+	for name in ("points", "curvePoints"):
+		samples = entity.get(name)
+		if isinstance(samples, list) and len(samples) >= 2:
+			points = [_sketch_point(p) for p in samples]
+			if all(points):
+				return points
+	return [p for p in (start, _sketch_point(entity.get("quarterPoint")), _sketch_point(entity.get("midPoint")), end) if p]
+
+
+def _sketches(answer):
+	"""Each sketch as its name, its curves as line pieces in centimetres
+	(x1, y1, z1, x2, y2, z2, ...) and where each curve's pieces start, as
+	the viewer draws a sketch. Construction curves are left out."""
+	out = []
+	total = 0
+	for sketch in (answer or {}).get("sketches") or []:
+		if not isinstance(sketch, dict):
+			continue
+		lines = []
+		starts = []
+		for entity in sketch.get("geomEntities") or []:
+			if not isinstance(entity, dict) or entity.get("isConstruction") or entity.get("entityType") == "point":
+				continue
+			points = _curve_points(entity)
+			if len(points) < 2:
+				continue
+			starts.append(len(lines) // 6)
+			for a, b in zip(points, points[1:]):
+				lines.extend(round(v * 100, 4) for v in (*a, *b))
+		if not lines:
+			continue
+		total += len(lines)
+		if total > _SKETCH_LIMIT:
+			break
+		out.append({"name": str(sketch.get("sketch") or ""), "lines": lines, "starts": starts})
+	return out
 
 
 def _instances(definition):
@@ -745,26 +961,94 @@ def _assembly_structure(definition, ref):
 		})
 	mates = []
 	joints = []
+	relations = []
 	transforms = {tuple(o.get("path") or []): o.get("transform") for o in root.get("occurrences") or []}
 	name_of = lambda step: str((instances.get(step) or {}).get("name") or "")[:120]
 	for feature in root.get("features") or []:
 		data = feature.get("featureData") or {}
-		if str(feature.get("featureType") or "").lower() != "mate":
+		kind = str(feature.get("featureType") or "").lower()
+		if kind == "materelation":
+			relation = _relation(feature)
+			mates.append({
+				"name": str(data.get("name") or "Relation")[:120],
+				"type": "mate",
+				"suppressed": bool(feature.get("suppressed")),
+				"failed": False,
+				"parameters": [],
+				"settings": [["Relation", _word(data.get("relationType"))]] + [[label, value] for label, value in (
+					("Ratio", _number(data.get("relationRatio"))),
+					("Distance", _length(data.get("relationLength"))),
+					("Direction", "Reversed" if data.get("reverseDirection") else ""),
+				) if value],
+			})
+			if relation and not feature.get("suppressed"):
+				relations.append(relation)
 			continue
+		if kind != "mate":
+			continue
+		joint = _joint(data, transforms, name_of)
 		mates.append({
 			"name": str(data.get("name") or "Mate")[:120],
 			"type": "mate",
 			"suppressed": bool(feature.get("suppressed")),
-			"failed": False,
+			# Onshape leaves out the side of a mate whose part it can't
+			# find; such a mate shows an error there and holds nothing.
+			"failed": not feature.get("suppressed") and joint is None and len(data.get("matedEntities") or []) < 2,
 			"parameters": [],
 			"settings": [["Mate type", _word(data.get("mateType"))]] if data.get("mateType") else [],
 		})
-		joint = _joint(data, transforms, name_of)
 		if joint and not feature.get("suppressed"):
+			joint["id"] = str(feature.get("id") or "")[:40]
 			joints.append(joint)
 	# The top-level instances Onshape holds still ("fixed").
 	fixed = sorted({name_of(o["path"][0]) for o in root.get("occurrences") or [] if o.get("fixed") and o.get("path")})
-	return {"sources": sources, "occurrences": occurrences, "features": mates, "joints": joints, "fixed": fixed}
+	return {"sources": sources, "occurrences": occurrences, "features": mates, "joints": joints,
+		"relations": relations, "fixed": fixed}
+
+
+# Onshape's mate relations as the viewer's: a gear turns one hinge with
+# another, a linear relation slides one slider with another, a rack and
+# pinion slides with a turn, and a screw slides by its lead each turn.
+_RELATIONS = {"GEAR": "gear", "LINEAR": "linear", "RACK_AND_PINION": "rack", "SCREW": "screw"}
+
+
+def _relation(feature):
+	data = feature.get("featureData") or {}
+	kind = _RELATIONS.get(str(data.get("relationType") or "").upper())
+	ids = [str((mate or {}).get("featureId") or "")[:40] for mate in data.get("mates") or []]
+	if not kind or len(ids) != 2 or not all(ids):
+		return None
+	# Only relations between mates in this assembly itself.
+	if any((mate or {}).get("occurrence") for mate in data.get("mates") or []):
+		return None
+	sign = -1.0 if data.get("reverseDirection") else 1.0
+	try:
+		ratio = float(data.get("relationRatio")) if data.get("relationRatio") is not None else None
+		length = float(data.get("relationLength")) if data.get("relationLength") is not None else None
+	except (TypeError, ValueError):
+		return None
+	out = {"name": str(data.get("name") or "Relation")[:120], "kind": kind, "first": ids[0], "second": ids[1]}
+	if ratio is not None and math.isfinite(ratio):
+		out["ratio"] = sign * ratio
+	if length is not None and math.isfinite(length):
+		# Metres, as Onshape gives them; the viewer works in centimetres.
+		out["length"] = sign * length
+	if "ratio" not in out and "length" not in out:
+		return None
+	return out
+
+
+def _number(value):
+	try:
+		number = float(value)
+	except (TypeError, ValueError):
+		return ""
+	return f"{number:g}" if math.isfinite(number) else ""
+
+
+def _length(value):
+	number = _number(value)
+	return f"{float(number) * 1000:g} mm" if number else ""
 
 
 # Onshape's mate types as the viewer's joint types; any other mate (parallel,
@@ -777,18 +1061,20 @@ _JOINTS = {
 
 def _joint(data, transforms, name_of):
 	"""A mate as a joint between the top-level instances it joins, with its
-	frame in the assembly's coordinates (metres): the first mated entity's
-	mate connector, placed by that occurrence's transform."""
+	frame in the assembly's coordinates (metres): a mated entity's mate
+	connector, placed by that occurrence's transform. A side with no
+	occurrence is the assembly's own origin, which never moves; its name is
+	None."""
 	entities = data.get("matedEntities") or []
 	if len(entities) != 2:
 		return None
-	sides = []
-	for entity in entities:
-		path = entity.get("matedOccurrence") or []
-		if not path:
-			return None
-		sides.append(path)
-	cs = entities[0].get("matedCS") or {}
+	sides = [entity.get("matedOccurrence") or [] for entity in entities]
+	if not any(sides):
+		return None
+	# The frame comes from a side on a part; on the origin's side the
+	# connector is already in the assembly's coordinates.
+	which = 0 if sides[0] else 1
+	cs = entities[which].get("matedCS") or {}
 	# Onshape's examples name the axes xAxis and zAxis; its published schema
 	# names them getxAxis and getzAxis, so either is taken.
 	try:
@@ -799,7 +1085,7 @@ def _joint(data, transforms, name_of):
 		return None
 	if len(origin) != 3 or len(x_axis) != 3 or len(z_axis) != 3:
 		return None
-	m = transforms.get(tuple(sides[0]))
+	m = transforms.get(tuple(sides[which]))
 	if not m or len(m) != 16:
 		return None
 	m = [float(v) for v in m]
@@ -810,8 +1096,8 @@ def _joint(data, transforms, name_of):
 		"name": str(data.get("name") or "Mate")[:120],
 		"type": kind,
 		"label": _word(data.get("mateType")) if data.get("mateType") else "",
-		"a": name_of(sides[0][0]),
-		"b": name_of(sides[1][0]),
+		"a": name_of(sides[0][0]) if sides[0] else None,
+		"b": name_of(sides[1][0]) if sides[1] else None,
 		"origin": point(origin),
 		"x": turn(x_axis),
 		"z": turn(z_axis),
@@ -824,7 +1110,7 @@ def assembly(caller, ref, tab, tabs):
 	per version; then two for each Part Studio it uses that nobody has read
 	at that version yet, all at once. A Part Studio in this document is the
 	same entry its own tab uses, so opening both costs its calls once."""
-	key = f"onshape:asm2:{ref['did']}:{tab['id']}:{tab['microversion'] or ref['wvmid']}"
+	key = f"onshape:asm3:{ref['did']}:{tab['id']}:{tab['microversion'] or ref['wvmid']}"
 	structure = _remembered(key)
 	if structure is None:
 		base = f"{_wvm_path(ref['did'], ref['wvm'], ref['wvmid'])}/e/{tab['id']}"
@@ -866,7 +1152,11 @@ def assembly(caller, ref, tab, tabs):
 		for o in structure["occurrences"] if (o["source"], o["partId"]) in index
 	]
 	return {"kind": ASSEMBLY, "parts": parts, "occurrences": occurrences, "features": structure["features"],
-		"joints": structure.get("joints", []), "fixed": structure.get("fixed", [])}
+		# Part Studios Onshape was too slow with this time; opening the tab
+		# again reads just those.
+		"pending": len(meshes["slow"]),
+		"joints": structure.get("joints", []), "relations": structure.get("relations", []),
+		"fixed": structure.get("fixed", [])}
 
 
 def read_tab(caller, ref, tab, tabs):

@@ -60,8 +60,22 @@ function floats(base64) {
     return new Float32Array(bytes.buffer);
 }
 
+// The site answers within about 40 seconds however slow Onshape is (what
+// isn't back by then comes as still loading), so a request that runs far
+// past that has gone astray: it is given up, not left spinning.
+const GIVE_UP_AFTER = 75000;
+
 async function getJson(url) {
-    const response = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+    const stop = new AbortController();
+    const timer = setTimeout(() => stop.abort(), GIVE_UP_AFTER);
+    let response;
+    try {
+        response = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' }, signal: stop.signal });
+    } catch (error) {
+        throw new Error(stop.signal.aborted ? 'no answer came in time' : 'the site could not be reached');
+    } finally {
+        clearTimeout(timer);
+    }
     let body = null;
     try { body = await response.json(); } catch { /* answered below */ }
     if (!response.ok || !body?.ok) {
@@ -80,29 +94,40 @@ function edgesOf(positions, faceStarts) {
     let span = 0;
     for (let k = 0; k < positions.length; k++) span = Math.max(span, Math.abs(positions[k]));
     const step = (span || 1) * 1e-6;
-    const key = (v) => `${Math.round(positions[v * 3] / step)},${Math.round(positions[v * 3 + 1] / step)},${Math.round(positions[v * 3 + 2] / step)}`;
+    // Each corner as a number for the point it is at (corners at one point
+    // share it), so that a side is two numbers, not two strings.
+    const welded = new Map();
+    const ids = new Uint32Array(count * 3);
+    for (let v = 0; v < count * 3; v++) {
+        const text = `${Math.round(positions[v * 3] / step)},${Math.round(positions[v * 3 + 1] / step)},${Math.round(positions[v * 3 + 2] / step)}`;
+        let id = welded.get(text);
+        if (id === undefined) { id = welded.size; welded.set(text, id); }
+        ids[v] = id;
+    }
+    const key = (v) => ids[v];
+    const many = welded.size + 1;
     const sides = new Map();
     let face = 0;
     for (let t = 0; t < count; t++) {
         while (face + 1 < faceStarts.length && faceStarts[face + 1] <= t) face++;
-        const keys = [key(t * 3), key(t * 3 + 1), key(t * 3 + 2)];
+        const keys = [ids[t * 3], ids[t * 3 + 1], ids[t * 3 + 2]];
         for (let e = 0; e < 3; e++) {
             const [a, b] = [keys[e], keys[(e + 1) % 3]];
             if (a === b) continue;
-            const id = a < b ? `${a}|${b}` : `${b}|${a}`;
+            const id = a < b ? a * many + b : b * many + a;
             let side = sides.get(id);
             if (!side) {
-                side = { a, b, from: t * 3 + e, to: t * 3 + (e + 1) % 3, faces: new Set(), uses: 0 };
+                side = { a, b, from: t * 3 + e, to: t * 3 + (e + 1) % 3, faces: [], uses: 0 };
                 sides.set(id, side);
             }
-            side.faces.add(face);
+            if (!side.faces.includes(face)) side.faces.push(face);
             side.uses++;
         }
     }
     const groups = new Map();
     for (const side of sides.values()) {
-        if (side.faces.size < 2 && side.uses !== 1) continue;
-        const pair = [...side.faces].sort((x, y) => x - y).join('|');
+        if (side.faces.length < 2 && side.uses !== 1) continue;
+        const pair = side.faces.slice().sort((x, y) => x - y).join('|');
         if (!groups.has(pair)) groups.set(pair, []);
         groups.get(pair).push(side);
     }
@@ -142,49 +167,61 @@ function edgesOf(positions, faceStarts) {
     return { edges: out.length ? Float32Array.from(out) : null, edgeStarts: Uint32Array.from(starts) };
 }
 
-// One part as the viewer draws a body, placed by `transform` (Onshape's
-// row-major 4x4, in metres) when it is an assembly occurrence.
-function bodyOf(part, name, transform = null) {
-    let triangles = floats(part.positions);
-    let normals = floats(part.normals);
-    if (transform) {
-        const m = transform;
-        triangles = triangles.slice();
-        for (let k = 0; k < triangles.length; k += 3) {
-            const [x, y, z] = [triangles[k], triangles[k + 1], triangles[k + 2]];
-            triangles[k] = m[0] * x + m[1] * y + m[2] * z + m[3] * 100;
-            triangles[k + 1] = m[4] * x + m[5] * y + m[6] * z + m[7] * 100;
-            triangles[k + 2] = m[8] * x + m[9] * y + m[10] * z + m[11] * 100;
-        }
-        if (normals) {
-            normals = normals.slice();
-            for (let k = 0; k < normals.length; k += 3) {
-                const [x, y, z] = [normals[k], normals[k + 1], normals[k + 2]];
-                normals[k] = m[0] * x + m[1] * y + m[2] * z;
-                normals[k + 1] = m[4] * x + m[5] * y + m[6] * z;
-                normals[k + 2] = m[8] * x + m[9] * y + m[10] * z;
-            }
-        }
-    }
+// One part as the viewer draws it, worked out once however many times an
+// assembly places it: its triangles, normals, faces, edges and colours, in
+// the part's own coordinates (centimetres).
+function partShape(part) {
+    const triangles = floats(part.positions);
+    const normals = floats(part.normals);
     const faceStarts = Uint32Array.from(part.faceStarts || [0]);
-    const body = {
-        name, triangles, normals, faceStarts,
-        ...edgesOf(triangles, faceStarts),
-        color: part.color || null,
-        hidden: Boolean(part.hidden),
-        appearanceName: null,
-        material: part.material || null,
-        density: part.density || null,
-    };
+    let colors = null;
     if (part.faceColors) {
-        const colors = new Float32Array(triangles.length);
+        colors = new Float32Array(triangles.length);
         part.faceColors.forEach((rgb, k) => {
             const from = faceStarts[k] * 9;
             const to = k + 1 < faceStarts.length ? faceStarts[k + 1] * 9 : colors.length;
             for (let v = from; v < to; v += 3) colors.set(rgb || part.color || [0.63, 0.63, 0.63], v);
         });
-        body.colors = colors;
     }
+    return { triangles, normals, faceStarts, colors, ...edgesOf(triangles, faceStarts) };
+}
+
+// Points (x, y, z, x, y, z, ...) moved by Onshape's row-major 4x4 (metres),
+// or only turned by it for directions.
+function placed(values, m, turnOnly = false) {
+    if (!values) return values;
+    const out = new Float32Array(values.length);
+    const shift = turnOnly ? 0 : 100;
+    for (let k = 0; k < values.length; k += 3) {
+        const x = values[k];
+        const y = values[k + 1];
+        const z = values[k + 2];
+        out[k] = m[0] * x + m[1] * y + m[2] * z + m[3] * shift;
+        out[k + 1] = m[4] * x + m[5] * y + m[6] * z + m[7] * shift;
+        out[k + 2] = m[8] * x + m[9] * y + m[10] * z + m[11] * shift;
+    }
+    return out;
+}
+
+// One part as the viewer draws a body, placed by `transform` (Onshape's
+// row-major 4x4, in metres) when it is an assembly occurrence.
+function bodyOf(part, shape, name, transform = null) {
+    const body = {
+        name,
+        triangles: transform ? placed(shape.triangles, transform) : shape.triangles,
+        normals: transform ? placed(shape.normals, transform, true) : shape.normals,
+        faceStarts: shape.faceStarts,
+        edges: transform ? placed(shape.edges, transform) : shape.edges,
+        edgeStarts: shape.edgeStarts,
+        color: part.color || null,
+        // Glass and other see-through appearances.
+        opacity: typeof part.opacity === 'number' && part.opacity < 0.99 ? part.opacity : null,
+        hidden: Boolean(part.hidden),
+        appearanceName: null,
+        material: part.material || null,
+        density: part.density || null,
+    };
+    if (shape.colors) body.colors = shape.colors;
     return body;
 }
 
@@ -209,26 +246,35 @@ const UNITS = { inch: 'in', foot: 'in', yard: 'in', millimeter: 'mm', centimeter
 
 // A tab's answer as the design the viewer draws. A Part Studio's feature
 // list comes apart, when the timeline is opened, so its timeline is null.
-function designOf(data) {
+async function designOf(data, status = () => {}) {
     const base = {
         name: data.tab.name, rootName: null, timeline: data.features ? stepsOf(data.features) : null,
         unit: UNITS[String(data.tab.units || '').toLowerCase()] || 'mm',
         hiddenBodies: [], references: [], upAxis: 'z', material: null, picture: null,
     };
     if (data.kind === 'PARTSTUDIO') {
-        const bodies = data.bodies.map((part) => bodyOf(part, part.name || 'Part'));
+        const bodies = data.bodies.map((part) => bodyOf(part, partShape(part), part.name || 'Part'));
         return { ...base, components: [{ name: null, bodies, sketches: [], planes: [], hidden: [] }] };
     }
     // An assembly: each instance at its top level is a component in the
     // browser, holding its parts placed where the assembly puts them.
     const groups = new Map();
-    for (const occurrence of data.occurrences) {
+    const shapes = new Map();
+    let last = performance.now();
+    for (const [k, occurrence] of data.occurrences.entries()) {
         const part = data.parts[occurrence.part];
         if (!part) continue;
+        // A big assembly takes a while: let the page breathe and say so.
+        if (performance.now() - last > 40) {
+            status(`Placing parts (${k} of ${data.occurrences.length})…`);
+            await new Promise((resolve) => setTimeout(resolve));
+            last = performance.now();
+        }
+        if (!shapes.has(occurrence.part)) shapes.set(occurrence.part, partShape(part));
         const top = occurrence.path[0] || part.name;
         if (!groups.has(top)) groups.set(top, { name: top, label: top, bodies: [], sketches: [], planes: [], hidden: [] });
         const name = occurrence.path.length > 1 ? occurrence.path.slice(1).join(' / ') : (part.name || top);
-        const body = bodyOf(part, name, occurrence.transform);
+        const body = bodyOf(part, shapes.get(occurrence.part), name, occurrence.transform);
         // Hiding a part in its Part Studio doesn't hide it in an assembly.
         body.hidden = Boolean(occurrence.hidden);
         groups.get(top).bodies.push(body);
@@ -237,13 +283,28 @@ function designOf(data) {
     // Mates as joints between the components, frames in centimetres.
     const indexOf = (name) => { const k = components.findIndex((c, i) => i && c.name === name); return k > 0 ? k : null; };
     const cm = (v) => v.map((x) => x * 100);
-    const joints = (data.joints || []).map((joint) => ({
-        name: joint.name, type: joint.type, label: joint.label,
-        a: indexOf(joint.a), b: indexOf(joint.b),
-        origin: cm(joint.origin), x: joint.x, z: joint.z,
-    })).filter((joint) => joint.a !== null && joint.b !== null);
+    // A side with no name is the assembly's origin (null, the ground); a
+    // side whose part isn't drawn drops the joint.
+    const side = (name) => (name === null || name === undefined ? { k: null, ok: true } : { k: indexOf(name), ok: indexOf(name) !== null });
+    const kept = [];
+    for (const joint of data.joints || []) {
+        const a = side(joint.a);
+        const b = side(joint.b);
+        if (!a.ok || !b.ok || a.k === b.k) continue;
+        kept.push({
+            id: joint.id, name: joint.name, type: joint.type, label: joint.label,
+            a: a.k, b: b.k, origin: cm(joint.origin), x: joint.x, z: joint.z,
+        });
+    }
+    // Gear, rack, screw and linear relations, by the joints they tie;
+    // lengths in centimetres.
+    const at = new Map(kept.map((joint, k) => [joint.id, k]));
+    const relations = (data.relations || []).filter((r) => at.has(r.first) && at.has(r.second)).map((r) => ({
+        name: r.name, kind: r.kind, first: at.get(r.first), second: at.get(r.second),
+        ratio: r.ratio, length: r.length === undefined ? undefined : r.length * 100,
+    }));
     const grounded = (data.fixed || []).map(indexOf).filter((k) => k !== null);
-    return { ...base, components, joints, grounded };
+    return { ...base, components, joints: kept, relations, grounded };
 }
 
 export function init(card) {
@@ -269,6 +330,7 @@ export function init(card) {
         button.setAttribute('aria-selected', 'true');
         current?.destroy();
         current = null;
+        status('');
         const host = el('div', 'rv-zip-viewer rv-onshape-viewer');
         const head = el('div', 'rv-zip-viewer-head');
         head.append(el('span', 'rv-zip-viewer-name', tab.name), el('span', 'rv-zip-viewer-summary', ''));
@@ -289,12 +351,38 @@ export function init(card) {
                 : ONSHAPE.history,
             async load(update) {
                 update(`Reading ${tab.name} from Onshape…`);
-                return getJson(tab.url);
+                // The first read of a big tab can take Onshape a while.
+                const slow = setTimeout(() => update(`Still reading ${tab.name}: Onshape takes a while with a big tab the first time…`), 10000);
+                try {
+                    return await getJson(tab.url);
+                } finally {
+                    clearTimeout(slow);
+                }
             },
-            read: async (data) => designOf(data),
+            async read(data, update) {
+                const design = await designOf(data, update);
+                // Said once the parts are placed, so their progress lines
+                // don't write over it.
+                if (data.pending) {
+                    setTimeout(() => {
+                        if (picked === button) status(`Onshape was slow with ${data.pending} Part Studio${data.pending === 1 ? '' : 's'} this tab uses, so some parts aren't shown yet. Open the tab again to load them.`);
+                    }, 100);
+                }
+                return design;
+            },
             timelineButton: 'Show the feature list',
             timelineButtonTitle: 'Read this Part Studio\'s features from Onshape',
-            loadTimeline: async () => stepsOf((await getJson(tab.featuresUrl)).features),
+            loadTimeline: async () => {
+                const answer = await getJson(tab.featuresUrl);
+                // The sketches' curves come with the feature list, so the
+                // timeline lights each sketch up as Fusion's does.
+                const sketches = (answer.sketches || []).map((sketch) => ({
+                    name: sketch.name,
+                    lines: new Float32Array(sketch.lines),
+                    lineStarts: new Uint32Array(sketch.starts),
+                }));
+                return { steps: stepsOf(answer.features), sketches };
+            },
         });
     }
 

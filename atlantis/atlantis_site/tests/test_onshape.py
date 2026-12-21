@@ -196,3 +196,117 @@ class OnshapePreviewTests(BaseTestCase):
 		self.client.force_login(make_user("nobody"))
 		response = self.client.get(reverse("onshape_document", args=[self.project.id]))
 		self.assertNotEqual(response.status_code, 200)
+
+
+class OnshapeAppearanceTests(BaseTestCase):
+	def test_face_and_part_appearances_are_read_as_onshape_sends_them(self):
+		vector = lambda x, y, z: {"btType": "BTVector3d-389", "x": x, "y": y, "z": z}
+		faces = {"bodies": [{"id": "P1", "name": "Part 1", "appearance": {"color": "O2G0", "opacity": 255}, "faces": [
+			{"id": "F1", "appearance": None, "facets": [{"vertices": [vector(0, 0, 0), vector(0.01, 0, 0), vector(0, 0.01, 0)], "normals": [vector(0, 0, 1)] * 3}]},
+			{"id": "F2", "appearance": {"color": "/wAA", "opacity": 255}, "facets": [{"vertices": [vector(0, 0, 0), vector(0.01, 0, 0), vector(0, 0, 0.01)], "normals": [vector(0, -1, 0)] * 3}]},
+		]}]}
+		parts = [{"partId": "P1", "name": "Lens", "appearance": {"color": {"red": 59, "green": 97, "blue": 180}, "opacity": 128}}]
+		body = onshape._meshed_parts(faces, parts)[0]
+		self.assertEqual(body["name"], "Lens")
+		self.assertAlmostEqual(body["color"][0], 59 / 255)
+		self.assertAlmostEqual(body["opacity"], 128 / 255)
+		self.assertEqual(body["faceColors"], [None, [1.0, 0.0, 0.0]])
+
+	def test_meshes_are_asked_for_at_preview_detail(self):
+		faces, _ = onshape._mesh_requests("d" * 24, "w", "w" * 24, "e" * 24)
+		self.assertEqual(faces[1]["chordTolerance"], "0.0001")
+		self.assertEqual(faces[1]["angleTolerance"], "0.26")
+
+	def test_meshes_with_an_index_table_read_the_same_triangles(self):
+		vector = lambda x, y, z: {"btType": "BTVector3d-389", "x": x, "y": y, "z": z}
+		faces = {"facetPoints": [vector(0, 0, 0), vector(0.01, 0, 0), vector(0, 0.01, 0)], "bodies": [{"id": "P1", "facetPoints": [],
+			"faces": [{"id": "F1", "facets": [{"indices": [0, 1, 2], "normals": [], "vertices": []}]}]}]}
+		body = onshape._bodies_from_faces(faces)[0]
+		positions = base64.b64decode(body["positions"])
+		self.assertEqual(len(positions), 9 * 4)
+		normals = __import__("struct").unpack("<9f", base64.b64decode(body["normals"]))
+		self.assertAlmostEqual(normals[2], 1.0)
+
+	def test_sketch_curves_are_drawn_as_line_pieces(self):
+		answer = {"sketches": [{"sketch": "Sketch 1", "geomEntities": [
+			{"entityType": "point", "point": [0, 0, 0]},
+			{"entityType": "lineSegment", "startPoint": [0, 0, 0], "endPoint": [0.01, 0, 0]},
+			{"entityType": "circle", "center": [0, 0, 0], "radius": 0.01, "startPoint": [0.01, 0, 0], "startVector": [0, 1, 0]},
+			{"entityType": "lineSegment", "isConstruction": True, "startPoint": [0, 0, 0], "endPoint": [0, 0.01, 0]},
+		]}]}
+		sketch = onshape._sketches(answer)[0]
+		self.assertEqual(sketch["name"], "Sketch 1")
+		self.assertEqual(sketch["starts"], [0, 1])
+		self.assertEqual(len(sketch["lines"]) // 6, 1 + onshape.SKETCH_SEGMENTS)
+		self.assertAlmostEqual(sketch["lines"][3], 1.0)
+
+	def test_an_arc_without_its_length_takes_its_angle_from_its_ends(self):
+		arc = {"entityType": "arc", "center": [0, 0, 0], "radius": 1, "startPoint": [1, 0, 0],
+			"endPoint": [0, 1, 0], "startVector": [0, -1, 0]}
+		points = onshape._curve_points(arc)
+		# Setting off downwards, it goes the long way round: three quarters.
+		self.assertAlmostEqual(points[len(points) // 2][0], -0.7071, places=3)
+		self.assertAlmostEqual(points[-1][1], 1.0)
+
+
+def _entity(occurrence, origin, z):
+	return {"matedOccurrence": [occurrence] if occurrence else [], "matedCS": {"origin": origin, "xAxis": [1, 0, 0], "zAxis": z}}
+
+
+GEARED = {"rootAssembly": {
+	"instances": [
+		{"id": "B", "name": "Base <1>", "type": "Part", "partId": "JHD", "elementId": PS, "documentId": DID, "documentMicroversion": "d" * 24},
+		{"id": "G1", "name": "Gear <1>", "type": "Part", "partId": "JHD", "elementId": PS, "documentId": DID, "documentMicroversion": "d" * 24},
+		{"id": "G2", "name": "Gear <2>", "type": "Part", "partId": "JHD", "elementId": PS, "documentId": DID, "documentMicroversion": "d" * 24},
+	],
+	"occurrences": [{"path": [k], "transform": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0.5, 0, 0, 0, 1]} for k in ("B", "G1", "G2")],
+	"features": [
+		{"id": "M0", "featureType": "mate", "featureData": {"name": "Fastened 1", "mateType": "FASTENED",
+			"matedEntities": [_entity("B", [0, 0, -0.5], [0, 0, 1]), _entity(None, [0, 0, 0], [0, 0, 1])]}},
+		{"id": "M1", "featureType": "mate", "featureData": {"name": "Revolute 1", "mateType": "REVOLUTE",
+			"matedEntities": [_entity("G1", [0, 0, 0], [0, 0, 1]), _entity("B", [0, 0, 0], [0, 0, 1])]}},
+		{"id": "M2", "featureType": "mate", "featureData": {"name": "Revolute 2", "mateType": "REVOLUTE",
+			"matedEntities": [_entity("G2", [0.03, 0, 0], [0, 0, 1]), _entity("B", [0.03, 0, 0], [0, 0, 1])]}},
+		{"id": "M3", "featureType": "mate", "featureData": {"name": "Revolute 3", "mateType": "REVOLUTE",
+			"matedEntities": [_entity("B", [0.06, 0, 0], [0, 0, 1])]}},
+		{"id": "R1", "featureType": "mateRelation", "featureData": {"name": "Gear 1", "relationType": "GEAR",
+			"relationRatio": 2.0, "reverseDirection": True, "mates": [{"featureId": "M1"}, {"featureId": "M2"}]}},
+		{"id": "R2", "featureType": "mateRelation", "featureData": {"name": "Rack 1", "relationType": "RACK_AND_PINION",
+			"relationLength": 0.01, "mates": [{"featureId": "M1"}, {"featureId": "M2"}]}},
+	],
+}, "subAssemblies": []}
+
+
+class OnshapeMateTests(BaseTestCase):
+	def structure(self):
+		return onshape._assembly_structure(GEARED, {"did": DID})
+
+	def test_a_mate_to_the_origin_holds_its_part_to_the_ground(self):
+		fastened = next(j for j in self.structure()["joints"] if j["name"] == "Fastened 1")
+		self.assertEqual(fastened["a"], "Base <1>")
+		self.assertIsNone(fastened["b"])
+		self.assertEqual(fastened["origin"], [0, 0, 0])
+
+	def test_gear_and_rack_relations_are_read_with_their_direction(self):
+		relations = {r["name"]: r for r in self.structure()["relations"]}
+		self.assertEqual(relations["Gear 1"], {"name": "Gear 1", "kind": "gear", "first": "M1", "second": "M2", "ratio": -2.0})
+		self.assertEqual(relations["Rack 1"]["kind"], "rack")
+		self.assertEqual(relations["Rack 1"]["length"], 0.01)
+
+	def test_a_mate_onshape_lost_a_side_of_is_shown_failed_and_not_followed(self):
+		structure = self.structure()
+		self.assertNotIn("Revolute 3", [j["name"] for j in structure["joints"]])
+		self.assertTrue(next(f for f in structure["features"] if f["name"] == "Revolute 3")["failed"])
+		self.assertEqual(next(f for f in structure["features"] if f["name"] == "Gear 1")["settings"][0], ["Relation", "Gear"])
+
+	@override_settings(ONSHAPE_ACCESS_KEY="key", ONSHAPE_SECRET_KEY="secret")
+	def test_onshape_too_slow_is_reported_as_still_loading_and_not_remembered(self):
+		import requests
+
+		caller = onshape.Caller(None)
+		with patch.object(onshape.Caller, "_fetch", return_value=requests.Timeout("read timed out")):
+			result = caller.many([("/partstudios/d/x/w/y/e/z/tessellatedfaces", None)])[0]
+		self.assertIsInstance(result, onshape.OnshapeError)
+		self.assertEqual(result.kind, "slow")
+		onshape._remember_failure("onshape:test:slow", result)
+		self.assertIsNone(cache.get("onshape:test:slow"))

@@ -13,7 +13,7 @@ import { readFreeCADFile } from './freecad_format.js';
 
 // A worker built from text, since a worker's script must be same-origin; it
 // loads occt-import-js from `base` (the card's data-occt-base) and meshes one
-// BREP or STEP file per message. Also used for STEP files in the zip pane.
+// BREP, STEP or IGES file per message. Also used for those in the zip pane.
 export function mesher(base) {
     const source = `
         importScripts(${JSON.stringify(`${base}occt-import-js.js`)});
@@ -23,9 +23,9 @@ export function mesher(base) {
         onmessage = async ({ data }) => {
             try {
                 const occt = await ready;
-                const read = data.format === 'step' ? occt.ReadStepFile : occt.ReadBrepFile;
+                const read = { step: occt.ReadStepFile, iges: occt.ReadIgesFile }[data.format] || occt.ReadBrepFile;
                 const result = read(new Uint8Array(data.bytes), params);
-                if (!result.success) throw new Error("OpenCascade couldn't read a shape");
+                if (!result.success) throw new Error("it holds no shape this preview can read");
                 const meshes = result.meshes.map((mesh) => ({
                     position: Float32Array.from(mesh.attributes.position.array),
                     normal: mesh.attributes.normal ? Float32Array.from(mesh.attributes.normal.array) : null,
@@ -37,7 +37,8 @@ export function mesher(base) {
                     faceColors: mesh.brep_faces.map((face) => face.color || null),
                 }));
                 const buffers = meshes.flatMap((m) => [m.position.buffer, m.index.buffer, ...(m.normal ? [m.normal.buffer] : [])]);
-                postMessage({ id: data.id, meshes }, buffers);
+                // A STEP file's assembly tree: names, and which meshes each holds.
+                postMessage({ id: data.id, meshes, root: result.root || null }, buffers);
             } catch (error) {
                 postMessage({ id: data.id, error: String((error && error.message) || error) });
             }
@@ -58,7 +59,7 @@ export function mesher(base) {
         waiting.delete(data.id);
         if (!job) return;
         if (data.error) job.reject(new Error(data.error));
-        else job.resolve(data.meshes);
+        else job.resolve(Object.assign(data.meshes, { root: data.root }));
     };
     // A script or WebAssembly file that won't load stops every job.
     worker.onerror = (event) => { event.preventDefault(); fail(new Error("the shape reader couldn't load")); };
@@ -79,10 +80,11 @@ export function mesher(base) {
 
 const FREECAD = {
     name: 'FreeCAD',
+    properties: true,
     // FreeCAD saves every shape exactly, so all of it can be drawn; only a
     // body left out to save time, or saved in binary, has no preview.
-    hiddenNote: (label) => `${label} was hidden when the design was saved and is too large to prepare as well, or is stored in a form this preview can't read. Open the file in FreeCAD to see it.`,
-    noTimeline: 'No features: this document has no modelling history to show.',
+    hiddenNote: (label) => `${label}: hidden when saved, or too large to preview.`,
+    noTimeline: 'No features: no history saved.',
     history: (count) => (count ? `${count} feature${count === 1 ? '' : 's'}` : 'no features'),
     featureNote: () => 'Read-only, as saved in the file.',
 };
@@ -95,7 +97,7 @@ export function init(card, extra = {}) {
         async read(buffer, status) {
             worker = mesher(card.dataset.occtBase);
             try {
-                return await readFreeCADFile(buffer, (bytes) => worker.mesh(bytes), { status });
+                return await readFreeCADFile(buffer, (bytes) => worker.mesh(bytes), { status, sibling: extra.sibling || null });
             } finally {
                 worker.stop();
             }

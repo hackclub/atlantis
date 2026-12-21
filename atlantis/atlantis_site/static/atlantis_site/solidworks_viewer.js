@@ -16,10 +16,11 @@ import { readSolidWorksFile } from './solidworks_format.js';
 
 const SOLIDWORKS = {
     name: 'SolidWorks',
-    hiddenNote: (label) => `${label} isn't in the file's display data, or its place in the assembly couldn't be read. Open the file in SolidWorks to see it.`,
-    noTimeline: 'No features: this file has no feature list saved with it.',
+    properties: true,
+    hiddenNote: (label) => `${label}: not in the file's display data.`,
+    noTimeline: 'No features: none saved in this file.',
     history: (count) => (count ? `${count} feature${count === 1 ? '' : 's'}` : 'no features'),
-    featureNote: () => 'Names and dimensions as saved in the file. The other settings of a feature are only readable in SolidWorks.',
+    featureNote: () => 'Names and dimensions, as saved.',
 };
 
 // `extra` overrides any of SOLIDWORKS's fields, as the zip pane does with
