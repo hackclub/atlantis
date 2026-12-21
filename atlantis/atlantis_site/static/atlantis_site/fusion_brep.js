@@ -1793,8 +1793,24 @@ function bodiesOf(records, indices) {
             edges: place(edges, false),
             edgeStarts: Uint32Array.from(edgeStarts),
             faces: faces.length,
+            // The appearance each face was given on its own, by the id the
+            // design knows it by (null for one that has the body's).
+            faceMaterials: faces.map((face) => materialOf(records, face)),
         });
     }
     return bodies;
+}
+
+// A face's own appearance: Fusion tags it with an attribute naming the
+// design's material record.
+function materialOf(records, index) {
+    for (let at = values(records[index], 'p')[0], n = 0; at >= 0 && records[at] && n < 32; n++) {
+        const record = records[at];
+        if (!typeOf(record).endsWith('attrib')) return null;
+        const strings = record.filter((token) => token[0] === 's').map((token) => token[1]);
+        if (strings[0] === 'NEUTRON_Material_attrib_def' && /^[0-9a-f-]{36}$/.test(strings[1] || '')) return strings[1];
+        at = values(record, 'p')[1];
+    }
+    return null;
 }
 

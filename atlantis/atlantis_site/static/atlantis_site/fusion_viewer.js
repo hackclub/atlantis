@@ -125,6 +125,8 @@ export const FUSION = {
 // rollback shows them. Only a design whose bodies all sit in one component
 // rolls back its bodies; the others roll back their sketches only.
 function withHistory(design) {
+    if (design.links?.length) return withLinks(design);
+    if (design.componentHistories && design.timeline.length) return withComponentHistories(design);
     const holding = design.components.filter((component) => component.bodies.length);
     if (holding.length !== 1 || !design.timeline.length || !design.brepHistory) return design;
     const component = holding[0];
@@ -145,7 +147,7 @@ function withHistory(design) {
             return { bodies: null, note: "The file doesn't keep the bodies as they were here, so they're shown finished." };
         }
         return {
-            bodies: states(number).map((body) => ({ component: at, body })),
+            bodies: (await states(number)).map((body) => ({ component: at, body })),
             replaces: (body) => own.has(body),
         };
     };
@@ -153,24 +155,133 @@ function withHistory(design) {
     return design;
 }
 
-// Small icons in the spirit of Fusion's own. Fixed markup, never file data.
+// An assembly keeps each component's history in that component's own B-rep
+// file, and each timeline feature is a state of the one it changed. A
+// feature's id can turn up in more than one component's history (each
+// counts its own); it belongs to the one whose record comes last before
+// the feature in the design.
+function withComponentHistories(design) {
+    let loading = null;
+    design.rollback = async (count) => {
+        loading ||= design.componentHistories().catch((error) => { loading = null; throw error; });
+        const histories = await loading;
+        if (!histories.some(Boolean)) throw new Error('this file keeps no history to roll back with');
+        const sections = design.componentSections || [];
+        const owner = (step) => {
+            const candidates = histories.map((h, k) => (h && h.states.includes(step.id) ? k : -1)).filter((k) => k >= 0);
+            if (candidates.length < 2) return candidates[0] ?? -1;
+            const before = candidates.filter((k) => sections[k] >= 0 && sections[k] <= step.at);
+            const pick = (list) => list.reduce((best, k) => (sections[k] > sections[best] ? k : best), list[0]);
+            return before.length ? pick(before) : candidates[0];
+        };
+        const done = design.timeline.slice(0, count).filter((step) => Number.isFinite(step.id) && step.id >= 0);
+        const bodies = [];
+        const replaced = new Set();
+        let kept = false;
+        for (let k = 0; k < histories.length; k++) {
+            const states = histories[k];
+            if (!states) continue;
+            const own = done.filter((step) => owner(step) === k).map((step) => step.id);
+            // Before its first feature the component has no bodies yet.
+            const number = own.length ? Math.max(...own) : -Infinity;
+            if (number !== -Infinity && !states.states.includes(number)) {
+                kept = true;
+                continue;
+            }
+            for (const body of await states(number)) bodies.push({ component: k, body });
+            for (const body of design.components[k].bodies) replaced.add(body);
+        }
+        return {
+            bodies,
+            replaces: (body) => replaced.has(body),
+            note: kept ? "Some components' files don't keep their bodies as they were here, so those are shown finished." : null,
+        };
+    };
+    design.rollbackLive = true;
+    return design;
+}
+
+// An assembly of linked designs: each rolls back along its own steps, which
+// follow its insert step in the timeline, and before that step it isn't
+// there at all.
+function withLinks(design) {
+    const parts = design.links.map((link) => {
+        const own = withHistory({
+            components: design.components.slice(link.first, link.first + link.count),
+            timeline: link.design.timeline || [],
+            brepHistory: link.design.brepHistory,
+            componentHistories: link.design.componentHistories,
+            componentSections: link.design.componentSections,
+        });
+        return { link, own, components: new Set(design.components.slice(link.first, link.first + link.count)) };
+    });
+    design.rollback = async (count) => {
+        const done = design.timeline.slice(0, count);
+        const bodies = [];
+        const replaced = new Set();
+        const notes = [];
+        for (const [k, { link, own, components }] of parts.entries()) {
+            const inserted = done.some((step) => step.link === k && !step.linked);
+            const steps = done.filter((step) => step.link === k && step.linked).length;
+            const mine = (body) => [...components].some((component) => component.bodies.includes(body));
+            if (!inserted) {
+                for (const component of components) for (const body of component.bodies) replaced.add(body);
+                continue;
+            }
+            if (steps >= (link.design.timeline || []).length || !own.rollback) continue;
+            const state = await own.rollback(steps);
+            if (!state.bodies) { if (state.note) notes.push(state.note); continue; }
+            for (const { component, body } of state.bodies) bodies.push({ component: component + link.first, body });
+            for (const component of components) for (const body of component.bodies) if (state.replaces(body) || mine(body)) replaced.add(body);
+            if (state.note) notes.push(state.note);
+        }
+        return { bodies, replaces: (body) => replaced.has(body), note: notes[0] || null };
+    };
+    design.rollbackLive = true;
+    return design;
+}
+
+// Small icons in the spirit of Fusion's own timeline: solids in a pale
+// steel blue, the part a feature works on in orange, directions in a deep
+// blue, sketches on a white sheet and construction geometry in amber.
+// Drawn here, fixed markup, never file data.
 const SVG = (inner) => `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">${inner}</svg>`;
-const BLOCK = '<path d="M2.5 6.5L8 4l5.5 2.5v5L8 14l-5.5-2.5z" fill="#d9b36c" stroke="#7a5a22" stroke-width=".8"/><path d="M2.5 6.5L8 9l5.5-2.5M8 9v5" fill="none" stroke="#7a5a22" stroke-width=".8"/>';
+const STEEL = 'fill="#c9d8ea" stroke="#3f6894" stroke-width=".8" stroke-linejoin="round"';
+const LIGHT = 'fill="#e9f0f8" stroke="#3f6894" stroke-width=".8" stroke-linejoin="round"';
+const HOT = 'fill="#f5a23a" stroke="#a85a07" stroke-width=".7" stroke-linejoin="round"';
+const ARROW = 'fill="none" stroke="#1b5fb3" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"';
+// A block seen from above and to the side: its top, then its two sides.
+const BLOCK = (top = LIGHT) => `<path d="M2.5 6.2 8 3.7l5.5 2.5L8 8.7z" ${top}/><path d="M2.5 6.2 8 8.7v5L2.5 11.2z" ${STEEL}/><path d="M13.5 6.2 8 8.7v5l5.5-2.5z" ${STEEL}/>`;
 const ICONS = {
-    sketch: SVG('<rect x="1.5" y="2.5" width="11" height="11" fill="#e3effb" stroke="#2f7fd1"/><path d="M1.5 6.5h11M1.5 10h11M5 2.5v11M8.7 2.5v11" stroke="#9cc3ea" stroke-width=".6"/><path d="M7 12l1-2.6 5.6-5.6 1.6 1.6-5.6 5.6z" fill="#f2a93b" stroke="#7a4d0c" stroke-width=".6"/>'),
-    extrude: SVG(`${BLOCK}<path d="M8 8V1.5M5.8 3.7L8 1.5l2.2 2.2" fill="none" stroke="#1f6fc5" stroke-width="1.4"/>`),
-    revolve: SVG(`${BLOCK}<path d="M3 4.5a6 3 0 0 1 10 0" fill="none" stroke="#1f6fc5" stroke-width="1.3"/><path d="M13.6 2.4l-.6 2.2-2.2-.5" fill="none" stroke="#1f6fc5" stroke-width="1.2"/>`),
-    hole: SVG(`${BLOCK}<ellipse cx="8" cy="6.5" rx="2.3" ry="1.1" fill="#4a3a1c"/>`),
-    fillet: SVG('<path d="M2.5 13.5V4.5h5a6 6 0 0 1 6 6v3z" fill="#d9b36c" stroke="#7a5a22" stroke-width=".8"/><path d="M7.5 4.5a6 6 0 0 1 6 6" fill="none" stroke="#1f6fc5" stroke-width="1.4"/>'),
-    chamfer: SVG('<path d="M2.5 13.5V4.5h6l5 5v4z" fill="#d9b36c" stroke="#7a5a22" stroke-width=".8"/><path d="M8.5 4.5l5 5" stroke="#1f6fc5" stroke-width="1.4"/>'),
-    combine: SVG('<rect x="2" y="2" width="8" height="8" fill="#d9b36c" stroke="#7a5a22" stroke-width=".8"/><rect x="6" y="6" width="8" height="8" fill="#c9a258" fill-opacity=".85" stroke="#7a5a22" stroke-width=".8"/>'),
-    move: SVG('<path d="M8 1.5v13M1.5 8h13M8 1.5L6 3.5M8 1.5l2 2M8 14.5l-2-2M8 14.5l2-2M1.5 8l2-2M1.5 8l2 2M14.5 8l-2-2M14.5 8l-2 2" fill="none" stroke="#1f6fc5" stroke-width="1.3"/>'),
-    split: SVG(`${BLOCK}<path d="M1 9.5l14-4" stroke="#c0392b" stroke-width="1.3"/>`),
-    mirror: SVG('<path d="M2 3.5l4.5 2v7L2 10.5z" fill="#d9b36c" stroke="#7a5a22" stroke-width=".8"/><path d="M14 3.5l-4.5 2v7l4.5-2z" fill="#e8cf9c" stroke="#7a5a22" stroke-width=".8"/><path d="M8 1.5v13" stroke="#1f6fc5" stroke-dasharray="1.5 1.2"/>'),
-    pattern: SVG('<g fill="#d9b36c" stroke="#7a5a22" stroke-width=".7"><rect x="1.5" y="1.5" width="5" height="5"/><rect x="9.5" y="1.5" width="5" height="5"/><rect x="1.5" y="9.5" width="5" height="5"/><rect x="9.5" y="9.5" width="5" height="5"/></g>'),
-    shell: SVG('<path d="M2.5 4.5h11v9h-11z" fill="#d9b36c" stroke="#7a5a22" stroke-width=".8"/><path d="M4.5 4.5v7h7v-7" fill="#f6ead2" stroke="#7a5a22" stroke-width=".8"/>'),
-    plane: SVG('<path d="M1.5 11l4-6.5h9l-4 6.5z" fill="#f7d58c" fill-opacity=".85" stroke="#c07a12" stroke-width=".9"/>'),
-    other: SVG(BLOCK),
+    sketch: SVG('<rect x="1.5" y="2.5" width="11" height="11" rx=".5" fill="#fff" stroke="#1b6fc8"/><path d="M1.5 6.2h11M1.5 9.8h11M5.2 2.5v11M8.8 2.5v11" stroke="#a9cbef" stroke-width=".6"/><path d="M7.2 12.2l.9-2.5 5.4-5.4 1.6 1.6-5.4 5.4z" fill="#f5a23a" stroke="#8a4b05" stroke-width=".6"/><path d="M7.2 12.2l.9-2.5 1.6 1.6z" fill="#3b2a12"/>'),
+    extrude: SVG(`<path d="M2.5 9.2 8 6.7l5.5 2.5L8 11.7z" ${HOT}/><path d="M2.5 9.2 8 11.7v2.6L2.5 11.8z" ${STEEL}/><path d="M13.5 9.2 8 11.7v2.6l5.5-2.5z" ${STEEL}/><path d="M8 8.8V1.8M5.9 3.9 8 1.8l2.1 2.1" ${ARROW}/>`),
+    revolve: SVG(`<path d="M5 4.5h3.2v8.5H5z" ${HOT}/><path d="M10.5 3.2v10.6" stroke="#1b5fb3" stroke-width="1" stroke-dasharray="1.6 1.1"/><path d="M2.2 9.5a6.2 2.6 0 0 0 12 .6" ${ARROW}/><path d="M12.6 8.4l1.6 1.8-2.2.7" ${ARROW}/>`),
+    hole: SVG(`${BLOCK()}<ellipse cx="8" cy="6.2" rx="2.2" ry="1" ${HOT}/><path d="M8 7.2v3.6" stroke="#a85a07" stroke-width="1" stroke-dasharray="1.2 .9"/>`),
+    fillet: SVG(`<path d="M2.5 13.5V4.5h4.2a6.8 6.8 0 0 1 6.8 6.8v2.2z" ${STEEL}/><path d="M6.7 4.5a6.8 6.8 0 0 1 6.8 6.8h-2.4a4.4 4.4 0 0 0-4.4-4.4z" ${HOT}/>`),
+    chamfer: SVG(`<path d="M2.5 13.5V4.5h5.5l5.5 5.5v3.5z" ${STEEL}/><path d="M8 4.5l5.5 5.5-1.8 1.8L6.2 6.3z" ${HOT}/>`),
+    combine: SVG(`<path d="M1.8 2.8h7.6v7.6H1.8z" ${STEEL}/><path d="M6.6 5.6h7.6v7.6H6.6z" ${LIGHT} fill-opacity=".9"/><path d="M6.6 5.6h2.8v4.8H6.6z" ${HOT}/>`),
+    move: SVG('<path d="M8 1.6v12.8M1.6 8h12.8" fill="none" stroke="#1b5fb3" stroke-width="1.3"/><path d="M8 1.2 6 3.6h4zM8 14.8l-2-2.4h4zM1.2 8l2.4-2v4zM14.8 8l-2.4-2v4z" fill="#1b5fb3"/><circle cx="8" cy="8" r="1.7" fill="#f5a23a" stroke="#a85a07" stroke-width=".6"/>'),
+    moveFace: SVG(`${BLOCK(HOT)}<path d="M8 6.2V1.4M6.2 3.2 8 1.4l1.8 1.8" ${ARROW}/>`),
+    offsetFaces: SVG(`${BLOCK()}<path d="M2.5 6.2 8 3.7l5.5 2.5L8 8.7z" ${HOT} transform="translate(0 -1.6)"/>`),
+    split: SVG(`${BLOCK()}<path d="M1 10.5 15 5" stroke="#d0342c" stroke-width="1.4" stroke-linecap="round"/>`),
+    mirror: SVG(`<path d="M1.6 3.6l4.6 2v7.2L1.6 10.8z" ${STEEL}/><path d="M14.4 3.6l-4.6 2v7.2l4.6-2z" ${HOT}/><path d="M8 1.4v13.2" stroke="#1b5fb3" stroke-width="1" stroke-dasharray="1.6 1.1"/>`),
+    pattern: SVG(`<g ${STEEL}><rect x="1.5" y="1.5" width="5" height="5"/><rect x="9.5" y="1.5" width="5" height="5"/><rect x="1.5" y="9.5" width="5" height="5"/></g><rect x="9.5" y="9.5" width="5" height="5" ${HOT}/>`),
+    shell: SVG(`<path d="M2.5 4.5h11v9h-11z" ${STEEL}/><path d="M4.3 4.5v7.2h7.4V4.5" fill="#fff4e2" stroke="#a85a07" stroke-width=".8"/>`),
+    sweep: SVG(`<path d="M2 13c1.5-6 7-9.5 12-10" fill="none" stroke="#1b5fb3" stroke-width="1" stroke-dasharray="1.6 1.1"/><path d="M1.8 11.4l2.6-.8.8 2.6-2.6.8z" ${HOT}/><path d="M3.6 12.6c1.6-5.2 6.4-8.4 10.6-8.8" fill="none" stroke="#3f6894" stroke-width="2.6" stroke-linecap="round"/>`),
+    loft: SVG(`<path d="M2.5 12.5h5l4-8h-3z" ${STEEL}/><path d="M2 12.2h6l-.6 1.6H1.4z" ${HOT}/><path d="M8.6 4.2h3.8l-.5 1.2H8.1z" ${HOT}/>`),
+    draft: SVG(`<path d="M3.5 13.5 5.5 3.5h5l2 10z" ${STEEL}/><path d="M10.5 3.5l2 10h-2.2l-1.9-10z" ${HOT}/>`),
+    scale: SVG(`<rect x="1.5" y="7.5" width="5" height="5" ${STEEL}/><rect x="1.5" y="2.5" width="10" height="10" fill="none" stroke="#3f6894" stroke-width=".8" stroke-dasharray="1.4 1"/><path d="M7.2 6.8 12.8 1.6M10.2 1.6h2.6v2.6" ${ARROW}/>`),
+    emboss: SVG(`${BLOCK()}<path d="M5.6 5.4h4.8M8 5.4v2.4" stroke="#a85a07" stroke-width="1.6" stroke-linecap="round"/>`),
+    deleteFace: SVG(`${BLOCK()}<path d="M5.8 4.6l4.4 3.2M10.2 4.6 5.8 7.8" stroke="#d0342c" stroke-width="1.4" stroke-linecap="round"/>`),
+    primitive: SVG('<circle cx="8" cy="8" r="5.8" fill="#c9d8ea" stroke="#3f6894" stroke-width=".8"/><ellipse cx="8" cy="8" rx="5.8" ry="2" fill="none" stroke="#3f6894" stroke-width=".6"/><ellipse cx="6.2" cy="5.8" rx="1.8" ry="1.2" fill="#f5a23a" fill-opacity=".85"/>'),
+    base: SVG('<path d="M2.5 6.2 8 3.7l5.5 2.5v5L8 13.7l-5.5-2.5z" fill="#d6dde5" stroke="#5b6570" stroke-width=".8" stroke-linejoin="round"/><path d="M2.5 6.2 8 8.7l5.5-2.5M8 8.7v5M5.2 5l5.5 2.4M5.2 10.2 8 8.7l2.8 1.5" fill="none" stroke="#5b6570" stroke-width=".6"/>'),
+    component: SVG(`<rect x="1.5" y="4" width="8" height="8" rx=".8" ${STEEL}/><rect x="6.5" y="1.5" width="8" height="8" rx=".8" ${LIGHT}/><path d="M9 4.5h3M9 6.5h3" stroke="#3f6894" stroke-width=".8"/><path d="M10.5 10.5v4M8.5 12.5h4" stroke="#1b5fb3" stroke-width="1.4" stroke-linecap="round"/>`),
+    joint: SVG(`<path d="M1.5 9.5h5v5h-5z" ${STEEL}/><path d="M9.5 1.5h5v5h-5z" ${LIGHT}/><circle cx="8" cy="8" r="2.6" fill="#fff" stroke="#1b5fb3" stroke-width="1.2"/><circle cx="8" cy="8" r=".9" fill="#1b5fb3"/>`),
+    jointOrigin: SVG('<circle cx="8" cy="8" r="5" fill="#fff" stroke="#1b5fb3" stroke-width="1.1"/><path d="M8 3v10M3 8h10" stroke="#1b5fb3" stroke-width=".8"/><circle cx="8" cy="8" r="1.4" fill="#f5a23a" stroke="#a85a07" stroke-width=".5"/>'),
+    motion: SVG(`<circle cx="5" cy="9.5" r="3.4" ${STEEL}/><circle cx="11.5" cy="5" r="2.6" ${LIGHT}/><path d="M7.6 7.2l2-1.4" stroke="#1b5fb3" stroke-width="1.4" stroke-linecap="round"/>`),
+    canvas: SVG('<rect x="1.5" y="2.5" width="13" height="11" rx=".8" fill="#fff" stroke="#1b6fc8"/><path d="M2.5 12l4-4.5 3 3 2-2 2.5 3.5z" fill="#a9cbef" stroke="#1b6fc8" stroke-width=".6"/><circle cx="11" cy="5.5" r="1.2" fill="#f5a23a"/>'),
+    plane: SVG('<path d="M1.5 11l4-6.5h9l-4 6.5z" fill="#f7cd77" fill-opacity=".9" stroke="#b86e0b" stroke-width=".9" stroke-linejoin="round"/>'),
+    other: SVG(BLOCK()),
 };
 const BODY_ICON = SVG('<path d="M2.5 5L8 2.5 13.5 5v6L8 13.5 2.5 11z" fill="#c3cad2" stroke="#5b6570" stroke-width=".8"/><path d="M2.5 5L8 7.5 13.5 5M8 7.5v6" fill="none" stroke="#5b6570" stroke-width=".8"/>');
 const ORIGIN_ICON = SVG('<path d="M3 13V3M3 13h10M3 13l6-4" fill="none" stroke="#5b6570" stroke-width="1.2"/><path d="M3 3l-1.5 2h3zM13 13l-2-1.5v3z" fill="#5b6570"/>');
@@ -196,19 +307,37 @@ const KINDS = [
     ['fillet', /fillet|raccord|verrund|cong[ée]|empalme|arredond|zaokr/],
     ['chamfer', /chamfer|smuss|fase|chanfr|chafl/],
     ['combine', /combin|kombin|po[lł][aą]cz/],
+    ['moveFace', /^moveface/],
+    ['offsetFaces', /offsetface|pressp|press pull/],
+    ['deleteFace', /deleteface|^delete/],
+    ['jointOrigin', /jointorigin/],
+    ['joint', /joint|as-built|assemble|rigid/],
+    ['motion', /motionlink|motion/],
     ['move', /move|sposta|verschieb|d[ée]plac|mover|przesu/],
     ['split', /split|divid|teil|scinder|divis|podzi/],
     ['mirror', /mirror|specchi|spiegel|sym[ée]tr|simetr|lustr/],
     ['pattern', /pattern|serie|muster|r[ée]seau|patr[oó]n|padr[aã]o|szyk/],
     ['shell', /shell|gusci|wandung|coque|vaciado|casca|skorup/],
+    ['sweep', /sweep|ausf[uü]hr|balay|barrido|varred/],
+    ['loft', /loft|erhebung|lissage|solevaci|transi/],
+    ['draft', /draft|formschr|d[ée]pouille|desmold|sformo/],
+    ['scale', /scale|skalier|[ée]chelle|escala|scala/],
+    ['emboss', /emboss|pr[aä]g|bossel|relieve/],
+    ['primitive', /primitive|^sphere|^box$|^cylinder|^torus|^coil/],
+    ['base', /base ?feature|basisel|fonction de base/],
+    ['component', /createcomponent|^component/],
+    ['canvas', /canvas|decal|leinwand|toile|lienzo/],
     // A construction plane ("WorkPlane1" in the file).
     ['plane', /^(work|construction)?plane$|^ebene$|^piano$|^plan$|^plano$/],
 ];
 
 const TITLES = {
     sketch: 'Sketch', extrude: 'Extrude', revolve: 'Revolve', hole: 'Hole', fillet: 'Fillet', chamfer: 'Chamfer',
-    combine: 'Combine', move: 'Move/Copy', split: 'Split', mirror: 'Mirror', pattern: 'Pattern', shell: 'Shell',
-    plane: 'Construction Plane', other: 'Feature',
+    combine: 'Combine', move: 'Move/Copy', moveFace: 'Move Face', offsetFaces: 'Offset Faces', deleteFace: 'Delete Face',
+    split: 'Split', mirror: 'Mirror', pattern: 'Pattern', shell: 'Shell', sweep: 'Sweep', loft: 'Loft', draft: 'Draft',
+    scale: 'Scale', emboss: 'Emboss', primitive: 'Primitive', base: 'Base Feature', component: 'New Component',
+    joint: 'Joint', jointOrigin: 'Joint Origin', motion: 'Motion Link', canvas: 'Canvas', plane: 'Construction Plane',
+    other: 'Feature',
 };
 
 const ROLES = {
@@ -1762,6 +1891,7 @@ export function init(card, app = FUSION) {
             });
         }
         const allHidden = components.some((c) => c.bodies.length) && components.every((c) => c.bodies.every((b) => b.hidden));
+        const componentNodes = [];
         components.forEach((component, index) => {
             const group = new THREE.Group();
             model.add(group);
@@ -1776,7 +1906,10 @@ export function init(card, app = FUSION) {
                 const node = entry({ label: component.label || `${name}:${copies.get(name)}`, icon: COMPONENT_ICON, object: group, onChange: changed,
                     onSelect: () => select(group), open: false });
                 rows.set(group, node.row);
-                root.children.append(node.item);
+                // A component inside another sits under it, as in Fusion.
+                const holder = component.parent ? componentNodes[component.parent] : null;
+                (holder || root.children).append(node.item);
+                componentNodes[index] = node.children;
                 parent = node.children;
             }
             parent.append(originEntry(group));
@@ -2073,10 +2206,8 @@ export function init(card, app = FUSION) {
             grid.material.uniforms.minorColor.value.set(dark ? 0x34485d : 0xc9cfd6);
             grid.material.uniforms.majorColor.value.set(dark ? 0x46607a : 0xaeb6bf);
         }
-        // The page's colour scheme, as the rest of the card follows it.
-        const scheme = matchMedia('(prefers-color-scheme: dark)');
-        paintCube(scheme.matches);
-        scheme.addEventListener('change', () => { paintCube(scheme.matches); render(); }, { signal: stop.signal });
+        // Dark, as the rest of the page is.
+        paintCube(true);
 
         // The face, edge or corner under the pointer, as the direction to
         // look from: one axis for a face, two for an edge, three for a corner.

@@ -182,6 +182,8 @@ const MESH = 'OgsSimpleMesh';
 // the label. The last one before a "Sketch3D" places that sketch's plane;
 // its curves are written in the sketch's own 2D coordinates.
 const TRANSFORM = 'TransformAttribute';
+const OVERRIDE = 'OverrideTransformAttribute';
+const PASSIVE_PATH = 'PersistentPassiveNodePath';
 // Written before a face's or a body's label with the id of the appearance
 // Fusion paints it with. A face's own appearance wins over its body's.
 const APPEARANCE = 'FProteinEffectAttribute';
@@ -323,6 +325,37 @@ function readPlacement(view, at) {
     return m;
 }
 
+// The next node id (sixteen hex digits, as a label) within `limit` bytes.
+function nodeIdAfter(bytes, from, limit = 200) {
+    for (let i = from; i + 36 <= Math.min(bytes.length, from + limit); i++) {
+        if (bytes[i] !== 16 || bytes[i + 1] || bytes[i + 2] || bytes[i + 3]) continue;
+        let id = '';
+        for (let k = 0; k < 16; k++) {
+            const c = bytes[i + 4 + k * 2];
+            if (bytes[i + 5 + k * 2] || !((c >= 48 && c <= 57) || (c >= 65 && c <= 70))) { id = null; break; }
+            id += String.fromCharCode(c);
+        }
+        if (id) return { id, end: i + 36 };
+    }
+    return null;
+}
+
+// Where a joint or a drag has moved an occurrence, the scene keeps its
+// transform as it was made and adds an override that names that transform
+// and gives where it now is, in the world.
+function readOverrides(world, view) {
+    const overrides = new Map();
+    for (const { at, end } of findLabels(world, new Set([OVERRIDE]))) {
+        const matrix = readPlacement(view, end + 5);
+        const path = findLabels(world.subarray(end, Math.min(world.length, end + 400)), new Set([PASSIVE_PATH]))[0];
+        if (!matrix || !path) continue;
+        const own = nodeIdAfter(world, end + path.end, 120);
+        const target = own && nodeIdAfter(world, own.end, 160);
+        if (target) overrides.set(target.id, matrix);
+    }
+    return overrides;
+}
+
 function place(lines, m) {
     for (let k = 0; k < lines.length; k += 3) {
         const [x, y, z] = [lines[k], lines[k + 1], lines[k + 2]];
@@ -438,7 +471,14 @@ function readScene(world, stream, packed = null) {
     let faceAppearance = null;
     let faceAppearances = [];
     let placement = null;
-    let unplaced = [];
+    let placementId = null;
+    const overrides = readOverrides(world, view);
+    // The component worlds open around what is being read, innermost last.
+    // A world's content is its component's; its "Component" label closes it
+    // and the "Instance" after that places it, and everything in it, in the
+    // world around it. The root component is the outermost.
+    const frames = [{ groups: [], children: [], parent: null }];
+    let closing = null;
     // The meshes of the construction plane being read, until its name says
     // whose they are.
     let work = { fill: [], outline: [] };
@@ -472,17 +512,31 @@ function readScene(world, stream, packed = null) {
             if (segments) (kind === 'Edge' ? edges : curves).push(segments);
         }
     }
-    const close = (root) => {
+    const close = () => {
         if (current.bodies.length || current.sketches.length || current.planes.length) {
             components.push(current);
-            if (!root) unplaced.push(current);
+            const frame = frames[frames.length - 1];
+            current.frame = frame;
+            frame.groups.push(current);
         }
         current = { bodies: [], sketches: [], planes: [], instance: null };
         // Faces or curves no body or sketch claimed stay with their own node.
         faces = []; faceNormals = []; edges = []; faceAppearances = []; curves = [];
     };
 
-    for (const { label, at, end } of findLabels(world, new Set([...ROLES, ...CLOSERS, MESH, 'VertexFormat', APPEARANCE, TRANSFORM, WORLD, INSTANCE, PLANE_NAME, ...ORIGIN_NAMES]))) {
+    const labels = findLabels(world, new Set([...ROLES, ...CLOSERS, MESH, 'VertexFormat', APPEARANCE, TRANSFORM, WORLD, INSTANCE, PLANE_NAME, ...ORIGIN_NAMES]));
+    // A "Component" label closes a world only where an "Instance" follows
+    // it before the next world or component label; others name something
+    // else.
+    const closesWorld = (k) => {
+        for (let j = k + 1; j < labels.length; j++) {
+            if (labels[j].label === INSTANCE) return true;
+            if (labels[j].label === WORLD || labels[j].label === 'Component') return false;
+        }
+        return false;
+    };
+    for (let index = 0; index < labels.length; index++) {
+        const { label, at, end } = labels[index];
         if (label === PLANE_NAME) {
             // The plane's own name is the next string, a little way on.
             const name = nextString(view, end, 240);
@@ -497,23 +551,50 @@ function readScene(world, stream, packed = null) {
         }
         if (label === TRANSFORM) {
             placement = end + 5;
+            placementId = nodeIdAfter(world, end + 69, 80)?.id ?? null;
             continue;
         }
         if (label === WORLD) {
-            close(true);
+            close();
+            frames.push({ groups: [], children: [], parent: frames[frames.length - 1] });
             continue;
         }
         if (label === INSTANCE) {
             // The occurrence's id sits 10 bytes before its label, its
             // transform in the attribute just before.
-            const matrix = placement !== null && at - placement < 200 ? readPlacement(view, placement) : null;
-            for (const component of unplaced) {
-                component.instance = view.getUint32(at - 10, true);
-                component.offset = matrix ? [matrix[12], matrix[13], matrix[14]] : [0, 0, 0];
-                component.matrix = matrix;
-                if (matrix) placeComponent(component, matrix);
+            if (!closing) continue;
+            const frame = closing;
+            closing = null;
+            const near = placement !== null && at - placement < 200;
+            const moved = near && placementId ? overrides.get(placementId) : null;
+            const matrix = moved || (near ? readPlacement(view, placement) : null);
+            // Moved, its place is already in the world: the components
+            // around it don't move it again.
+            frame.moved = Boolean(moved);
+            frame.instance = view.getUint32(at - 10, true);
+            // A component with nothing of its own drawn (only components
+            // inside it) still has its place in the browser.
+            if (!frame.groups.length && frame.children.length) {
+                const empty = { bodies: [], sketches: [], planes: [], instance: null, frame };
+                components.push(empty);
+                frame.groups.push(empty);
             }
-            unplaced = [];
+            for (const group of frame.groups) {
+                group.instance = frame.instance;
+                group.componentId = frame.component;
+                group.offset = matrix ? [matrix[12], matrix[13], matrix[14]] : [0, 0, 0];
+                group.matrix = matrix;
+                if (matrix) placeComponent(group, matrix);
+            }
+            // The components inside it move with it.
+            if (matrix) {
+                const inner = (f) => f.children.filter((child) => !child.moved).flatMap((child) => [...child.groups, ...inner(child)]);
+                for (const group of inner(frame)) {
+                    placeComponent(group, matrix);
+                    group.matrix = group.matrix ? multiply(matrix, group.matrix) : matrix;
+                    group.offset = [group.matrix[12], group.matrix[13], group.matrix[14]];
+                }
+            }
             continue;
         }
         if (label === APPEARANCE) {
@@ -559,7 +640,17 @@ function readScene(world, stream, packed = null) {
             continue;
         }
         if (label === 'Component') {
-            close(false);
+            if (!closesWorld(index)) continue;
+            close();
+            // The design's id of the component, big-endian, 13 bytes before.
+            const id = at >= 13 ? view.getUint32(at - 13, false) : null;
+            if (frames.length > 1) {
+                closing = frames.pop();
+                closing.component = id;
+                frames[frames.length - 1].children.push(closing);
+            } else {
+                frames[0].component = id;
+            }
             continue;
         }
         if (label !== MESH) continue;
@@ -574,8 +665,20 @@ function readScene(world, stream, packed = null) {
         try { mesh = readMesh(view, end, formats, stream, wanted); } catch { mesh = null; }
         if (mesh) take(kind, mesh);
     }
-    close(true);
+    close();
+    // Each group says which occurrence's group it sits in, if any.
+    for (const group of components) {
+        group.parentInstance = group.frame?.parent?.instance ?? null;
+        delete group.frame;
+    }
     return components;
+}
+
+// a × b, both 4×4 column by column.
+function multiply(a, b) {
+    const out = new Array(16).fill(0);
+    for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) for (let k = 0; k < 4; k++) out[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k];
+    return out;
 }
 
 // ---------- timeline ----------
@@ -598,11 +701,14 @@ function readTimeline(segment) {
         while (zeros < 20 && segment[q + zeros] === 0) zeros++;
         if (zeros < 12 || zeros > 18 || segment[q + zeros] !== 1) continue;
         q += zeros + 1;
+        // Some features (a combine, a joint, ...) carry ten more bytes
+        // before the id of the one before them: a 1, then a u32.
+        const shift = segment[q + 10] === 1 ? 10 : 0;
         // A sketch that came in with a pasted component is written with
         // 0x101; it belongs to that component, not to the design's timeline.
         // Newer Fusion versions write every feature with 0x101, so a file
         // with no 0x104 feature at all has its timeline in those.
-        const flags = view.getUint32(q + 15, true);
+        const flags = view.getUint32(q + 15 + shift, true);
         if (flags !== 0x104 && flags !== 0x101) continue;
         const copied = flags === 0x101;
         const name = utf16.decode(segment.subarray(i + 4, i + 4 + length * 2));
@@ -610,7 +716,7 @@ function readTimeline(segment) {
         features.push({
             copied,
             id: view.getInt32(i - 4, true),
-            previous: view.getInt32(q + 11, true),
+            previous: view.getInt32(q + 11 + shift, true),
             name: `${name}${number || ''}`,
             sketch: view.getInt32(i - 4, true) === -1,
             // What the feature made: for a sketch, an id just past the
@@ -622,24 +728,37 @@ function readTimeline(segment) {
         });
         i = q;
     }
-    if (features.some((feature) => !feature.copied)) {
+    // Where most features are 0x104, the 0x101 ones came in with pasted
+    // components. Newer files write nearly all with 0x101; there it marks
+    // nothing.
+    const marked = features.filter((feature) => !feature.copied).length;
+    if (marked && marked * 2 > features.length) {
         features = features.filter((feature) => !feature.copied || feature.sketch);
     } else {
         features.forEach((feature) => { feature.copied = false; });
     }
     // File order is nearly the timeline's order; features moved after the
-    // fact are not, so lay the chained ones out by the chain, in the slots the
-    // chained ones held, and leave each sketch where it was written.
+    // fact are not, so lay the chained ones out by their chain, in the slots
+    // that chain's features held, and leave each sketch where it was
+    // written. An assembly has a chain for each component's own history.
     const chained = features.filter((feature) => !feature.sketch);
-    const byPrevious = new Map(chained.map((feature) => [feature.previous, feature]));
     const ids = new Set(chained.map((feature) => feature.id));
-    const ordered = [];
-    for (let feature = chained.find((f) => !ids.has(f.previous)); feature && ordered.length < chained.length; feature = byPrevious.get(feature.id)) {
-        ordered.push(feature);
+    const used = new Set();
+    const placed = new Map();
+    for (const head of chained.filter((f) => !ids.has(f.previous))) {
+        if (used.has(head)) continue;
+        const chain = [];
+        for (let feature = head; feature && !used.has(feature);) {
+            chain.push(feature);
+            used.add(feature);
+            feature = chained.find((f) => !used.has(f) && f.previous === feature.id);
+        }
+        const slots = chain.map((feature) => chained.indexOf(feature)).sort((a, b) => a - b);
+        chain.forEach((feature, k) => placed.set(slots[k], feature));
     }
-    if (ordered.length !== chained.length) return features;
+    if (placed.size !== chained.length) return features;
     let next = 0;
-    return features.map((feature) => (feature.sketch ? feature : ordered[next++]));
+    return features.map((feature) => (feature.sketch ? feature : placed.get(next++)));
 }
 
 // A feature's record starts with a class tag (u32 3, then three digits) and
@@ -943,6 +1062,17 @@ function isTag(segment, at, digits) {
     return segment[at + 4] === digits.charCodeAt(0) && segment[at + 5] === digits.charCodeAt(1) && segment[at + 6] === digits.charCodeAt(2);
 }
 
+// Where `text` is written in UTF-16 between `from` and `to`, or -1.
+function findUtf16(bytes, text, from, to) {
+    const end = Math.min(bytes.length, to) - text.length * 2;
+    for (let at = from; at <= end; at++) {
+        let k = 0;
+        while (k < text.length && bytes[at + k * 2] === text.charCodeAt(k) && bytes[at + k * 2 + 1] === 0) k++;
+        if (k === text.length) return at;
+    }
+    return -1;
+}
+
 // The design's components and their occurrences. "ComponentsRoot" lists the
 // component ids in creation order (the root first), so an unrenamed one is
 // "Component" and its place in that list. A component's record (tag 457) has
@@ -962,11 +1092,38 @@ function readComponents(segment) {
     const order = Array.from({ length: count }, (_, k) => view.getUint32(at + 5 + k * 11, true));
     const components = new Map(order.map((id, k) => [id, { id, name: k ? `Component${k}` : null, section: -1, bodies: null, sketches: null }]));
     const occurrences = new Map();
+    // Newer files number their record classes differently; there, the
+    // component's class is the one whose records start with the ids the
+    // list above gives.
+    let known = false;
+    for (let i = 0; i + 700 < segment.length && !known; i++) known = isTag(segment, i, '457') && components.has(view.getUint32(i + 7, true));
+    const componentTag = known ? '457' : (() => {
+        const counts = new Map();
+        for (let i = 0; i + 700 < segment.length; i++) {
+            if (!isTag(segment, i) || !components.has(view.getUint32(i + 7, true))) continue;
+            const digits = String.fromCharCode(segment[i + 4], segment[i + 5], segment[i + 6]);
+            const named = readString(view, i + 612);
+            const entry = counts.get(digits) || { ids: new Set(), named: 0 };
+            entry.ids.add(view.getUint32(i + 7, true));
+            if (named?.text) entry.named++;
+            counts.set(digits, entry);
+        }
+        let best = null;
+        for (const [digits, entry] of counts) {
+            if (!best || entry.ids.size > best[1].ids.size || (entry.ids.size === best[1].ids.size && entry.named > best[1].named)) best = [digits, entry];
+        }
+        return best ? best[0] : '457';
+    })();
     for (let i = 0; i + 700 < segment.length; i++) {
-        if (isTag(segment, i, '457')) {
+        if (isTag(segment, i, componentTag)) {
             const component = components.get(view.getUint32(i + 7, true));
             if (!component || component.section >= 0) continue;
             component.section = i;
+            // Each component keeps its exact shapes (and their history) in a
+            // B-rep file of its own, which its record names.
+            const from = findUtf16(segment, 'BREP.', i, i + 2400);
+            const brep = from >= 0 ? utf16.decode(segment.subarray(from, from + 92)).match(/^BREP\.[0-9a-f-]{36}\.smbh?/) : null;
+            if (brep) component.brep = brep[0];
             const name = readString(view, i + 612);
             if (name && name.text && /^[\p{L}\p{N}\p{P}\p{Zs}\p{S}]+$/u.test(name.text) && !/^\d{4}-\d\d-\d\d/.test(name.text)) component.name = name.text;
         } else if (isTag(segment, i, '478')) {
@@ -984,8 +1141,29 @@ function readComponents(segment) {
             occurrences.set(id, { component, offsets });
         }
     }
+    // A component whose record doesn't name its B-rep file (one brought in
+    // from another design) has it named further on: the first such file
+    // with history after its record that no other component has.
+    const claimed = new Set([...components.values()].map((c) => c.brep).filter(Boolean));
     for (const component of components.values()) {
-        if (component.section < 0) continue;
+        if (component.brep || component.section < 0) continue;
+        for (let from = component.section; ;) {
+            const at = findUtf16(segment, 'BREP.', from, segment.length);
+            if (at < 0) break;
+            // Only a file with history is worth taking.
+            const name = utf16.decode(segment.subarray(at, at + 92)).match(/^BREP\.[0-9a-f-]{36}\.smbh/)?.[0];
+            if (name && !claimed.has(name)) {
+                component.brep = name;
+                claimed.add(name);
+                break;
+            }
+            from = at + 10;
+        }
+    }
+    for (const component of components.values()) {
+        // Only the older numbering says which records list a component's
+        // bodies and sketches.
+        if (component.section < 0 || !known) continue;
         for (let i = component.section; i + 40 < Math.min(segment.length, component.section + 2000); i++) {
             if (!isTag(segment, i, '471') || !view.getUint32(i + 7, true)) continue;
             component.bodies = readIdList(segment, view, i + 30);
@@ -999,7 +1177,7 @@ function readComponents(segment) {
         }
     }
     const rootAt = findAscii(segment, 'rootInstance');
-    return { components, occurrences, root: rootAt >= 12 ? view.getUint32(rootAt - 12, true) : null };
+    return { components, occurrences, root: rootAt >= 12 ? view.getUint32(rootAt - 12, true) : null, rootComponent: order[0] };
 }
 
 // Regroups the drawn content by the design's components: the root first
@@ -1010,7 +1188,7 @@ function nameComponents(drawn, design) {
     const root = { bodies: [], sketches: [], planes: [], name: null, component: design.components.values().next().value, matrix: null };
     const others = new Map();
     for (const group of drawn) {
-        if (group.instance === null || group.instance === design.root) {
+        if (group.instance === null || group.instance === design.root || (group.componentId !== undefined && group.componentId === design.rootComponent)) {
             root.bodies.push(...group.bodies);
             root.sketches.push(...group.sketches);
             root.planes.push(...group.planes);
@@ -1021,17 +1199,37 @@ function nameComponents(drawn, design) {
             const near = (t) => t.every((v, a) => Math.abs(v - group.offset[a]) < 1e-3);
             occurrence = [...design.occurrences.values()].find((o) => o.offsets.some(near));
         }
-        const component = occurrence ? design.components.get(occurrence.component) : null;
+        // The scene names the component itself where the design's own
+        // occurrence records don't say.
+        const component = (occurrence ? design.components.get(occurrence.component) : null)
+            || (group.componentId !== undefined ? design.components.get(group.componentId) : null) || null;
         let entry = others.get(group.instance);
         if (!entry) {
-            entry = { bodies: [], sketches: [], planes: [], name: component?.name || null, component, matrix: group.matrix || null };
+            entry = { bodies: [], sketches: [], planes: [], name: component?.name || null, component, matrix: group.matrix || null,
+                instance: group.instance, parentInstance: group.parentInstance ?? null };
             others.set(group.instance, entry);
         }
         entry.bodies.push(...group.bodies);
         entry.sketches.push(...group.sketches);
         entry.planes.push(...group.planes);
     }
-    return [root, ...others.values()];
+    // Each occurrence inside another goes after it, and says which it is in
+    // (by place in the list); the root's own hold none.
+    const list = [...others.values()];
+    const ordered = [];
+    const visit = (entry, depth) => {
+        if (ordered.includes(entry) || depth > 32) return;
+        const parent = list.find((other) => other !== entry && other.instance === entry.parentInstance);
+        if (parent) visit(parent, depth + 1);
+        ordered.push(entry);
+    };
+    list.forEach((entry) => visit(entry, 0));
+    const all = [root, ...ordered];
+    for (const entry of ordered) {
+        const parent = ordered.find((other) => other !== entry && other.instance === entry.parentInstance);
+        entry.parent = parent ? all.indexOf(parent) : null;
+    }
+    return all;
 }
 
 // Names each component's sketches from its own list of sketch ids. A sketch
@@ -1251,29 +1449,296 @@ function describeFaces(component, records, breps) {
 }
 
 // The design's bodies at each step, from the modelling kernel's own undo
+// A B-rep's history, read in a worker where the browser has them (a big
+// one takes seconds, and each state a while): its states, and a function
+// giving one state's bodies, as a promise.
+let historyWorker = null;
+let historyAsks = 0;
+const historyWaiting = new Map();
+async function openHistory(bytes) {
+    if (typeof Worker !== 'undefined') {
+        try {
+            if (!historyWorker) {
+                historyWorker = new Worker(new URL('./fusion_history_worker.js', import.meta.url), { type: 'module' });
+                historyWorker.onmessage = ({ data }) => {
+                    const waiting = historyWaiting.get(data.id);
+                    historyWaiting.delete(data.id);
+                    if (!waiting) return;
+                    if (data.error) waiting.reject(new Error(data.error)); else waiting.resolve(data);
+                };
+                historyWorker.onerror = (event) => {
+                    event.preventDefault?.();
+                    for (const waiting of historyWaiting.values()) waiting.reject(new Error('the history reader stopped'));
+                    historyWaiting.clear();
+                    historyWorker = null;
+                };
+            }
+            const worker = historyWorker;
+            const ask = (message, transfer = []) => new Promise((resolve, reject) => {
+                const id = ++historyAsks;
+                historyWaiting.set(id, { resolve, reject });
+                worker.postMessage({ ...message, id }, transfer);
+            });
+            const key = `h${historyAsks + 1}`;
+            const copy = bytes.slice();
+            const { states } = await ask({ kind: 'load', key, bytes: copy.buffer }, [copy.buffer]);
+            if (!states) return null;
+            // One state is worked on at a time; asked for others meanwhile
+            // (the timeline being dragged), only the newest waits its turn.
+            const cache = new Map();
+            let busy = false;
+            let next = null;
+            const run = (number, settle) => {
+                busy = true;
+                ask({ kind: 'state', key, number }).then(
+                    (reply) => { cache.set(number, reply.bodies); settle.resolve(reply.bodies); },
+                    (error) => settle.reject(error),
+                ).finally(() => {
+                    busy = false;
+                    if (next) {
+                        const [n, waiting] = next;
+                        next = null;
+                        if (cache.has(n)) waiting.resolve(cache.get(n)); else run(n, waiting);
+                    }
+                });
+            };
+            const state = (number) => {
+                if (cache.has(number)) return Promise.resolve(cache.get(number));
+                return new Promise((resolve, reject) => {
+                    if (!busy) { run(number, { resolve, reject }); return; }
+                    next?.[1].reject(new Error('superseded'));
+                    next = [number, { resolve, reject }];
+                });
+            };
+            return { states, state };
+        } catch {
+            // A browser that can't start one reads it here.
+        }
+    }
+    const at = readBrepHistory(bytes);
+    return at ? { states: at.states, state: async (number) => at(number) } : null;
+}
+
+// The biggest B-rep this reads its history from, unpacked.
+const HISTORY_LIMIT = 96 * 1048576;
+
 // history kept with the B-rep: a function of a timeline feature's state
 // number giving that step's bodies, named and coloured as the finished
 // model's are, or null for a file without the history.
-async function readHistoryOf(entries, zstd, component, records) {
-    const entry = [...entries.entries()].find(([name]) => /Breps\.BlobParts\/[^/]+\.smbh$/.test(name))?.[1];
-    if (!entry || entry.size > 24 * 1048576) return null;
-    const at = readBrepHistory(await unzipEntry(entry, zstd));
+// The appearance a design's material record uses: the first appearance id
+// after the record's own (lower-case) id.
+const lookCache = new WeakMap();
+function lookOf(bulk, id) {
+    if (!lookCache.has(bulk)) lookCache.set(bulk, new Map());
+    const cache = lookCache.get(bulk);
+    if (!cache.has(id)) {
+        const at = findUtf16(bulk, id, 0, bulk.length);
+        let found = null;
+        if (at >= 0) {
+            const text = new TextDecoder('utf-16le').decode(bulk.subarray(at - (at % 2 ? 1 : 0), Math.min(bulk.length, at + 480) & ~1));
+            found = text.slice(36).match(/[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}/)?.[0] || null;
+        }
+        cache.set(id, found);
+    }
+    return cache.get(id);
+}
+
+async function readHistoryOf(entries, zstd, component, records, entry = null, faceColour = () => null) {
+    entry ||= [...entries.entries()].find(([name]) => /Breps\.BlobParts\/[^/]+\.smbh$/.test(name))?.[1];
+    if (!entry || entry.size > HISTORY_LIMIT) return null;
+    const at = await openHistory(await unzipEntry(entry, zstd));
     if (!at) return null;
     const byName = new Map(component.bodies.map((body) => [body.name, body]));
-    const stateAt = (number) => at(number).flatMap((brep) => {
+    // A component's B-rep is in its own coordinates; its occurrence places
+    // it, as the drawn bodies are, and a linked design's root sits where the
+    // design that links it puts it.
+    const m = records ? (component.reference ? component.matrix : null) : component.matrix;
+    const placed = (brep) => {
+        if (!m) return brep;
+        const triangles = place(Float32Array.from(brep.triangles), m);
+        const normals = brep.normals ? rotate(Float32Array.from(brep.normals), m) : brep.normals;
+        const edges = brep.edges ? place(Float32Array.from(brep.edges), m) : brep.edges;
+        return { ...brep, triangles, normals, edges };
+    };
+    // Which of a component's finished bodies are drawn: a body the scene
+    // doesn't show was hidden when the file was saved.
+    // (Matched by size and place, nearest first: the B-rep's own mesh of a
+    // swept or blended face can stray a little from Fusion's.)
+    let shown = null;
+    const last = at.states[at.states.length - 1];
+    const finals = new Map();
+    for (const brep of await at.state(last)) if (brep && brep.finished >= 0 && brep.triangles.length) finals.set(brep.finished, brep);
+    if (!records) {
+        const drawn = component.bodies.map((body) => boxOf(body.triangles));
+        shown = new Map([...finals.keys()].map((k) => [k, null]));
+        const pairs = [];
+        for (const [k, brep] of finals) {
+            const box = boxOf(placed(brep).triangles);
+            const size = Math.hypot(box[3] - box[0], box[4] - box[1], box[5] - box[2]);
+            drawn.forEach((d, j) => {
+                if (!d) return;
+                const off = Math.max(...d.map((v, a) => Math.abs(v - box[a])));
+                if (off < Math.max(0.05, size * 0.15)) pairs.push([off, k, j]);
+            });
+        }
+        const taken = new Set();
+        for (const [, k, j] of pairs.sort((a, b) => a[0] - b[0])) {
+            if (shown.get(k) || taken.has(j)) continue;
+            shown.set(k, component.bodies[j]);
+            taken.add(j);
+        }
+    }
+    const painted = component.bodies.filter((body) => !body.hidden && colorOf(body)).map((body) => ({ body, box: boxOf(body.triangles) })).filter(({ box }) => box);
+    const overlapping = (triangles) => {
+        const box = boxOf(triangles);
+        if (!box) return null;
+        let best = null;
+        let most = 0;
+        for (const { body, box: other } of painted) {
+            let shared = 1;
+            for (let a = 0; a < 3; a++) shared *= Math.max(0, Math.min(box[a + 3], other[a + 3]) - Math.max(box[a], other[a]));
+            // As a share of both boxes, so a big body around a small one
+            // doesn't win for being big.
+            const size = (b) => (b[3] - b[0]) * (b[4] - b[1]) * (b[5] - b[2]);
+            const share = shared / (size(box) + size(other) - shared || 1);
+            if (share > most) { most = share; best = body; }
+        }
+        return best;
+    };
+    // Colour where the finished model has its shown bodies: a cell grid of
+    // their faces' colours, so a face that ends up part of one (a pad that
+    // becomes the track) is painted as that part is.
+    let grid = null;
+    const paintFromFinished = (brep, triangles) => {
+        if (!painted.length || !brep.faceStarts?.length) return null;
+        if (!grid) {
+            const all = boxOf(Float32Array.from(painted.flatMap(({ box }) => [box[0], box[1], box[2], box[3], box[4], box[5]])));
+            const size = Math.max(all[3] - all[0], all[4] - all[1], all[5] - all[2]) / 160 || 1;
+            grid = { size, cells: new Map() };
+            for (const { body } of painted) {
+                const one = colorOf(body);
+                const q = body.triangles;
+                for (let k = 0; k < q.length; k += 9) {
+                    const key = [0, 1, 2].map((a) => Math.floor((q[k + a] + q[k + 3 + a] + q[k + 6 + a]) / 3 / size)).join(',');
+                    if (grid.cells.has(key)) continue;
+                    grid.cells.set(key, body.colors ? [body.colors[k], body.colors[k + 1], body.colors[k + 2]] : one);
+                }
+            }
+        }
+        const near = (p) => {
+            const c = p.map((v) => Math.floor(v / grid.size));
+            for (let r = 0; r <= 2; r++) {
+                for (let x = -r; x <= r; x++) for (let y = -r; y <= r; y++) for (let z = -r; z <= r; z++) {
+                    if (Math.max(Math.abs(x), Math.abs(y), Math.abs(z)) !== r) continue;
+                    const hit = grid.cells.get(`${c[0] + x},${c[1] + y},${c[2] + z}`);
+                    if (hit) return hit;
+                }
+            }
+            return null;
+        };
+        const colors = new Float32Array(triangles.length);
+        let any = false;
+        const starts = [...brep.faceStarts, triangles.length / 9];
+        for (let f = 0; f + 1 < starts.length; f++) {
+            if (starts[f + 1] <= starts[f]) continue;
+            // The face's middle triangle stands for it.
+            const t = 9 * Math.floor((starts[f] + starts[f + 1]) / 2);
+            const rgb = near([0, 1, 2].map((a) => (triangles[t + a] + triangles[t + 3 + a] + triangles[t + 6 + a]) / 3));
+            if (rgb) any = true;
+            for (let v = starts[f] * 9; v < starts[f + 1] * 9; v += 3) colors.set(rgb || [0.63, 0.63, 0.63], v);
+        }
+        return any ? colors : null;
+    };
+    const stateAt = async (number) => (await at.state(number)).flatMap((brep) => {
         if (!brep || !brep.triangles.length) return [];
-        const record = brep.finished >= 0 ? records[brep.finished] : null;
-        const name = record ? `Body${record.number}` : 'Body';
-        const finished = byName.get(name);
+        let finished;
+        let name;
+        if (records) {
+            const record = brep.finished >= 0 ? records[brep.finished] : null;
+            name = record ? `Body${record.number}` : 'Body';
+            finished = byName.get(name);
+        } else {
+            finished = brep.finished >= 0 ? shown.get(brep.finished) : undefined;
+            name = finished?.name || 'Body';
+        }
+        // A body just as it ends up is drawn from Fusion's own mesh of it.
+        const final = finals.get(brep.finished);
+        if (finished && final && sameMesh(final.triangles, brep.triangles)) {
+            return [{ ...finished, hidden: false, fromBrep: false }];
+        }
+        const body = placed(brep);
+        // A body the finished model no longer shows takes, face by face,
+        // the colour of the finished model where the face lies, or else the
+        // colour of the shown body whose place best matches its own.
+        const look = finished && colorOf(finished) ? finished : overlapping(body.triangles);
         return [{
-            name, triangles: brep.triangles, normals: brep.normals, faceStarts: brep.faceStarts,
-            edges: brep.edges, edgeStarts: brep.edgeStarts, faceSurfaces: brep.surfaces, fromBrep: true,
-            hidden: Boolean(finished?.hidden),
+            name, triangles: body.triangles, normals: body.normals, faceStarts: brep.faceStarts,
+            edges: body.edges, edgeStarts: brep.edgeStarts, faceSurfaces: brep.surfaces, fromBrep: true,
+            // A finished body the scene doesn't draw was hidden.
+            hidden: records ? Boolean(finished?.hidden) : finished === null,
             appearance: finished?.appearance ?? null, faceAppearances: Array.from(brep.faceStarts, () => null),
+            // Painted as the body ends up: its faces may change, but Fusion
+            // keeps the body's appearance as the timeline rolls back.
+            color: look ? colorOf(look) : null,
+            // Faces with an appearance of their own, painted with it.
+            colors: facesPainted(brep, body.triangles, faceColour, look ? colorOf(look) : null)
+                || (finished && colorOf(finished) ? null : paintFromFinished(brep, body.triangles)),
+            opacity: look?.opacity,
+            appearanceName: look?.appearanceName,
         }];
     });
     stateAt.states = at.states;
     return stateAt;
+}
+
+// Per-vertex colours where any face has an appearance of its own, else null.
+function facesPainted(brep, triangles, faceColour, colour) {
+    const own = (brep.faceMaterials || []).map((id) => faceColour(id));
+    if (!own.some(Boolean)) return null;
+    const colors = new Float32Array(triangles.length);
+    const base = colour || [0.63, 0.63, 0.63];
+    own.forEach((rgb, k) => {
+        const from = brep.faceStarts[k] * 9;
+        const to = k + 1 < own.length ? brep.faceStarts[k + 1] * 9 : colors.length;
+        for (let v = from; v < to; v += 3) colors.set(rgb || base, v);
+    });
+    return colors;
+}
+
+// A body's one colour: its own, or the colour most of its faces have.
+function colorOf(body) {
+    if (body.color) return body.color;
+    const colors = body.colors;
+    if (!colors?.length) return null;
+    const counts = new Map();
+    let best = null;
+    for (let k = 0; k < colors.length; k += 3) {
+        const key = `${colors[k]},${colors[k + 1]},${colors[k + 2]}`;
+        const n = (counts.get(key) || 0) + 1;
+        counts.set(key, n);
+        if (!best || n > counts.get(best)) best = key;
+    }
+    return best.split(',').map(Number);
+}
+
+function sameMesh(a, b) {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let k = 0; k < a.length; k++) if (a[k] !== b[k]) return false;
+    return true;
+}
+
+// The box round some triangles: [x0, y0, z0, x1, y1, z1].
+function boxOf(triangles) {
+    if (!triangles?.length) return null;
+    const box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    for (let k = 0; k < triangles.length; k += 3) {
+        for (let a = 0; a < 3; a++) {
+            box[a] = Math.min(box[a], triangles[k + a]);
+            box[a + 3] = Math.max(box[a + 3], triangles[k + a]);
+        }
+    }
+    return box;
 }
 
 function drawHiddenBodies(component, records, breps) {
@@ -1307,10 +1772,16 @@ async function readDesign(bytes, zstd) {
     const segment = entryEnding(entries, 'FusionDesignSegmentType1/BulkStream.dat');
     let exactFaces = null;
     let brepHistory = null;
+    let componentHistories = null;
+    let componentSections = null;
     let components = world && stream
         ? readScene(await unzipEntry(world, zstd), await unzipEntry(stream, zstd), packed ? await unzipEntry(packed, zstd) : null)
         : null;
     const bulk = segment ? await unzipEntry(segment, zstd) : null;
+    // The colour of a face given its own appearance, by the material id its
+    // B-rep tags it with; set once the appearances are read.
+    const looks = { colour: () => null };
+    const faceColour = (id) => (bulk && id ? looks.colour(lookOf(bulk, id)) : null);
     const features = bulk ? readTimeline(bulk) : [];
     const timeline = features.filter((feature) => !feature.copied);
     if (bulk) attachParameters(timeline, readParameters(bulk));
@@ -1324,6 +1795,13 @@ async function readDesign(bytes, zstd) {
             component.hidden = ids ? nameBodies([component], bodyRecords(bulk, ids, found), component.matrix) : [];
         }
         nameComponentSketches(components, features);
+        // Each component's own history, from the B-rep file its record names.
+        const histories = components.map((component) => (component.component?.brep ? entryEnding(entries, component.component.brep) : null));
+        if (histories.some(Boolean)) {
+            componentHistories = () => Promise.all(components.map((component, k) => (histories[k]
+                ? readHistoryOf(entries, zstd, component, null, histories[k], faceColour).catch(() => null) : null)));
+            componentSections = components.map((component) => component.component?.section ?? -1);
+        }
     } else if (components && bulk) {
         // Everything is the root component's here; a construction plane
         // drawn in a node of its own joins the rest.
@@ -1333,6 +1811,9 @@ async function readDesign(bytes, zstd) {
             kept[0].planes.push(...planesOnly.flatMap((c) => c.planes));
             components = kept;
         }
+        // A design whose scene draws nothing of its own (an assembly of
+        // designs it references) still has its root component.
+        if (!components.length) components.push({ bodies: [], sketches: [], planes: [], instance: null });
         components.forEach((component) => { component.hidden = []; });
         const records = readBodyRecords(bulk);
         if (components.length) components[0].hidden = nameBodies(components, records);
@@ -1355,7 +1836,7 @@ async function readDesign(bytes, zstd) {
             };
         }
         nameSketches(components, timeline);
-        brepHistory = () => readHistoryOf(entries, zstd, root, records);
+        brepHistory = () => readHistoryOf(entries, zstd, root, records, null, faceColour);
     }
     const hiddenBodies = components ? components.flatMap((component) => component.hidden || []) : [];
     // The density of the design's physical material, in g/cm\u00b3.
@@ -1376,6 +1857,7 @@ async function readDesign(bytes, zstd) {
             } catch { /* colours are a nicety */ }
         }
         paintBodies(components, appearances);
+        looks.colour = (id) => (id && appearances.colours.get(id)?.rgb) || null;
         // Only a design with one physical material says which density every
         // body has; a body's own material isn't read.
         if (appearances.physical.size === 1 && appearances.densities.size === 1) {
@@ -1389,10 +1871,96 @@ async function readDesign(bytes, zstd) {
     let pictureBytes = null;
     try { pictureBytes = picture ? await unzipEntry(picture, zstd) : null; } catch { /* a nicety too */ }
     return {
-        components, timeline, hiddenBodies, material, picture: pictureBytes, exactFaces, brepHistory,
+        components, timeline, hiddenBodies, material, picture: pictureBytes, exactFaces, brepHistory, componentHistories, componentSections,
         rootName: bulk ? readRootName(bulk) : null,
         upAxis: bulk ? readUpAxis(bulk) : null,
     };
+}
+
+// An .f3z's root design can be an assembly of the other designs in it,
+// each an external reference ("XREF"): its RedirectionsStream lists them,
+// each with a GUID that the root's design segment writes just after (or,
+// for some, just before) the reference's placement, a row-major 4×4 of
+// doubles. Each referenced design's components join the root's, moved
+// there, the referenced design's own root named as Fusion names it, with
+// its version. Returns the names of the designs placed.
+async function placeReferences(design, rootBytes, entries, zstd, names) {
+    const placed = new Set();
+    if (!design.components) return placed;
+    const rootEntries = listZip(rootBytes);
+    const redirections = entryEnding(rootEntries, 'RedirectionsStream.dat');
+    const segment = entryEnding(rootEntries, 'FusionDesignSegmentType1/BulkStream.dat');
+    if (!redirections || !segment) return placed;
+    let stream;
+    try { stream = JSON.parse(utf8.decode(await unzipEntry(redirections, zstd))); } catch { return placed; }
+    const versions = new Map((stream.designs || []).map((d) => [d.targetFileName, d['file-version']]));
+    const bulk = await unzipEntry(segment, zstd);
+    const view = new DataView(bulk.buffer, bulk.byteOffset, bulk.byteLength);
+    const matrixAt = (k) => {
+        if (k < 0 || k + 128 > bulk.length) return null;
+        const m = Array.from({ length: 16 }, (_, j) => view.getFloat64(k + j * 8, true));
+        if (m[12] || m[13] || m[14] || m[15] !== 1 || !m.every(Number.isFinite)) return null;
+        if ([0, 4, 8].some((r) => Math.abs(Math.hypot(m[r], m[r + 1], m[r + 2]) - 1) > 1e-6)) return null;
+        // As the scene's are: column by column.
+        return [m[0], m[4], m[8], 0, m[1], m[5], m[9], 0, m[2], m[6], m[10], 0, m[3], m[7], m[11], 1];
+    };
+    for (const reference of stream.references || []) {
+        if (reference.type !== 'XREF' || !entries.has(reference.relativePath)) continue;
+        const guid = reference.properties?.map((p) => p.neutronRole?.value).find(Boolean);
+        const at = guid ? findUtf16(bulk, guid, 0, bulk.length) : -1;
+        if (at < 0) continue;
+        // The nearest placement to the GUID.
+        let matrix = null;
+        for (let d = 0; d < 800 && !matrix; d++) matrix = matrixAt(at - 4 - 128 - d) || matrixAt(at + guid.length * 2 + d);
+        let referenced;
+        try { referenced = await readDesign(await unzipEntry(entries.get(reference.relativePath), zstd), zstd); } catch { continue; }
+        if (!referenced.components?.length) continue;
+        const name = names.get(reference.relativePath) || 'Design';
+        const version = versions.get(reference.relativePath);
+        const first = design.components.length;
+        referenced.components.forEach((component, k) => {
+            if (matrix) {
+                placeComponent(component, matrix);
+                component.matrix = component.matrix ? multiply(matrix, component.matrix) : matrix;
+            }
+            if (!k) component.name = version ? `${name} v${version}` : name;
+            // Its own components sit under its root.
+            component.parent = k ? first + (component.parent ?? 0) : null;
+            component.reference = true;
+        });
+        design.components.push(...referenced.components);
+        design.hiddenBodies.push(...(referenced.hiddenBodies || []));
+        placed.add(reference.relativePath);
+        // Where the root names it, so its insert step can be found; its
+        // components, and its own design for its timeline and history.
+        (design.links ||= []).push({ at, first, count: referenced.components.length, design: referenced });
+    }
+    return placed;
+}
+
+// A linked design's own timeline follows the step that inserts it, as
+// Fusion shows it when the link is opened. The root names each link a little
+// before the record of the step that inserts it, so each insert step takes
+// the nearest name before it that no other step has taken.
+function linkTimelines(design) {
+    const links = design.links || [];
+    if (!links.length) return;
+    const inserts = design.timeline.filter((step) => /insert/i.test(step.name) && Number.isFinite(step.at));
+    const pairs = [];
+    inserts.forEach((step) => links.forEach((link, k) => { if (link.at < step.at) pairs.push([step.at - link.at, step, k]); }));
+    const taken = new Set();
+    for (const [, step, k] of pairs.sort((x, y) => x[0] - y[0])) {
+        if (step.link !== undefined || taken.has(k)) continue;
+        step.link = k;
+        taken.add(k);
+    }
+    const timeline = [];
+    for (const step of design.timeline) {
+        timeline.push(step);
+        if (step.link === undefined) continue;
+        for (const own of links[step.link].design.timeline || []) timeline.push({ ...own, link: step.link, linked: true });
+    }
+    design.timeline = timeline;
 }
 
 // The design in a .f3d or .f3z file. An .f3z holds the design (named by its
@@ -1422,10 +1990,15 @@ export async function readFusionFile(buffer, zstd) {
     const designs = [...entries.keys()].filter((name) => name.endsWith('.f3d'));
     const rootName = entries.has(root) ? root : designs[0];
     if (!rootName) throw new Error('no design in the archive');
-    const design = await readDesign(await unzipEntry(entries.get(rootName), zstd), zstd);
+    const rootBytes = await unzipEntry(entries.get(rootName), zstd);
+    const design = await readDesign(rootBytes, zstd);
+    // Designs the root references (an assembly built from other designs)
+    // are drawn where it places them.
+    const placedNames = await placeReferences(design, rootBytes, entries, zstd, names);
+    linkTimelines(design);
     return {
         name: names.get(rootName) || null,
-        references: designs.filter((name) => name !== rootName).map((name) => names.get(name) || name),
+        references: designs.filter((name) => name !== rootName && !placedNames.has(name)).map((name) => names.get(name) || name),
         details,
         ...design,
     };

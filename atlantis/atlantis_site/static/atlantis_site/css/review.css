@@ -2680,44 +2680,23 @@
 
 /* Laid out like Fusion itself: the canvas on a soft backdrop with the browser
    floating over its top left, and the timeline as a bar of feature icons
-   along the bottom. The theme follows the browser's colour scheme: light
-   uses Fusion's own greys, dark the admin's colours. */
+   along the bottom, in the admin's dark colours like the rest of the page. */
 .root-page .rv-card-fusion {
-    --fu-backdrop: linear-gradient(#fbfcfd, #d3dae2);
-    --fu-panel: rgba(255, 255, 255, 0.94);
-    --fu-panel-solid: #ffffff;
-    --fu-head: #eef1f4;
-    --fu-bar: #e9ecef;
-    --fu-line: #c3cad2;
-    --fu-line-soft: #dde2e7;
-    --fu-ink: #2b3138;
-    --fu-ink-2: #4b545e;
-    --fu-ink-3: #8a929b;
-    --fu-hover: #e3eefa;
-    --fu-pick: #d4e6f9;
-    --fu-pick-line: #6aa5e0;
-    --fu-warn: #8a5a00;
-    --fu-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
-}
-
-@media (prefers-color-scheme: dark) {
-    .root-page .rv-card-fusion {
-        --fu-backdrop: linear-gradient(#24364a, #0b1724);
-        --fu-panel: rgba(17, 31, 48, 0.94);
-        --fu-panel-solid: var(--oc-surface);
-        --fu-head: var(--oc-surface-2);
-        --fu-bar: var(--oc-surface);
-        --fu-line: var(--oc-line-2);
-        --fu-line-soft: var(--oc-line);
-        --fu-ink: var(--oc-ink);
-        --fu-ink-2: var(--oc-ink-2);
-        --fu-ink-3: var(--oc-ink-3);
-        --fu-hover: var(--oc-surface-2);
-        --fu-pick: var(--oc-tide-soft);
-        --fu-pick-line: var(--oc-tide);
-        --fu-warn: var(--oc-warn);
-        --fu-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
-    }
+    --fu-backdrop: linear-gradient(#24364a, #0b1724);
+    --fu-panel: rgba(17, 31, 48, 0.94);
+    --fu-panel-solid: var(--oc-surface);
+    --fu-head: var(--oc-surface-2);
+    --fu-bar: var(--oc-surface);
+    --fu-line: var(--oc-line-2);
+    --fu-line-soft: var(--oc-line);
+    --fu-ink: var(--oc-ink);
+    --fu-ink-2: var(--oc-ink-2);
+    --fu-ink-3: var(--oc-ink-3);
+    --fu-hover: var(--oc-surface-2);
+    --fu-pick: var(--oc-tide-soft);
+    --fu-pick-line: var(--oc-tide);
+    --fu-warn: var(--oc-warn);
+    --fu-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
 }
 
 .root-page .rv-fusion {
