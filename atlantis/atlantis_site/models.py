@@ -1329,27 +1329,27 @@ class OnshapeAccountQuerySet(models.QuerySet):
 		"""Accounts the preview may call as now: connected, not paused, not
 		turned away by Onshape for its allowance, and with calls left by the
 		site's own count."""
-		return self.exclude(encrypted_token="").filter(
+		return self.exclude(encrypted_keys="", encrypted_token="").filter(
 			paused=False, limited_at__isnull=True, used__lt=models.F("allowance"))
 
 
 class OnshapeAccount(models.Model):
 	"""Someone's Onshape account, shared with the Onshape preview's pool.
 
-	One per user, made when they come back from Onshape's authorize page. Any
-	signed-in user can add theirs; the preview takes the accounts in turn
-	(see onshape.with_pool), so its calls are spread over everyone's
-	allowance rather than one shared key's. The token is kept as the Lapse and
-	HCA ones are: Fernet-encrypted at rest, never rendered, sent nowhere but
-	Onshape.
+	One per user, made when they paste in an API key pair from Onshape's
+	developer portal. Any signed-in user can add theirs; the preview takes the
+	accounts in turn (see onshape.with_pool), so its calls are spread over
+	everyone's allowance rather than one shared key's. The keys are kept as
+	the Lapse and HCA tokens are: Fernet-encrypted at rest with the site's
+	encryption key, never rendered (organisers see the access key's last four
+	characters), sent nowhere: each request is signed with them.
 
 	`used` is the site's own count of the calls made as this account that
 	Onshape charges for, so organisers can see what is left without asking
 	Onshape. Allowances are per year and are taken as not renewing.
 
-	Onshape's access tokens last an hour and come with a refresh token that
-	lasts as long as the reviewer's grant, so an expired one is renewed on the
-	next call instead of asking them to connect again.
+	An account connected before keys were asked for holds an OAuth token
+	instead, used and renewed as before.
 	"""
 	user = models.OneToOneField(
 		settings.AUTH_USER_MODEL,
@@ -1373,6 +1373,9 @@ class OnshapeAccount(models.Model):
 	# says. Cleared when an organiser edits the account.
 	limited_at = models.DateTimeField(null=True, blank=True)
 
+	encrypted_keys = models.TextField(blank=True, default="")
+	# The access key's last four characters, for organisers to tell keys apart.
+	key_hint = models.CharField(max_length=8, blank=True, default="")
 	encrypted_token = models.TextField(blank=True, default="")
 	expires_at = models.DateTimeField(null=True, blank=True)
 
@@ -1391,13 +1394,35 @@ class OnshapeAccount(models.Model):
 	@property
 	def state(self):
 		"""One word for where the account stands in the pool."""
-		if not self.encrypted_token:
+		if not (self.encrypted_keys or self.encrypted_token):
 			return "reconnect"
 		if self.paused:
 			return "paused"
 		if self.limited_at or self.used >= self.allowance:
 			return "used up"
 		return "active"
+
+	def save_keys(self, access_key, secret_key):
+		"""Keep a pasted API key pair, encrypted; it replaces any token."""
+		from .crypto import encrypt_token
+
+		self.encrypted_keys = encrypt_token({"access": access_key, "secret": secret_key})
+		self.key_hint = access_key[-4:]
+		self.encrypted_token = ""
+		self.expires_at = None
+
+	def keys(self):
+		"""(access key, secret key), or None."""
+		from .crypto import decrypt_token
+
+		pair = decrypt_token(self.encrypted_keys) if self.encrypted_keys else {}
+		return (pair["access"], pair["secret"]) if pair.get("access") and pair.get("secret") else None
+
+	def forget_keys(self):
+		"""Drop keys Onshape has refused, so the pool skips the account until
+		its owner pastes in new ones."""
+		self.encrypted_keys = ""
+		self.save(update_fields=["encrypted_keys", "updated_at"])
 
 	def save_token(self, token):
 		from .crypto import encrypt_token

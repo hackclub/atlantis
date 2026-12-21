@@ -7,9 +7,9 @@ tab's faces, already tessellated, and its feature list — and hands the page a
 compact copy of that.
 
 Whose identity: a pool's. Anyone signed in to the site can add their Onshape
-account (OAuth2, the app registered read-only), and the preview takes the
-accounts in turn, so its calls are spread over everyone's plan allowance
-rather than one shared key's. The site counts the calls each account makes
+account by pasting in an API key pair that may only read documents, and the
+preview takes the accounts in turn, so its calls are spread over everyone's
+plan allowance rather than one shared key's. The site counts the calls each account makes
 against its allowance, without asking Onshape. A site-wide API key pair, if
 one is configured, stands in when the pool has nothing left.
 
@@ -22,10 +22,11 @@ is where the microversions come from) is re-read, and that only every few
 minutes for a workspace; a version or microversion link never changes, so its
 list is kept as long as anything else.
 
-Everything here is read-only. The OAuth app should be registered with only
-the read scope, and nothing in this module sends anything but GETs to the API.
-Tokens are stored the way the Lapse and HCA ones are — Fernet-encrypted at
-rest, never rendered, never sent anywhere but Onshape.
+Everything here is read-only: nothing in this module sends the API anything
+but GETs. Keys are stored the way the Lapse and HCA tokens are —
+Fernet-encrypted at rest, never rendered, never sent anywhere: they only sign
+requests. Accounts connected earlier with an
+OAuth token keep it, renewed as before.
 """
 
 import base64
@@ -110,10 +111,6 @@ def keys_configured():
 	return bool(settings.ONSHAPE_ACCESS_KEY and settings.ONSHAPE_SECRET_KEY)
 
 
-def is_configured():
-	return oauth_configured() or keys_configured()
-
-
 def _api_base():
 	return settings.ONSHAPE_API_BASE_URL.rstrip("/")
 
@@ -154,18 +151,7 @@ def document_url(ref, eid=None):
 	return f"https://cad.onshape.com/documents/{ref['did']}/{ref['wvm']}/{ref['wvmid']}{tail}"
 
 
-# ---------- OAuth ----------
-
-def authorize_url(state):
-	"""Where to send a reviewer to connect their Onshape account."""
-	query = urlencode({
-		"response_type": "code",
-		"client_id": settings.ONSHAPE_CLIENT_ID,
-		"redirect_uri": settings.ONSHAPE_REDIRECT_URI,
-		"state": state,
-	})
-	return f"{_oauth_base()}/oauth/authorize?{query}"
-
+# ---------- OAuth (accounts connected before keys were asked for) ----------
 
 def _token_request(fields):
 	"""POST to the token endpoint, form-encoded as Onshape documents it."""
@@ -198,20 +184,41 @@ def _token_request(fields):
 	return token
 
 
-def exchange_code(code):
-	return _token_request({
-		"grant_type": "authorization_code",
-		"code": code,
-		"redirect_uri": settings.ONSHAPE_REDIRECT_URI,
-	})
-
-
 def refresh(refresh_token):
 	return _token_request({"grant_type": "refresh_token", "refresh_token": refresh_token})
 
 
-def new_state():
-	return secrets.token_urlsafe(32)
+# An API key pair from Onshape's developer portal: letters and digits, the
+# access key about 24 characters and the secret about 48.
+_KEY = re.compile(r"[A-Za-z0-9]{16,100}")
+
+
+def clean_keys(access_key, secret_key):
+	"""The pasted pair with spaces around it removed, or None if either
+	doesn't look like an Onshape key."""
+	access = (access_key or "").strip()
+	secret = (secret_key or "").strip()
+	if not _KEY.fullmatch(access) or not _KEY.fullmatch(secret) or access == secret:
+		return None
+	return access, secret
+
+
+def check_keys(access, secret):
+	"""Whether Onshape takes this key pair for reading documents: one GET
+	of a single document's listing, signed with the pair. Raises
+	OnshapeError: "reconnect" for keys Onshape doesn't know, "forbidden" for
+	keys that may not read documents, anything else as it came."""
+	caller = Caller(None)
+	path = f"/api/{API_VERSION}/documents"
+	query = urlencode({"limit": "1"})
+	headers = {"Accept": _ACCEPT, **caller._signed(path, query, (access, secret))}
+	response = Caller._fetch(f"{_api_base()}{path}?{query}", headers)
+	if not isinstance(response, Exception) and response.status_code == 401:
+		raise OnshapeError("reconnect", "Onshape doesn't know these keys")
+	result = Caller._result(path, response)
+	if isinstance(result, OnshapeError):
+		raise result
+	return True
 
 
 # ---------- calling the API ----------
@@ -220,8 +227,9 @@ class Caller:
 	"""Makes signed GETs against the API as one identity.
 
 	`account` is a pooled OnshapeAccount, or None to use the site's keys. An
-	account's token is refreshed when it has run out, and once more if
-	Onshape refuses it anyway. Calls Onshape charges for are added to the
+	account's own API keys sign each request; an account connected earlier
+	with an OAuth token has it refreshed when it has run out, and once more
+	if Onshape refuses it anyway. Calls Onshape charges for are added to the
 	account's count as they are made.
 	"""
 
@@ -233,6 +241,14 @@ class Caller:
 	def _left(self):
 		"""Seconds this request still has for Onshape."""
 		return _BUDGET - (time.monotonic() - self.started)
+
+	def _account_keys(self):
+		"""The pooled account's API keys, if it was added with keys."""
+		if not self.account or not getattr(self.account, "encrypted_keys", ""):
+			return None
+		if not hasattr(self, "_keys"):
+			self._keys = self.account.keys()
+		return self._keys
 
 	def _bearer(self, force_refresh=False):
 		account = self.account
@@ -252,24 +268,29 @@ class Caller:
 			account.save(update_fields=["encrypted_token", "expires_at", "updated_at"])
 		return f"Bearer {account.token().get('access_token', '')}"
 
-	def _signed(self, path, query):
-		"""Onshape's HMAC request signature for the site's API keys."""
+	def _signed(self, path, query, keys=None):
+		"""Onshape's HMAC request signature, with `keys` (access, secret) or
+		the site's own."""
+		access, secret = keys or (settings.ONSHAPE_ACCESS_KEY, settings.ONSHAPE_SECRET_KEY)
 		nonce = secrets.token_hex(13)
 		date = formatdate(usegmt=True)
 		content_type = "application/json"
 		text = "\n".join(["get", nonce, date, content_type, path, query, ""]).lower()
-		digest = hmac.new(settings.ONSHAPE_SECRET_KEY.encode(), text.encode(), hashlib.sha256).digest()
+		digest = hmac.new(secret.encode(), text.encode(), hashlib.sha256).digest()
 		signature = base64.b64encode(digest).decode()
 		return {
 			"Date": date,
 			"On-Nonce": nonce,
 			"Content-Type": content_type,
-			"Authorization": f"On {settings.ONSHAPE_ACCESS_KEY}:HmacSHA256:{signature}",
+			"Authorization": f"On {access}:HmacSHA256:{signature}",
 		}
 
 	def _headers(self, full_path, query, bearer):
 		headers = {"Accept": _ACCEPT}
-		if bearer:
+		keys = self._account_keys()
+		if keys:
+			headers.update(self._signed(full_path, query, keys))
+		elif bearer:
 			headers["Authorization"] = bearer
 		else:
 			headers.update(self._signed(full_path, query))
@@ -316,7 +337,7 @@ class Caller:
 			full_path = f"/api/{API_VERSION}{path}"
 			query = urlencode(params or {})
 			prepared.append((full_path, query, f"{_api_base()}{full_path}" + (f"?{query}" if query else "")))
-		bearer = self._bearer() if self.account else None
+		bearer = self._bearer() if self.account and not self._account_keys() else None
 		pending = list(range(len(prepared)))
 		answers = [None] * len(prepared)
 		for attempt in (0, 1):
@@ -351,6 +372,12 @@ class Caller:
 			if not self.account:
 				for k in refused:
 					answers[k] = OnshapeError("failed", f"Onshape refused the site's keys for {prepared[k][0]}")
+				break
+			if self._account_keys():
+				# Keys don't renew: they were deleted or revoked in Onshape.
+				self.account.forget_keys()
+				for k in refused:
+					answers[k] = OnshapeError("reconnect", f"Onshape refused the keys for {prepared[k][0]}")
 				break
 			if attempt == 0:
 				# Onshape may have ended the token early: renew it once and
@@ -402,8 +429,6 @@ def next_pooled_account(exclude=()):
 	where the database has them, so two reads at once take different ones."""
 	from .models import OnshapeAccount
 
-	if not oauth_configured():
-		return None
 	with transaction.atomic():
 		account = (
 			OnshapeAccount.objects.select_for_update(skip_locked=True)
@@ -420,7 +445,7 @@ def next_pooled_account(exclude=()):
 def pool_is_empty():
 	from .models import OnshapeAccount
 
-	return not (keys_configured() or (oauth_configured() and OnshapeAccount.objects.available().exists()))
+	return not (keys_configured() or OnshapeAccount.objects.available().exists())
 
 
 def with_pool(read):

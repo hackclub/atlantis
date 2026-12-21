@@ -10,6 +10,16 @@ class Migration(migrations.Migration):
     operations = [
         migrations.AddField(
             model_name='onshapeaccount',
+            name='encrypted_keys',
+            field=models.TextField(blank=True, default=''),
+        ),
+        migrations.AddField(
+            model_name='onshapeaccount',
+            name='key_hint',
+            field=models.CharField(blank=True, default='', max_length=8),
+        ),
+        migrations.AddField(
+            model_name='onshapeaccount',
             name='allowance',
             field=models.PositiveIntegerField(default=2000),
         ),

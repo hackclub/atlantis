@@ -89,3 +89,56 @@
 .modal-actions button.onshape-pool-remove:hover {
     background-color: #F2EDE1;
 }
+
+.onshape-pool-guide {
+    display: grid;
+    gap: 10px;
+    padding-top: 18px;
+    border-top: 2px dashed #E4D8BE;
+}
+
+.onshape-pool-guide ol {
+    margin: 0;
+    padding-left: 22px;
+    display: grid;
+    gap: 4px;
+    font-size: 18px;
+    color: var(--ink);
+}
+
+.onshape-pool-guide strong {
+    font-weight: 400;
+    color: var(--ink);
+    text-decoration: underline 2px #E0D3B6;
+    text-underline-offset: 3px;
+}
+
+.onshape-pool-guide img {
+    display: block;
+    width: 100%;
+    height: auto;
+    border: 2px solid #E0D3B6;
+    border-radius: 8px;
+}
+
+.onshape-pool-field {
+    display: grid;
+    gap: 4px;
+    font-size: 18px;
+}
+
+.onshape-pool-field input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 8px 10px;
+    border: 2px solid #E0D3B6;
+    border-radius: 8px;
+    background: #FFFFFF;
+    color: var(--ink);
+    font: 15px ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.onshape-pool-field input:focus-visible {
+    outline: 2px solid #6B4A24;
+    outline-offset: 1px;
+}

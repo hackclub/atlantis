@@ -174,25 +174,6 @@ class OnshapePreviewTests(BaseTestCase):
 			response = self.client.get(reverse("onshape_tab", args=[self.project.id, "e" * 24]))
 		self.assertEqual(response.status_code, 404)
 
-	def test_connecting_sends_the_reviewer_to_onshape_and_back(self):
-		response = self.client.post(reverse("onshape_connect"), {"next": "/root/review/1"})
-		self.assertTrue(response["Location"].startswith("https://oauth.onshape.com/oauth/authorize?"))
-		state = self.client.session["onshape_oauth"]["state"]
-		with patch.object(onshape, "exchange_code", return_value={"access_token": "t", "refresh_token": "r", "expires_in": 3600}), \
-				patch.object(onshape.Caller, "get", return_value={"id": "u1", "name": "Reviewer"}):
-			back = self.client.get(reverse("onshape_callback"), {"code": "c", "state": state})
-		self.assertRedirects(back, "/root/review/1", fetch_redirect_response=False)
-		account = OnshapeAccount.objects.get(user=self.reviewer)
-		self.assertEqual(account.name, "Reviewer")
-		self.assertEqual(account.token()["access_token"], "t")
-
-	def test_a_code_from_another_browser_is_refused(self):
-		self.client.post(reverse("onshape_connect"), {"next": "/root/review/1"})
-		with patch.object(onshape, "exchange_code") as exchange:
-			self.client.get(reverse("onshape_callback"), {"code": "c", "state": "not-ours"})
-		exchange.assert_not_called()
-		self.assertFalse(OnshapeAccount.objects.filter(user=self.reviewer).exists())
-
 	def test_someone_without_review_access_gets_nothing(self):
 		self.client.force_login(make_user("nobody"))
 		response = self.client.get(reverse("onshape_document", args=[self.project.id]))
@@ -320,6 +301,17 @@ def pooled(username, **fields):
 	return account
 
 
+ACCESS = "AbCdEfGhIjKlMnOpQrStUvWx"
+SECRET = "sEcReT0123456789sEcReT0123456789sEcReT0123456789"
+
+
+def keyed(username):
+	account = OnshapeAccount.objects.create(user=make_user(username))
+	account.save_keys(ACCESS, SECRET)
+	account.save()
+	return account
+
+
 @override_settings(**KEYS)
 class OnshapePoolTests(BaseTestCase):
 	def setUp(self):
@@ -371,19 +363,79 @@ class OnshapePoolTests(BaseTestCase):
 		self.assertEqual(account.used, 3)
 		self.assertEqual(account.remaining, 1997)
 
-	def test_anyone_signed_in_can_add_their_account(self):
+	def test_anyone_signed_in_can_add_their_account_with_keys(self):
 		user = make_user("maker")
 		self.client.force_login(user)
-		self.assertEqual(self.client.get(reverse("onshape_pool")).status_code, 200)
-		response = self.client.post(reverse("onshape_connect"))
-		self.assertTrue(response["Location"].startswith("https://oauth.onshape.com/oauth/authorize?"))
-		state = self.client.session["onshape_oauth"]["state"]
-		with patch.object(onshape, "exchange_code", return_value={"access_token": "t", "refresh_token": "r", "expires_in": 3600}), \
-				patch.object(onshape.Caller, "get", return_value={"id": "u1", "name": "Maker"}):
-			back = self.client.get(reverse("onshape_callback"), {"code": "c", "state": state})
-		self.assertRedirects(back, reverse("onshape_pool"), fetch_redirect_response=False)
+		page = self.client.get(reverse("onshape_pool"))
+		self.assertContains(page, "https://cad.onshape.com/user/developer/apiKeys/createApiKey")
+		self.assertContains(page, "assets/img/onshape/create-api-key.png")
+		with patch.object(onshape, "check_keys") as check:
+			response = self.client.post(reverse("onshape_connect"), {"access_key": f" {ACCESS} ", "secret_key": SECRET})
+		check.assert_called_once_with(ACCESS, SECRET)
+		self.assertRedirects(response, reverse("onshape_pool"), fetch_redirect_response=False)
 		account = OnshapeAccount.objects.get(user=user)
-		self.assertEqual((account.name, account.allowance, account.used), ("Maker", 2000, 0))
+		self.assertEqual(account.keys(), (ACCESS, SECRET))
+		self.assertEqual(account.key_hint, ACCESS[-4:])
+		self.assertNotIn(SECRET, account.encrypted_keys)
+		self.assertNotIn(ACCESS, account.encrypted_keys)
+		self.assertEqual(account.state, "active")
+		self.assertIn(account, OnshapeAccount.objects.available())
+
+	def test_keys_that_dont_look_right_are_refused_without_a_call(self):
+		self.client.force_login(make_user("maker"))
+		with patch.object(onshape, "check_keys") as check:
+			for pair in [("", SECRET), ("short", SECRET), (ACCESS, ACCESS), (ACCESS, "has spaces in it really")]:
+				self.client.post(reverse("onshape_connect"), {"access_key": pair[0], "secret_key": pair[1]})
+		check.assert_not_called()
+		self.assertFalse(OnshapeAccount.objects.exists())
+
+	def test_keys_onshape_refuses_are_not_saved(self):
+		for n, (kind, words) in enumerate([("reconnect", "didn&#x27;t accept"), ("forbidden", "can&#x27;t read documents"), ("network", "Couldn&#x27;t reach")]):
+			# One person each, as the page is rate limited.
+			self.client.force_login(make_user(f"maker{n}"))
+			with patch.object(onshape, "check_keys", side_effect=onshape.OnshapeError(kind, "no")):
+				response = self.client.post(reverse("onshape_connect"), {"access_key": ACCESS, "secret_key": SECRET}, follow=True)
+			self.assertContains(response, words)
+			self.assertNotContains(response, SECRET)
+		self.assertFalse(OnshapeAccount.objects.exists())
+
+	def test_the_key_check_reads_one_document_signed_with_the_keys(self):
+		class Reply:
+			status_code = 200
+			ok = True
+			content = b"{}"
+			headers = {}
+
+			def json(self):
+				return {"items": []}
+
+		with patch.object(onshape.Caller, "_fetch", return_value=Reply()) as fetch:
+			onshape.check_keys(ACCESS, SECRET)
+		url, headers = fetch.call_args.args[:2]
+		self.assertIn("/documents?limit=1", url)
+		self.assertTrue(headers["Authorization"].startswith(f"On {ACCESS}:HmacSHA256:"))
+		self.assertNotIn(SECRET, str(headers))
+
+	def test_a_keyed_account_signs_its_calls_with_its_own_keys(self):
+		account = keyed("donor")
+		headers = onshape.Caller(account)._headers("/api/v9/documents/d/x", "", "Bearer ignored")
+		self.assertTrue(headers["Authorization"].startswith(f"On {ACCESS}:HmacSHA256:"))
+
+	def test_keys_onshape_stops_accepting_take_the_account_out_of_the_pool(self):
+		account = keyed("donor")
+		account.forget_keys()
+		account.refresh_from_db()
+		self.assertIsNone(account.keys())
+		self.assertEqual(account.state, "reconnect")
+		self.assertNotIn(account, OnshapeAccount.objects.available())
+
+	def test_organisers_see_only_the_end_of_a_key(self):
+		keyed("donor")
+		self.client.force_login(grant_perms(make_user("org"), "organizer"))
+		response = self.client.get(reverse("onshape_pool_admin"))
+		self.assertContains(response, ACCESS[-4:])
+		self.assertNotContains(response, ACCESS)
+		self.assertNotContains(response, SECRET)
 
 	def test_the_donate_page_opens_signed_out_with_its_preview_card(self):
 		response = self.client.get(reverse("onshape_pool"))

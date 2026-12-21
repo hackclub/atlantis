@@ -54,7 +54,7 @@ Onshape.
             <section class="onshape-pool-mine">
                 <h2>{% if account.name %}{{ account.name }} is in the pool{% else %}Your account is in the pool{% endif %}</h2>
                 {% if account.state == "reconnect" %}
-                <p class="field-hint onshape-pool-warn">Onshape stopped accepting this connection. Connect again to keep sharing.</p>
+                <p class="field-hint onshape-pool-warn">Onshape stopped accepting your keys. Paste in new ones below to keep sharing.</p>
                 {% elif account.state == "paused" %}
                 <p class="field-hint">An organiser has paused this account.</p>
                 {% elif account.state == "used up" %}
@@ -67,36 +67,47 @@ Onshape.
             </section>
             <div class="modal-actions">
                 <form method="post" action="{% url 'onshape_disconnect' %}"
-                      data-confirm="Remove your Onshape account from the pool?" data-confirm-ok="Remove">
+                      data-confirm="Remove your Onshape account from the pool? Its keys are deleted." data-confirm-ok="Remove">
                     {% csrf_token %}
                     <button type="submit" class="onshape-pool-remove">Remove from pool</button>
                 </form>
-                {% if account.state == "reconnect" and configured %}
-                <form method="post" action="{% url 'onshape_connect' %}">
-                    {% csrf_token %}
-                    <button type="submit">Connect again</button>
-                </form>
-                {% endif %}
             </div>
-            {% elif not user.is_authenticated %}
+            {% endif %}
+            {% if not user.is_authenticated %}
             <form method="post" action="{% url 'login' %}" class="onshape-pool-join">
                 {% csrf_token %}
                 <input type="hidden" name="next" value="{% url 'onshape_pool' %}">
-                <p class="field-hint">Sign in to Atlantis, then connect Onshape here.</p>
+                <p class="field-hint">Sign in to Atlantis, then add your Onshape key here.</p>
                 <div class="modal-actions">
                     <button type="submit">Sign in</button>
                 </div>
             </form>
-            {% elif configured %}
-            <form method="post" action="{% url 'onshape_connect' %}" class="onshape-pool-join">
+            {% elif not account or account.state == "reconnect" %}
+            <section class="onshape-pool-guide" aria-labelledby="onshape-pool-guide-title">
+                <h2 id="onshape-pool-guide-title">Make a key</h2>
+                <ol>
+                    <li>Open <a href="https://cad.onshape.com/user/developer/apiKeys/createApiKey" target="_blank" rel="noopener">Create new API key</a> in Onshape.</li>
+                    <li>Name it Atlantis and tick only <strong>Application can read your documents</strong>.</li>
+                    <li>Press <strong>Create API key</strong> and paste both keys below.</li>
+                </ol>
+                <img src="{{ guide_image }}" width="787" height="648" loading="lazy"
+                     alt="Onshape's Create new API key form, named Atlantis, with only Application can read your documents ticked and no expiry.">
+            </section>
+            <form method="post" action="{% url 'onshape_connect' %}" class="onshape-pool-join" autocomplete="off">
                 {% csrf_token %}
-                <p class="field-hint">Read-only. You can remove it here at any time.</p>
+                <label class="onshape-pool-field">
+                    <span>Access key</span>
+                    <input type="text" name="access_key" required spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="100">
+                </label>
+                <label class="onshape-pool-field">
+                    <span>Secret key</span>
+                    <input type="password" name="secret_key" required spellcheck="false" autocapitalize="off" autocomplete="new-password" maxlength="100">
+                </label>
+                <p class="field-hint">Read-only, kept encrypted. You can remove it here at any time.</p>
                 <div class="modal-actions">
-                    <button type="submit">Connect Onshape</button>
+                    <button type="submit">Donate</button>
                 </div>
             </form>
-            {% else %}
-            <p class="field-hint">Connecting Onshape isn't set up on this site yet.</p>
             {% endif %}
         </main>
     </div>
