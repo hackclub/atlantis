@@ -1367,7 +1367,10 @@ function emit(triangles, normalAt) {
 function onSurface(surface, loops) {
     let facing = 1;
     const unwrapped = loops.map((ring) => unwrap(surface, ring));
-    const wrapAxis = surface.periodic[0] ? 0 : surface.periodic[1] ? 1 : -1;
+    let wrapAxis = surface.periodic[0] ? 0 : surface.periodic[1] ? 1 : -1;
+    // Closed both ways (a torus), the loops may go round the other way:
+    // round the tube, as on a bent pipe.
+    if (surface.periodic[0] && surface.periodic[1] && !unwrapped.some(({ turns }) => turns[0] !== 0) && unwrapped.some(({ turns }) => turns[1] !== 0)) wrapAxis = 1;
     const around = unwrapped.filter(({ turns }) => wrapAxis >= 0 && turns[wrapAxis] !== 0);
     let outer;
     let holes;
@@ -1378,11 +1381,37 @@ function onSurface(surface, loops) {
         // or between one and the pole it surrounds.
         const axis = wrapAxis;
         const other = 1 - axis;
-        const u0 = around[0].uv[0][axis];
+        // The cut goes where no hole is, so each hole lies whole on one
+        // side of it (a hole across the cut would cross the face's own
+        // boundary).
+        let u0 = around[0].uv[0][axis];
+        const spans = unwrapped.filter((x) => !around.includes(x)).map(({ uv }) => {
+            const lo = Math.min(...uv.map((p) => p[axis]));
+            const hi = Math.max(...uv.map((p) => p[axis]));
+            const from = ((lo - u0) % TWO_PI + TWO_PI) % TWO_PI;
+            return [from, from + (hi - lo)];
+        }).sort((x, y) => x[0] - y[0]);
+        if (spans.length && spans.every(([from, to]) => to - from < TWO_PI)) {
+            // The widest gap between holes, going once round.
+            let best = null;
+            let reach = spans[0][1];
+            for (let k = 1; k <= spans.length; k++) {
+                const next = k < spans.length ? spans[k][0] : spans[0][0] + TWO_PI;
+                if (next - reach > (best ? best[1] - best[0] : 0)) best = [reach, next];
+                if (k < spans.length) reach = Math.max(reach, spans[k][1]);
+            }
+            if (best) u0 += (best[0] + best[1]) / 2;
+        }
         const chains = around.map(({ uv, turns }) => {
             const direction = Math.sign(turns[axis]);
             const chain = chainFrom(uv, axis, u0, direction);
-            if (direction < 0) chain.reverse();
+            // Every chain spans u0 to a lap on, whichever way its loop runs,
+            // so the band between two of them is a plain strip (holes are
+            // moved into that same lap).
+            if (direction < 0) {
+                chain.reverse();
+                for (const p of chain) p[axis] += TWO_PI;
+            }
             chain.direction = direction;
             return chain;
         });
@@ -1392,15 +1421,39 @@ function onSurface(surface, loops) {
         const handed = axis === 0 ? 1 : -1;
         if (chains.length >= 2) {
             chains.sort((x, y) => x[0][other] - y[0][other]);
-            outer = chains[0].concat(chains[chains.length - 1].slice().reverse());
-            facing = chains[0].direction * handed;
+            const low = chains[0];
+            const high = chains[chains.length - 1];
+            outer = low.concat(high.slice().reverse());
+            facing = low.direction * handed;
+            // Closed the other way round too (a torus's tube), the band
+            // between two loops could be either side of them. A reader that
+            // knows which way the face looks (surface.outside: +1 along the
+            // surface's own normal, -1 against it) picks the side whose
+            // loops run the right way for that.
+            if (surface.periodic[other] && surface.outside) {
+                const sample = surface.fromUv(low[Math.floor(low.length / 2)]);
+                const ahead = low[Math.floor(low.length / 2)].slice(); ahead[other] += 1e-4;
+                const along = low[Math.min(low.length - 1, Math.floor(low.length / 2) + 1)].slice(); along[other] = low[Math.floor(low.length / 2)][other];
+                const lookingOut = dot3(cross3(sub3(surface.fromUv(along), sample), sub3(surface.fromUv(ahead), sample)), surface.normal(sample)) * low.direction;
+                // Between the two loops, the face looks out along the
+                // surface's normal when lookingOut > 0.
+                if (Math.sign(lookingOut) !== surface.outside) {
+                    const wrapped = low.map((p) => { const q = p.slice(); q[other] += TWO_PI; return q; });
+                    outer = high.concat(wrapped.slice().reverse());
+                    facing = high.direction * handed;
+                }
+            }
         } else {
             // One loop round a pole (a sphere's cap or a cone's tip): the
             // far side is the pole on the side the face lies.
             const chain = chains[0];
             const high = chain.direction * handed > 0;
-            const pole = surface.kind === 'sphere' ? (high ? Math.PI / 2 : -Math.PI / 2) : surface.poleAt ? surface.poleAt(axis, high) : null;
+            const pole = surface.kind === 'sphere' ? (high ? Math.PI / 2 : -Math.PI / 2) : surface.poleAt ? surface.poleAt(axis, high, chain[0][other]) : null;
             if (pole === null) return null;
+            // A surface can hand back the pole on the other side, where the
+            // face's outside is the far side of the surface from its own
+            // normal; the face then faces the other way too.
+            if ((pole > chain[0][other]) !== high) facing = -1;
             const left = chain[0][axis];
             const right = chain[chain.length - 1][axis];
             const cap = [[0, 0], [0, 0]];
@@ -1487,6 +1540,7 @@ function onSurface(surface, loops) {
     const rings = [outer, ...holes];
     const boxes = rings.map((ring) => [0, 1].map((axis) => [Math.min(...ring.map((p) => p[axis])), Math.max(...ring.map((p) => p[axis]))]));
     const triangles = [];
+    let cellArea = 0;
     for (let i = 0; i + 1 < cuts[0].length; i++) {
         const [u0, u1] = [cuts[0][i], cuts[0][i + 1]];
         const column = rings.map((ring, k) => (boxes[k][0][1] < u0 || boxes[k][0][0] > u1 ? null : clipBand(ring, 0, u0, u1)));
@@ -1507,8 +1561,25 @@ function onSurface(surface, loops) {
                 const flatArea = Math.abs(signedArea([points[x], points[y], points[z]]));
                 const reach = Math.max(...[[x, y], [y, z], [z, x]].map(([m, n]) => Math.hypot(points[m][0] - points[n][0], points[m][1] - points[n][1])));
                 if (flatArea < 1e-14 || flatArea < reach * reach * 1e-9) continue;
+                cellArea += flatArea;
                 triangles.push([corner(points[x]), corner(points[y]), corner(points[z])]);
             }
+        }
+    }
+    // Cut into cells, a hole that crosses a cell's edge can come out as a
+    // hole touching that piece's own boundary, which the triangulation
+    // can't take: the pieces then don't add up to the face. Such a face is
+    // triangulated whole instead, and its long triangles split until each
+    // is no bigger than a cell.
+    const expected = Math.abs(signedArea(outer)) - holes.reduce((sum, ring) => sum + Math.abs(signedArea(ring)), 0);
+    if (holes.length && expected > 0 && Math.abs(cellArea - expected) > expected * 0.005) {
+        let whole = null;
+        // A very large face can be too much for the whole triangulation;
+        // it then keeps its cells.
+        try { whole = refined(outer, holes, steps); } catch { whole = null; }
+        if (whole) {
+            triangles.length = 0;
+            for (const t of whole) triangles.push(t.map(corner));
         }
     }
     const out = emit(triangles, normalAt);
@@ -1539,6 +1610,53 @@ function onSurface(surface, loops) {
         }
     }
     return out;
+}
+
+// The face's domain triangulated whole, then each triangle split until no
+// edge spans more than a cell's step along either parameter. Edges are split
+// at their middles, by the edge alone, so two triangles that share an edge
+// split it the same way and leave no crack. Null if it can't be done.
+function refined(outer, holes, steps) {
+    const points = [outer, ...holes].flat().map((p) => p.slice());
+    let at = 0;
+    const rings = [outer, ...holes].map((ring) => ring.map(() => at++));
+    let tris = triangulate(points, rings[0], rings.slice(1));
+    if (!tris.length) return null;
+    const long = (a, b) => [0, 1].some((axis) => Number.isFinite(steps[axis]) && Math.abs(points[a][axis] - points[b][axis]) > steps[axis] * 1.01);
+    const middles = new Map();
+    const middle = (a, b) => {
+        const key = a < b ? `${a},${b}` : `${b},${a}`;
+        if (!middles.has(key)) {
+            middles.set(key, points.length);
+            points.push([(points[a][0] + points[b][0]) / 2, (points[a][1] + points[b][1]) / 2]);
+        }
+        return middles.get(key);
+    };
+    for (let pass = 0; pass < 12; pass++) {
+        let split = false;
+        const next = [];
+        for (const [a, b, c] of tris) {
+            const ab = long(a, b) ? middle(a, b) : -1;
+            const bc = long(b, c) ? middle(b, c) : -1;
+            const ca = long(c, a) ? middle(c, a) : -1;
+            const n = (ab >= 0) + (bc >= 0) + (ca >= 0);
+            if (!n) { next.push([a, b, c]); continue; }
+            split = true;
+            if (n === 3) next.push([a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]);
+            else if (n === 1) {
+                if (ab >= 0) next.push([a, ab, c], [ab, b, c]);
+                else if (bc >= 0) next.push([a, b, bc], [a, bc, c]);
+                else next.push([a, b, ca], [ca, b, c]);
+            } else if (ab < 0) next.push([a, b, bc], [a, bc, ca], [ca, bc, c]);
+            else if (bc < 0) next.push([a, ab, ca], [ab, b, c], [ab, c, ca]);
+            else next.push([a, ab, c], [ab, b, bc], [ab, bc, c]);
+        }
+        tris = next;
+        if (!split) break;
+        // Past this the cells are the better choice.
+        if (tris.length > 60000) return null;
+    }
+    return tris.map((t) => t.map((k) => points[k]));
 }
 
 // ---------- bodies ----------
@@ -1637,8 +1755,8 @@ function bodiesOf(records, indices) {
             faceStarts.push(positions.length / 9);
             surfaces.push(piece?.surface || null);
             if (!piece) continue;
-            positions.push(...piece.positions);
-            normals.push(...piece.normals);
+            for (const v of piece.positions) positions.push(v);
+            for (const v of piece.normals) normals.push(v);
         }
         const edges = [];
         const edgeStarts = [];
