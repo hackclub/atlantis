@@ -34,7 +34,7 @@ Three numbers come out of here and they are deliberately different things:
 """
 
 from dataclasses import dataclass, field
-from decimal import Decimal, ROUND_HALF_EVEN
+from decimal import Decimal, ROUND_HALF_UP
 
 from django.db import transaction
 from django.db.models import Count, F, IntegerField, Sum
@@ -61,6 +61,11 @@ MAKEUP_THRESHOLD_MINUTES = 60
 # much time through lapse review, owing at most LOAN_MAX_SAVERS of them at once.
 LOAN_MIN_APPROVED_MINUTES = 20 * 60
 LOAN_MAX_SAVERS = 5
+
+# Fresh tracked time a reship needs on lapses no ship has taken yet: two hours,
+# less a minute of grace, since tracked time is floored to the minute and
+# 119.5 minutes already reads as "2h" on the project page.
+RESHIP_MIN_TRACKED_MINUTES = 119
 
 
 def _logged_timelapses(user):
@@ -1447,7 +1452,8 @@ def _apportion(total, shares):
 
 	Largest remainder: floor every share, then hand the leftover out to whoever
 	was rounded down hardest. Without it a payout would quietly shrink by a few
-	minutes each time it was split.
+	minutes each time it was split. A tie goes to the key that comes first in
+	`shares`, as it does in the review page's preview.
 	"""
 	weight = sum(shares.values())
 	if not weight or total <= 0:
@@ -1461,9 +1467,35 @@ def _apportion(total, shares):
 	return out
 
 
-def _tenths(minutes):
-	"""Minutes as whole tenths of an hour — the six-minute bucket payouts use."""
-	return Decimal(minutes // 6)
+def timeline_key(key):
+	"""Sort key putting prep first, then the weeks in order."""
+	return -1 if key is PREP else key
+
+
+def split_payout_minutes(payout_minutes, approved):
+	"""{week or PREP: minutes} of a payout, in proportion to `approved`.
+
+	The buckets go in timeline order so a tie in the split lands on the same
+	bucket whichever order the recordings were read in, and on the one the
+	review page's preview gives it to.
+	"""
+	ordered = {key: approved[key] for key in sorted(approved, key=timeline_key)}
+	return _apportion(int(payout_minutes), ordered)
+
+
+def _pearl_minutes(minutes, rate, multiplier):
+	"""Pearl-minutes: what `minutes` at `rate` per hour is worth, times 60.
+
+	Exact, since rates and the multiplier are exact decimals. Pricing adds
+	these up and divides by 60 once, so no line loses the minutes past its
+	last six-minute mark and a half pearl lands exactly on .5.
+	"""
+	return Decimal(minutes) * Decimal(rate) * Decimal(multiplier)
+
+
+def round_pearls(pearl_minutes):
+	"""A payout's pearl-minutes as whole pearls: to the nearest, a half up."""
+	return int((pearl_minutes / 60).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 @dataclass
@@ -1509,7 +1541,7 @@ def payout_breakdown(journals, payout_minutes, multiplier=PAYOUT_MULTIPLIER_DEFA
 	if not approved:
 		return 0, [], {}
 
-	split = _apportion(int(payout_minutes), {k: v for k, v in approved.items()})
+	split = split_payout_minutes(payout_minutes, approved)
 
 	total = Decimal(0)
 	lines = []
@@ -1522,8 +1554,9 @@ def payout_breakdown(journals, payout_minutes, multiplier=PAYOUT_MULTIPLIER_DEFA
 			continue
 
 		if key is PREP:
-			pearls = _tenths(minutes) * PEARLS_PER_HOUR / 10 * Decimal(multiplier)
-			total += pearls
+			value = _pearl_minutes(minutes, PEARLS_PER_HOUR, multiplier)
+			total += value
+			pearls = value / 60
 			lines.append(PayoutLine(PREP, minutes, PEARLS_PER_HOUR, pearls))
 			continue
 
@@ -1539,13 +1572,15 @@ def payout_breakdown(journals, payout_minutes, multiplier=PAYOUT_MULTIPLIER_DEFA
 		):
 			if not part:
 				continue
-			pearls = _tenths(part) * rate / 10 * Decimal(multiplier)
-			total += pearls
+			value = _pearl_minutes(part, rate, multiplier)
+			total += value
+			pearls = value / 60
 			lines.append(PayoutLine(key, part, rate, pearls))
 
-	# Quantized once at the end rather than per line, so splitting a payout
-	# across weeks can't cost the shipper a pearl to rounding.
-	return int(total.quantize(Decimal("1"), rounding=ROUND_HALF_EVEN)), lines, drawn
+	# Every line is priced on its exact minutes and the total is rounded once,
+	# so splitting a payout across weeks and rates can't cost the shipper
+	# anything: it pays what the whole is worth, to the nearest pearl.
+	return round_pearls(total), lines, drawn
 
 
 def brackets_for(user):

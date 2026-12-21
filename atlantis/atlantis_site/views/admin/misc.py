@@ -197,6 +197,23 @@ def payout_audit(request):
     })
 
 
+@staff_member_required
+@check_perms(["atlantis_site.reviewer_lead", "atlantis_site.organizer"])
+def payout_gaps(request):
+    """Projects with lapses no ship has taken, and finalized payouts that
+    paid less than exact pricing owes. Read-only."""
+    from ... import payout_audit as audit
+
+    underpaid, unchecked = audit.underpaid_payouts()
+    return render(request, "root/payout_gaps.html", {
+        "unattached": audit.unattached_projects(),
+        "reship_minimum": audit.RESHIP_MIN_TRACKED_MINUTES,
+        "underpaid": underpaid,
+        "underpaid_total": sum(row.short for row in underpaid),
+        "unchecked": unchecked,
+    })
+
+
 # The grants that put someone on the T1 or T2 desk, so they can be picked on
 # the review counts page before they have written anything.
 REVIEW_COUNT_PERMS = ["t1_review", "t2_review", "baller"]
