@@ -57,7 +57,7 @@ its own edit form through the form attribute, so a row saves on its own.
                         <a href="{% url 'user_profile' account.user_id %}" target="_blank" rel="noopener">{{ profile.slack_username|default:account.user.username }}</a>
                         {% endwith %}
                     </td>
-                    <td>{{ account.name|default:"—" }}</td>
+                    <td>{{ account.name|default:"—" }}{% if account.key_hint %} <span class="muted" title="The access key's last four characters">key ••••{{ account.key_hint }}</span>{% endif %}</td>
                     <td><input class="onshape-pool-number" type="number" min="0" name="allowance" value="{{ account.allowance|unlocalize }}" form="pool-edit-{{ account.pk }}" aria-label="Allowance"></td>
                     <td><input class="onshape-pool-number" type="number" min="0" name="used" value="{{ account.used|unlocalize }}" form="pool-edit-{{ account.pk }}" aria-label="Used"></td>
                     <td>{{ account.remaining|floatformat:"0g" }}</td>
@@ -75,7 +75,7 @@ its own edit form through the form attribute, so a row saves on its own.
                             <button type="submit" class="link-button">Save</button>
                         </form>
                         <form method="POST" action="{% url 'onshape_pool_delete' account.pk %}"
-                              data-confirm="Remove {{ account.name|default:'this account' }} from the pool? Its token is deleted." data-confirm-ok="Remove">
+                              data-confirm="Remove {{ account.name|default:'this account' }} from the pool? Its keys are deleted." data-confirm-ok="Remove">
                             {% csrf_token %}
                             <button type="submit" class="link-button danger">Remove</button>
                         </form>

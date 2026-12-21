@@ -2,12 +2,10 @@
 calls as, and the JSON the viewer runs on.
 
 Any signed-in user can add their Onshape account to the pool, from the pool
-page. Connecting is OAuth2's authorization-code flow against
-oauth.onshape.com. The `state` kept in the session is what proves a code came
-back to the browser that asked for it; whoever started is sent back to the
-page they started from, checked against this host. Organisers see every
-pooled account on their own page, with the site's count of its calls, and can
-change or remove any of them.
+page, by pasting in an API key pair that may read documents; the pair is
+checked with Onshape and kept encrypted. Organisers see every pooled account
+on their own page, with the site's count of its calls and the access key's
+last four characters, and can change or remove any of them.
 
 The JSON views read only the project's own Onshape link: the page names the
 project and, for a tab, the tab's id, which must be one of that document's
@@ -17,7 +15,6 @@ onshape.with_pool), and Onshape checks each against the document's sharing.
 """
 
 import logging
-import secrets
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
@@ -32,12 +29,10 @@ from django.views.decorators.http import require_GET, require_POST
 
 from ... import onshape
 from ...models import OnshapeAccount, Project
-from ..helpers import check_perms, fit, rate_limit, record_audit, staff_member_required
+from ..helpers import check_perms, rate_limit, record_audit, staff_member_required
 from .review import T1_VIEW_PERMS
 
 logger = logging.getLogger(__name__)
-
-SESSION_KEY = "onshape_oauth"
 
 # What the card says for each way a read can fail. Shown as is, so none of
 # them carries anything Onshape sent back.
@@ -70,56 +65,34 @@ def _error(exc, **extra):
 @login_required
 @rate_limit("onshape_connect", 2)
 def onshape_connect(request):
-	"""Send someone to Onshape to add their account to the pool."""
-	destination = _safe_next(request, request.POST.get("next", "")) or reverse("onshape_pool")
-	if not onshape.oauth_configured():
-		messages.error(request, "Connecting Onshape isn't set up on this site yet.")
+	"""Add someone's Onshape account to the pool from an API key pair they
+	pasted in. The pair is checked with Onshape first (one call, counted on
+	the account), so a mistyped or under-permitted key is turned away here
+	rather than failing a reviewer's preview later. Neither key is logged
+	or shown again."""
+	destination = reverse("onshape_pool")
+	keys = onshape.clean_keys(request.POST.get("access_key", ""), request.POST.get("secret_key", ""))
+	if not keys:
+		messages.error(request, "Those don't look like Onshape API keys. Paste the access key and the secret key Onshape showed you.")
 		return redirect(destination)
-	state = onshape.new_state()
-	request.session[SESSION_KEY] = {"state": state, "next": destination}
-	return redirect(onshape.authorize_url(state))
-
-
-@require_GET
-@login_required
-def onshape_callback(request):
-	"""Finish a connection Onshape has sent back here. Always ends in a
-	redirect, so a reload can't replay a spent code."""
-	pending = request.session.pop(SESSION_KEY, None) or {}
-	destination = pending.get("next") or reverse("onshape_pool")
-
-	if request.GET.get("error"):
-		messages.error(request, "Onshape didn't connect. You can try again.")
-		return redirect(destination)
-	state = request.GET.get("state", "")
-	code = request.GET.get("code", "")
-	if not code or not pending.get("state") or not secrets.compare_digest(state, pending["state"]):
-		messages.error(request, "That Onshape sign-in didn't match the one this browser started. Try again.")
-		return redirect(destination)
-
 	try:
-		token = onshape.exchange_code(code)
+		onshape.check_keys(*keys)
 	except onshape.OnshapeError as exc:
-		logger.warning("Onshape token exchange failed for user %s: %s", request.user.pk, exc)
-		messages.error(request, "Couldn't finish connecting to Onshape. Try again in a moment.")
+		if exc.kind == "reconnect":
+			messages.error(request, "Onshape didn't accept those keys. Check you pasted both in full.")
+		elif exc.kind == "forbidden":
+			messages.error(request, "Those keys can't read documents. Make a key with \"Application can read your documents\" ticked.")
+		else:
+			logger.info("Onshape key check failed for user %s: %s", request.user.pk, exc.kind)
+			messages.error(request, "Couldn't reach Onshape to check those keys. Try again in a moment.")
 		return redirect(destination)
-
 	account, _ = OnshapeAccount.objects.get_or_create(user=request.user)
-	account.save_token(token)
-	# Connecting again puts the account back in the pool.
+	account.save_keys(*keys)
+	# New keys put the account back in the pool; the check was one call.
 	account.limited_at = None
+	account.used += 1
 	account.save()
-	# Who the token is for, read with it: proof it works, and a name for the
-	# card. A failure here leaves the token in place, since it may only be
-	# this one call that failed.
-	try:
-		who = onshape.Caller(account).get("/users/sessioninfo") or {}
-		account.onshape_user_id = fit(str(who.get("id") or ""), OnshapeAccount, "onshape_user_id")
-		account.name = fit(str(who.get("name") or ""), OnshapeAccount, "name")
-		account.save(update_fields=["onshape_user_id", "name", "updated_at"])
-	except onshape.OnshapeError as exc:
-		logger.info("Onshape session lookup failed for user %s: %s", request.user.pk, exc)
-	messages.success(request, f"Added your Onshape account{f' ({account.name})' if account.name else ''} to the pool.")
+	messages.success(request, "Added your Onshape account to the pool. Thank you!")
 	return redirect(destination)
 
 
@@ -151,7 +124,7 @@ def onshape_pool(request):
 	others = OnshapeAccount.objects.exclude(user=request.user) if signed_in else OnshapeAccount.objects.all()
 	return render(request, "atlantis_site/onshape_pool.html", {
 		"account": account,
-		"configured": onshape.oauth_configured(),
+		"guide_image": static("atlantis_site/assets/img/onshape/create-api-key.png"),
 		"others": others.count(),
 		"totals": _pool_totals(),
 		"page_url": request.build_absolute_uri(reverse("onshape_pool")),
@@ -219,9 +192,6 @@ def onshape_document(request, project_id):
 	ref = _project_document(project_id)
 	if not ref:
 		return JsonResponse({"ok": False, "error": "missing", "message": "This project has no Onshape link."}, status=404)
-	if not onshape.is_configured():
-		return JsonResponse({"ok": False, "error": "unconfigured", "message": "Onshape previews aren't set up on this site yet.",
-			"link": onshape.document_url(ref)}, status=503)
 	try:
 		document, caller = onshape.with_pool(lambda caller: onshape.document_tabs(caller, ref))
 	except onshape.OnshapeError as exc:
@@ -245,7 +215,7 @@ def onshape_document(request, project_id):
 
 def _tab_request(request, project_id, element_id, read):
 	ref = _project_document(project_id)
-	if not ref or not onshape.is_configured():
+	if not ref:
 		return JsonResponse({"ok": False, "error": "missing", "message": MESSAGES["missing"]}, status=404)
 	def run(caller):
 		document = onshape.document_tabs(caller, ref)

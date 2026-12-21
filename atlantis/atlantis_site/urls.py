@@ -97,7 +97,6 @@ urlpatterns = [
     path("root/review-claim/<slug:queue_key>/<int:item_id>/beat", review_heartbeat, name="review_heartbeat"),
     path("root/audit_log/", audit_log, name="audit_log"),
     path("root/onshape/connect/", onshape_connect, name="onshape_connect"),
-    re_path(r"^root/onshape/callback/?$", onshape_callback, name="onshape_callback"),
     path("root/onshape/disconnect/", onshape_disconnect, name="onshape_disconnect"),
     path("onshape/", onshape_pool, name="onshape_pool"),
     path("root/onshape/pool/", onshape_pool_admin, name="onshape_pool_admin"),
