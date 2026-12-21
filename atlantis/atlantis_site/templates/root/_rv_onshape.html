@@ -16,7 +16,7 @@ the card is open and on screen. Needs the import map in _stl_loader.html.
         <span class="rv-card-key"></span>
     </summary>
     <div class="rv-onshape">
-        <p class="rv-onshape-status" data-onshape-status>Waiting to open the document&hellip;</p>
+        <p class="rv-onshape-status is-busy" data-onshape-status>Waiting to open the document&hellip;</p>
         <div class="rv-onshape-connect" data-onshape-connect hidden>
             <a class="rv-onshape-button" href="{% url 'onshape_pool' %}" target="_blank" rel="noopener"><svg class="rv-onshape-icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M6.5 9.5l3-3M7 4.5l1.2-1.2a2.6 2.6 0 0 1 3.7 3.7L10.7 8.2M9 11.5l-1.2 1.2a2.6 2.6 0 0 1-3.7-3.7L5.3 7.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>Add an Onshape account</a>
         </div>
@@ -44,7 +44,9 @@ the card is open and on screen. Needs the import map in _stl_loader.html.
                 .then((viewer) => viewer.init(card))
                 .catch(() => {
                     started = false;
-                    card.querySelector('[data-onshape-status]').textContent = "Couldn't load the viewer. Reopen this panel to try again.";
+                    const line = card.querySelector('[data-onshape-status]');
+                    line.classList.remove('is-busy');
+                    line.textContent = "Couldn't load the viewer. Reopen this panel to try again.";
                 });
         }
 

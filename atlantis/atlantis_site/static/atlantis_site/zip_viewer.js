@@ -1,6 +1,6 @@
 import { decompress } from 'fzstd';
 import { listZip, unzipEntry } from './fusion_format.js';
-import { init as fusionViewer, download, FUSION } from './fusion_viewer.js';
+import { init as fusionViewer, download, FUSION, showText } from './fusion_viewer.js';
 import { init as startFreeCAD, mesher } from './freecad_viewer.js';
 import { readStepFile, readStlFile, read3mfFile, readObjFile, objLibraries, readMtl, readGcodeFile, readDxfFile, readPlyFile, meshDesign } from './model_format.js';
 import { init as startSolidWorks } from './solidworks_viewer.js';
@@ -312,7 +312,7 @@ export function init(card) {
     const summary = card.querySelector('[data-zip-summary]');
     const preview = card.querySelector('[data-zip-preview]');
     const template = card.querySelector('[data-zip-viewer-template]');
-    const status = (text) => { statusLine.hidden = !text; statusLine.textContent = text || ''; };
+    const status = (text) => { statusLine.hidden = !text; showText(statusLine, text); };
 
     let current = null;
     let picked = null;
@@ -326,7 +326,7 @@ export function init(card) {
         current = null;
         const kind = VIEWERS[extension(file.name)];
         if (kind.text) {
-            showText(file);
+            showTextFile(file);
             return;
         }
         if (kind.image) {
@@ -400,10 +400,11 @@ export function init(card) {
     }
 
     // A text file as text, in a box of its own under the list.
-    function showText(file) {
+    function showTextFile(file) {
         const host = el('div', 'rv-zip-viewer');
         const head = el('div', 'rv-zip-viewer-head');
-        const note = el('span', 'rv-zip-viewer-summary', 'Unpacking…');
+        const note = el('span', 'rv-zip-viewer-summary');
+        showText(note, 'Unpacking…');
         head.append(el('span', 'rv-zip-viewer-name', file.path), note, saveButton(file));
         const body = el('pre', 'rv-zip-text');
         host.append(head, body);
@@ -414,11 +415,11 @@ export function init(card) {
             const cut = bytes.length > TEXT_LIMIT;
             body.textContent = new TextDecoder().decode(cut ? bytes.subarray(0, TEXT_LIMIT) : bytes);
             const lines = body.textContent.split('\n').length;
-            note.textContent = cut
+            showText(note, cut
                 ? `the first ${size(TEXT_LIMIT)} of ${size(bytes.length)}`
-                : `${lines} line${lines === 1 ? '' : 's'}`;
+                : `${lines} line${lines === 1 ? '' : 's'}`);
         }).catch((error) => {
-            note.textContent = `Couldn't read this file: ${error.message}.`;
+            showText(note, `Couldn't read this file: ${error.message}.`);
         });
     }
 
@@ -426,7 +427,8 @@ export function init(card) {
     function showImage(file, kind) {
         const host = el('div', 'rv-zip-viewer');
         const head = el('div', 'rv-zip-viewer-head');
-        const note = el('span', 'rv-zip-viewer-summary', 'Unpacking…');
+        const note = el('span', 'rv-zip-viewer-summary');
+        showText(note, 'Unpacking…');
         head.append(el('span', 'rv-zip-viewer-name', file.path), note, saveButton(file));
         const body = el('div', 'rv-zip-image');
         host.append(head, body);
@@ -457,13 +459,13 @@ export function init(card) {
                     image.src = url;
                 }
                 image.alt = kind.mime ? file.name : `The picture SolidWorks saved with ${file.name}`;
-                if (kind.mime) image.addEventListener('load', () => { note.textContent = `${image.naturalWidth} × ${image.naturalHeight}`; }, { once: true });
-                image.addEventListener('error', () => { note.textContent = "Couldn't show this picture."; }, { once: true });
+                if (kind.mime) image.addEventListener('load', () => { showText(note, `${image.naturalWidth} × ${image.naturalHeight}`); }, { once: true });
+                image.addEventListener('error', () => { showText(note, "Couldn't show this picture."); }, { once: true });
                 body.append(image);
-                note.textContent = kind.mime ? '' : `the ${kind.image}'s saved picture`;
+                showText(note, kind.mime ? '' : `the ${kind.image}'s saved picture`);
             })
             .catch((error) => {
-                note.textContent = `Couldn't read this file: ${error.message}.`;
+                showText(note, `Couldn't read this file: ${error.message}.`);
             });
     }
 

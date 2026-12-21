@@ -10,6 +10,7 @@
 // surfaces) reuse the finished part's mesh of the same face where it is
 // still the same face, and are otherwise filled from their boundary.
 
+import kernels from './cad_kernels.js';
 import { planeSurface, coneSurface, sphereSurface, torusSurface, splineSurface, tessellateLoops } from './fusion_brep.js';
 
 const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -429,6 +430,7 @@ export function meshPart(brep, finished = null) {
     const reuse = finishedFaces(finished);
     const triangles = [];
     const normals = [];
+    let filled = 0;
     const faceStarts = [];
     const faceIds = [];
     let approximate = 0;
@@ -454,8 +456,8 @@ export function meshPart(brep, finished = null) {
             const same = reuse.get(face.id);
             if (same && sameFace(face, same)) {
                 piece = {
-                    positions: Array.from(finished.triangles.subarray(same.from, same.to)),
-                    normals: finished.normals ? Array.from(finished.normals.subarray(same.from, same.to)) : null,
+                    positions: finished.triangles.subarray(same.from, same.to),
+                    normals: finished.normals ? finished.normals.subarray(same.from, same.to) : null,
                 };
             }
         }
@@ -466,19 +468,25 @@ export function meshPart(brep, finished = null) {
             try { piece = tessellateLoops(surface, loops); } catch { piece = null; }
         }
         if (!piece?.positions?.length) continue;
-        faceStarts.push(triangles.length / 9);
+        faceStarts.push(filled / 9);
         faceIds.push(face.id);
-        for (const v of piece.positions) triangles.push(v);
-        if (piece.normals && piece.normals.length === piece.positions.length) for (const v of piece.normals) normals.push(v);
-        else for (let k = 0; k < piece.positions.length; k += 9) {
+        triangles.push(piece.positions);
+        filled += piece.positions.length;
+        if (piece.normals && piece.normals.length === piece.positions.length) normals.push(piece.normals);
+        else {
             const p = piece.positions;
-            const n = unit3(cross3(sub3([p[k + 3], p[k + 4], p[k + 5]], [p[k], p[k + 1], p[k + 2]]), sub3([p[k + 6], p[k + 7], p[k + 8]], [p[k], p[k + 1], p[k + 2]])));
-            normals.push(...n, ...n, ...n);
+            const flat = [];
+            for (let k = 0; k < p.length; k += 9) {
+                const n = unit3(cross3(sub3([p[k + 3], p[k + 4], p[k + 5]], [p[k], p[k + 1], p[k + 2]]), sub3([p[k + 6], p[k + 7], p[k + 8]], [p[k], p[k + 1], p[k + 2]])));
+                flat.push(...n, ...n, ...n);
+            }
+            normals.push(flat);
         }
     }
     return {
-        triangles: Float32Array.from(triangles),
-        normals: Float32Array.from(normals),
+        // Each run of a face's numbers, joined.
+        triangles: Float32Array.from(kernels.join(triangles)),
+        normals: Float32Array.from(kernels.join(normals)),
         faceStarts: Uint32Array.from(faceStarts.length ? faceStarts : [0]),
         faceIds,
         approximate,

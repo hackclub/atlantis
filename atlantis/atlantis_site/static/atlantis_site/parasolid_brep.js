@@ -9,6 +9,7 @@
 
 import { meshPart } from './onshape_brep.js';
 import { splineSurface, torusSurface } from './fusion_brep.js';
+import kernels from './cad_kernels.js';
 
 const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 const add3 = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
@@ -342,24 +343,10 @@ function faceSurface(get, surface, inward = false) {
         return {
             make: () => {
                 const s = torusSurface(scale3(surface.centre, CM), surface.axis, surface.x_axis, major * CM, minor * CM);
-                const pole = Math.acos(Math.max(-1, Math.min(1, -major / minor)));
-                s.poleAt = (axis, high, near) => {
-                    if (axis !== 0 || near === undefined) return null;
-                    // The mesher takes the face's outside as the surface's
-                    // own; where it's the other side, so is the pole.
-                    if (inward) high = !high;
-                    // The nearest pole past the face's loop, on the side it lies.
-                    let best = null;
-                    for (const p of [pole, -pole]) {
-                        for (let k = -2; k <= 2; k++) {
-                            const v = p + k * TWO_PI;
-                            if (high ? v > near : v < near) {
-                                if (best === null || Math.abs(v - near) < Math.abs(best - near)) best = v;
-                            }
-                        }
-                    }
-                    return best;
-                };
+                // A face ends at the nearest pole past its loop, on the side
+                // it lies (the other side where its outside is the
+                // surface's inside).
+                s.lemon = { pole: Math.acos(Math.max(-1, Math.min(1, -major / minor))), inward };
                 return s;
             },
         };
@@ -429,70 +416,21 @@ function wholeCurve(get, curve) {
     return null;
 }
 
-// A surface object (centimetres) from a grid of points: `columns` points
-// along u, each a function of v. Used for sweeps, spins and blends, whose
-// shape is a curve carried along another.
-function gridSurface(at, uRange, vRange, uPeriodic, vPeriodic) {
-    const [u0, u1] = uRange;
-    const [v0, v1] = vRange;
+// A surface object (centimetres) from a grid of points over a curve carried
+// along another, for sweeps, spins and blends. `spec` describes the shape
+// to the WebAssembly module, which does the sums (cad_kernels.js): finding a
+// point's parameters starts from the nearest of a 49 by 49 grid and goes on
+// by Newton's method; normals come from the parameters' slopes.
+function gridSurface(spec, [u0, u1], [v0, v1], uPeriodic, vPeriodic) {
+    const fast = kernels.grid(spec, [u0, u1], [v0, v1], uPeriodic, vPeriodic);
     const toU = (u) => (uPeriodic ? ((u - u0) / (u1 - u0)) * TWO_PI : u);
     const toV = (v) => (vPeriodic ? ((v - v0) / (v1 - v0)) * TWO_PI : v);
-    const fromU = (U) => (uPeriodic ? u0 + (u1 - u0) * ((((U / TWO_PI) % 1) + 1) % 1) : U);
-    const fromV = (V) => (vPeriodic ? v0 + (v1 - v0) * ((((V / TWO_PI) % 1) + 1) % 1) : V);
-    const point = (U, V) => scale3(at(fromU(U), fromV(V)), CM);
-    const n = 48;
-    // The grid's points in flat arrays: finding the nearest is the hot path.
-    const gridUv = new Float64Array(2 * (n + 1) * (n + 1));
-    const gridAt = new Float64Array(3 * (n + 1) * (n + 1));
-    for (let i = 0, k = 0; i <= n; i++) for (let j = 0; j <= n; j++, k++) {
-        const U = toU(u0 + ((u1 - u0) * i) / n);
-        const V = toV(v0 + ((v1 - v0) * j) / n);
-        const q = point(U, V);
-        gridUv[2 * k] = U; gridUv[2 * k + 1] = V;
-        gridAt[3 * k] = q[0]; gridAt[3 * k + 1] = q[1]; gridAt[3 * k + 2] = q[2];
-    }
-    const du = (toU(u1) - toU(u0)) * 1e-5 || 1e-6;
-    const dv = (toV(v1) - toV(v0)) * 1e-5 || 1e-6;
-    const normalAt = (U, V) => unit3(cross3(sub3(point(U + du, V), point(U - du, V)), sub3(point(U, V + dv), point(U, V - dv))));
-    const toUv = (p) => {
-        let best = 0;
-        let bestSquared = Infinity;
-        for (let k = 0; k < gridAt.length / 3; k++) {
-            const x = gridAt[3 * k] - p[0];
-            const y = gridAt[3 * k + 1] - p[1];
-            const z = gridAt[3 * k + 2] - p[2];
-            const squared = x * x + y * y + z * z;
-            if (squared < bestSquared) { bestSquared = squared; best = k; }
-        }
-        let U = gridUv[2 * best];
-        let V = gridUv[2 * best + 1];
-        // A few Newton steps towards the nearest point.
-        for (let k = 0; k < 12; k++) {
-            const q = point(U, V);
-            const pu = scale3(sub3(point(U + du, V), point(U - du, V)), 1 / (2 * du));
-            const pv = scale3(sub3(point(U, V + dv), point(U, V - dv)), 1 / (2 * dv));
-            const r = sub3(p, q);
-            const a = dot3(pu, pu); const b = dot3(pu, pv); const c = dot3(pv, pv);
-            const det = a * c - b * b;
-            if (Math.abs(det) < 1e-18) break;
-            const x = dot3(r, pu); const y = dot3(r, pv);
-            const sU = (c * x - b * y) / det;
-            const sV = (a * y - b * x) / det;
-            U += sU; V += sV;
-            if (!uPeriodic) U = Math.min(Math.max(U, toU(u0) - (toU(u1) - toU(u0))), toU(u1) + (toU(u1) - toU(u0)));
-            if (!vPeriodic) V = Math.min(Math.max(V, toV(v0) - (toV(v1) - toV(v0))), toV(v1) + (toV(v1) - toV(v0)));
-            if (Math.abs(sU) < 1e-12 && Math.abs(sV) < 1e-12) break;
-        }
-        return [U, V];
-    };
+    const step = [uPeriodic ? Math.PI / 24 : (toU(u1) - toU(u0)) / 24, vPeriodic ? Math.PI / 24 : (toV(v1) - toV(v0)) / 24];
     const surface = {
         kind: 'grid',
         sign: 1,
-        toUv,
-        fromUv: ([U, V]) => point(U, V),
-        normal: (p) => { const [U, V] = toUv(p); return scale3(normalAt(U, V), surface.sign); },
-        periodic: [uPeriodic, vPeriodic],
-        step: [uPeriodic ? Math.PI / 24 : (toU(u1) - toU(u0)) / 24, vPeriodic ? Math.PI / 24 : (toV(v1) - toV(v0)) / 24],
+        normal: (p) => scale3(fast.normal(p), surface.sign),
+        spec: () => [5, uPeriodic ? 1 : 0, vPeriodic ? 1 : 0, ...step, surface.outside || 0, fast.handle, surface.sign],
     };
     return surface;
 }
@@ -528,14 +466,13 @@ function sweptSurface(get, surface) {
     for (let k = 1; k < section.length; k++) lengths.push(lengths[k - 1] + distance3(section[k], section[k - 1]));
     const total = lengths[lengths.length - 1];
     if (!(total > 0)) return {};
-    const onSection = (s) => polylineAt(section, lengths, s);
     const closed = distance3(section[0], section[section.length - 1]) < 1e-9;
     return {
         make: (loops) => {
             const reach = loops.flat().map((p) => dot3(sub3(scale3(p, 1 / CM), section[0]), along) / dot3(along, along));
             const lo = Math.min(...reach) - 1e-3;
             const hi = Math.max(...reach) + 1e-3;
-            return orient(gridSurface((u, v) => add3(onSection(u), scale3(along, v)), [0, total], [lo, hi], closed, false), loops);
+            return orient(gridSurface({ kind: 'sweep', points: section, lengths, along }, [0, total], [lo, hi], closed, false), loops);
         },
     };
 }
@@ -559,11 +496,10 @@ function spunSurface(get, surface) {
         const h = dot3(q, axis);
         return [h, length3(sub3(q, scale3(axis, h)))];
     });
+    // A point at length s along the profile and an angle about the axis.
     return {
-        make: (loops) => orient(gridSurface((s, angle) => {
-            const [h, r] = polylineAt(flat, lengths, s);
-            return add3(origin, add3(scale3(axis, h), add3(scale3(x, r * Math.cos(angle)), scale3(y, r * Math.sin(angle)))));
-        }, [0, total], [0, TWO_PI], false, true), loops),
+        make: (loops) => orient(gridSurface({ kind: 'spin', points: flat, lengths, origin, axis, x, y },
+            [0, total], [0, TWO_PI], false, true), loops),
     };
 }
 
@@ -585,32 +521,9 @@ function blendSurface(get, surface) {
         ref = unit3(sub3(ref, scale3(t, dot3(ref, t))));
         frames.push([ref, cross3(t, ref)]);
     });
-    const at = (s, angle) => {
-        const c = polylineAt(spine, lengths, s);
-        const k = segmentOf(lengths, s);
-        const f = Math.min(1, Math.max(0, (s - lengths[k]) / ((lengths[k + 1] - lengths[k]) || 1)));
-        const a = unit3(add3(scale3(frames[k][0], 1 - f), scale3(frames[k + 1][0], f)));
-        const b = unit3(add3(scale3(frames[k][1], 1 - f), scale3(frames[k + 1][1], f)));
-        return add3(c, add3(scale3(a, radius * Math.cos(angle)), scale3(b, radius * Math.sin(angle))));
-    };
-    return { make: (loops) => orient(gridSurface(at, [0, total], [0, TWO_PI], closed, true), loops) };
-}
-
-function segmentOf(lengths, s) {
-    let lo = 0;
-    let hi = lengths.length - 2;
-    while (lo < hi) {
-        const mid = (lo + hi + 1) >> 1;
-        if (lengths[mid] <= s) lo = mid; else hi = mid - 1;
-    }
-    return Math.max(0, lo);
-}
-
-function polylineAt(points, lengths, s) {
-    const k = segmentOf(lengths, s);
-    const span = lengths[k + 1] - lengths[k] || 1;
-    const f = (s - lengths[k]) / span;
-    return points[k].map((x, m) => x + (points[k + 1][m] - x) * f);
+    // A point at length s along the spine and an angle round the ball,
+    // the frame eased between the spine's points.
+    return { make: (loops) => orient(gridSurface({ kind: 'blend', points: spine, lengths, frames, radius }, [0, total], [0, TWO_PI], closed, true), loops) };
 }
 
 // ---------- bodies ----------

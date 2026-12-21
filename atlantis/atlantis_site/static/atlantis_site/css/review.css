@@ -3814,3 +3814,29 @@ html.rv-fusion-locked { overflow: hidden; }
 }
 .root-page .rv-onshape-foot a { color: var(--oc-tide); }
 .root-page .rv-onshape-foot a + a { margin-left: auto; color: var(--fu-ink-3); }
+
+/* Work under way: a line or button whose text ends in an ellipsis turns
+   a small ring beside it (showText in fusion_viewer.js). */
+.root-page .is-busy::before {
+    content: '';
+    display: inline-block;
+    flex: none;
+    width: 0.85em;
+    height: 0.85em;
+    margin-right: 0.5em;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    vertical-align: -0.15em;
+    opacity: 0.8;
+    animation: rv-spin 0.75s linear infinite;
+}
+
+@keyframes rv-spin {
+    to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .root-page .is-busy::before { animation-duration: 2.4s; }
+}
+.root-page .is-busy .rv-fusion-icon { display: none; }

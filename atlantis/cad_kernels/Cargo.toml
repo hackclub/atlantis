@@ -1,0 +1,21 @@
+[package]
+name = "cad_kernels"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The number-heavy parts of the CAD previews (static/atlantis_site/*_brep.js),
+# built to WebAssembly by build.sh. No dependencies: the module talks to
+# JavaScript through plain exported functions and one shared buffer.
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true

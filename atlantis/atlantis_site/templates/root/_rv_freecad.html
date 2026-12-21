@@ -32,7 +32,9 @@ and on screen. Needs the import map in _stl_loader.html.
                 .then((viewer) => viewer.init(card))
                 .catch(() => {
                     started = false;
-                    card.querySelector('[data-fusion-status]').textContent = "Couldn't load the viewer. Reopen this panel to try again.";
+                    const line = card.querySelector('[data-fusion-status]');
+                    line.classList.remove('is-busy');
+                    line.textContent = "Couldn't load the viewer. Reopen this panel to try again.";
                 });
         }
 

@@ -1,4 +1,4 @@
-import { init as fusionViewer } from './fusion_viewer.js';
+import { init as fusionViewer, showText } from './fusion_viewer.js';
 import { meshPart } from './onshape_brep.js';
 
 // The Onshape card on the review pages (root/_rv_onshape.html). An Onshape
@@ -318,7 +318,7 @@ export function init(card) {
     const template = card.querySelector('[data-onshape-viewer-template]');
     const connect = card.querySelector('[data-onshape-connect]');
     const foot = card.querySelector('[data-onshape-foot]');
-    const status = (text) => { statusLine.hidden = !text; statusLine.textContent = text || ''; };
+    const status = (text) => { statusLine.hidden = !text; showText(statusLine, text); };
 
     let current = null;
     let picked = null;
@@ -351,9 +351,9 @@ export function init(card) {
                 ? (count) => (count ? `${count} mate${count === 1 ? '' : 's'}` : 'no mates')
                 : ONSHAPE.history,
             async load(update) {
-                update(`Reading ${tab.name} from Onshape…`);
+                update(`Reading ${tab.name}…`);
                 // The first read of a big tab can take Onshape a while.
-                const slow = setTimeout(() => update(`Still reading ${tab.name}: Onshape takes a while with a big tab the first time…`), 10000);
+                const slow = setTimeout(() => update(`Still reading ${tab.name}…`), 10000);
                 try {
                     return await getJson(tab.url);
                 } finally {
@@ -402,7 +402,7 @@ export function init(card) {
                 // don't write over it.
                 if (data.pending) {
                     setTimeout(() => {
-                        if (picked === button) status(`Onshape was slow with ${data.pending} Part Studio${data.pending === 1 ? '' : 's'} this tab uses, so some parts aren't shown yet. Open the tab again to load them.`);
+                        if (picked === button) status(`Some parts aren't shown yet: Onshape was slow. Open the tab again to load them.`);
                     }, 100);
                 }
                 return design;
