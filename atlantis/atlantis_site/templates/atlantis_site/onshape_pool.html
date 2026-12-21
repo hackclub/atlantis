@@ -1,0 +1,104 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Donate your Onshape token</title>
+    <meta name="description" content="Help reviewers preview Onshape projects on Atlantis by sharing your Onshape account's API calls. Read-only, and you can remove it at any time.">
+    <meta property="og:type" content="website">
+    <meta property="og:site_name" content="Atlantis">
+    <meta property="og:title" content="Donate your Onshape token">
+    <meta property="og:description" content="Help reviewers preview Onshape projects on Atlantis by sharing your Onshape account's API calls.">
+    <meta property="og:url" content="{{ page_url }}">
+    <meta property="og:image" content="{{ share_image }}">
+    <meta property="og:image:type" content="image/jpeg">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    <meta property="og:image:alt" content="Donate your Onshape token: help speed up reviews">
+    <meta name="twitter:card" content="summary_large_image">
+    <meta name="twitter:title" content="Donate your Onshape token">
+    <meta name="twitter:description" content="Help reviewers preview Onshape projects on Atlantis by sharing your Onshape account's API calls.">
+    <meta name="twitter:image" content="{{ share_image }}">
+    {% include '_favicon.html' %}
+    {% include '_hand_font_preload.html' %}
+    <link rel="stylesheet" href="{% static 'atlantis_site/css/fonts-hand.css' %}">
+    <link rel="stylesheet" href="{% static 'atlantis_site/css/modals.css' %}">
+    <link rel="stylesheet" href="{% static 'atlantis_site/css/desk.css' %}">
+    <link rel="stylesheet" href="{% static 'atlantis_site/css/paper.css' %}">
+    <link rel="stylesheet" href="{% static 'atlantis_site/css/onshape_pool.css' %}">
+    <link rel="stylesheet" href="{% static 'atlantis_site/css/banner.css' %}">
+</head>
+{% comment %}
+Where anyone signed in adds their Onshape account to the pool the review
+pages' Onshape preview calls as. Laid on the desk, on the same paper as the
+site's panels. The site counts what each account uses, so nothing here asks
+Onshape.
+{% endcomment %}
+<body>
+    <div class="sheet">
+        <div class="topbar">
+            <a id="back-link" href="{% if user.is_authenticated %}{% url 'dashboard' %}{% else %}{% url 'index' %}{% endif %}">&larr; back</a>
+        </div>
+
+        {% include "atlantis_site/_banner.html" %}
+
+        <main class="modal-panel onshape-pool">
+            <h1>Donate your Onshape token</h1>
+            <p class="onshape-pool-totals">
+                <span><strong>{{ others }}</strong> other{{ others|pluralize }} ha{{ others|pluralize:"s,ve" }} donated token{{ others|pluralize }} so far</span>
+                <span><strong>{{ totals.used|default:0|floatformat:"0g" }}</strong> calls so far</span>
+            </p>
+
+            {% if account %}
+            <section class="onshape-pool-mine">
+                <h2>{% if account.name %}{{ account.name }} is in the pool{% else %}Your account is in the pool{% endif %}</h2>
+                {% if account.state == "reconnect" %}
+                <p class="field-hint onshape-pool-warn">Onshape stopped accepting this connection. Connect again to keep sharing.</p>
+                {% elif account.state == "paused" %}
+                <p class="field-hint">An organiser has paused this account.</p>
+                {% elif account.state == "used up" %}
+                <p class="field-hint">This account's calls are used up.</p>
+                {% endif %}
+                <div class="onshape-pool-meter" role="img" aria-label="{{ account.used|floatformat:'0g' }} calls so far">
+                    <span style="width: {% widthratio account.used account.allowance 100 %}%"></span>
+                </div>
+                <p class="onshape-pool-usage">{{ account.used|floatformat:"0g" }} calls so far</p>
+            </section>
+            <div class="modal-actions">
+                <form method="post" action="{% url 'onshape_disconnect' %}"
+                      data-confirm="Remove your Onshape account from the pool?" data-confirm-ok="Remove">
+                    {% csrf_token %}
+                    <button type="submit" class="onshape-pool-remove">Remove from pool</button>
+                </form>
+                {% if account.state == "reconnect" and configured %}
+                <form method="post" action="{% url 'onshape_connect' %}">
+                    {% csrf_token %}
+                    <button type="submit">Connect again</button>
+                </form>
+                {% endif %}
+            </div>
+            {% elif not user.is_authenticated %}
+            <form method="post" action="{% url 'login' %}" class="onshape-pool-join">
+                {% csrf_token %}
+                <input type="hidden" name="next" value="{% url 'onshape_pool' %}">
+                <p class="field-hint">Sign in to Atlantis, then connect Onshape here.</p>
+                <div class="modal-actions">
+                    <button type="submit">Sign in</button>
+                </div>
+            </form>
+            {% elif configured %}
+            <form method="post" action="{% url 'onshape_connect' %}" class="onshape-pool-join">
+                {% csrf_token %}
+                <p class="field-hint">Read-only. You can remove it here at any time.</p>
+                <div class="modal-actions">
+                    <button type="submit">Connect Onshape</button>
+                </div>
+            </form>
+            {% else %}
+            <p class="field-hint">Connecting Onshape isn't set up on this site yet.</p>
+            {% endif %}
+        </main>
+    </div>
+</body>
+</html>

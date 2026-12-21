@@ -1,0 +1,92 @@
+{% extends 'root/_base_root.html' %}
+{% load l10n %}
+
+{% block page_id %}admin-onshape-pool-page{% endblock %}
+{% block title %}Onshape pool{% endblock %}
+
+{% comment %}
+Every Onshape account in the preview's pool, with the site's own count of
+the calls made as it (nothing here asks Onshape). Each row's fields belong to
+its own edit form through the form attribute, so a row saves on its own.
+{% endcomment %}
+
+{% block content %}
+<div class="content onshape-pool-admin">
+    <h1>Onshape pool</h1>
+    <h3>Previews take these accounts in turn. Counts are the site's own and don't renew. People donate theirs on the <a href="{% url 'onshape_pool' %}">donate page</a>.</h3>
+
+    <div class="stat-grid">
+        <div class="stat-card good">
+            <div class="stat-value">{{ totals.active|default:0 }}</div>
+            <div class="stat-label">Active</div>
+            <div class="stat-sub">of {{ totals.accounts|default:0 }} account{{ totals.accounts|pluralize }}</div>
+        </div>
+        <div class="stat-card accent">
+            <div class="stat-value">{{ totals.allowance|default:0|floatformat:"0g" }}</div>
+            <div class="stat-label">Allowance</div>
+            <div class="stat-sub">calls, all accounts</div>
+        </div>
+        <div class="stat-card">
+            <div class="stat-value">{{ totals.used|default:0|floatformat:"0g" }}</div>
+            <div class="stat-label">Used</div>
+            <div class="stat-sub">calls counted here</div>
+        </div>
+    </div>
+
+    {% if accounts %}
+    <div class="table-scroll">
+        <table class="users-table onshape-pool-table">
+            <thead>
+                <tr>
+                    <th>Person</th>
+                    <th>Onshape account</th>
+                    <th>Allowance</th>
+                    <th>Used</th>
+                    <th>Left</th>
+                    <th>Last call</th>
+                    <th>Paused</th>
+                    <th>State</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for account in accounts %}
+                <tr>
+                    <td>
+                        {% with profile=account.user.hackclub_profile %}
+                        <a href="{% url 'user_profile' account.user_id %}" target="_blank" rel="noopener">{{ profile.slack_username|default:account.user.username }}</a>
+                        {% endwith %}
+                    </td>
+                    <td>{{ account.name|default:"—" }}</td>
+                    <td><input class="onshape-pool-number" type="number" min="0" name="allowance" value="{{ account.allowance|unlocalize }}" form="pool-edit-{{ account.pk }}" aria-label="Allowance"></td>
+                    <td><input class="onshape-pool-number" type="number" min="0" name="used" value="{{ account.used|unlocalize }}" form="pool-edit-{{ account.pk }}" aria-label="Used"></td>
+                    <td>{{ account.remaining|floatformat:"0g" }}</td>
+                    <td>{% if account.last_used_at %}<span title="{{ account.last_used_at|date:'Y-m-d H:i' }}">{{ account.last_used_at|timesince }} ago</span>{% else %}<span class="muted">never</span>{% endif %}</td>
+                    <td><input type="checkbox" name="paused" form="pool-edit-{{ account.pk }}" aria-label="Paused"{% if account.paused %} checked{% endif %}></td>
+                    <td>
+                        {% if account.state == "active" %}<span class="pill pill-good">active</span>
+                        {% elif account.state == "paused" %}<span class="pill">paused</span>
+                        {% elif account.state == "reconnect" %}<span class="pill pill-warn">needs reconnect</span>
+                        {% else %}<span class="pill pill-bad">used up</span>{% endif %}
+                    </td>
+                    <td class="row-actions">
+                        <form method="POST" action="{% url 'onshape_pool_edit' account.pk %}" id="pool-edit-{{ account.pk }}">
+                            {% csrf_token %}
+                            <button type="submit" class="link-button">Save</button>
+                        </form>
+                        <form method="POST" action="{% url 'onshape_pool_delete' account.pk %}"
+                              data-confirm="Remove {{ account.name|default:'this account' }} from the pool? Its token is deleted." data-confirm-ok="Remove">
+                            {% csrf_token %}
+                            <button type="submit" class="link-button danger">Remove</button>
+                        </form>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <p class="muted">Nobody has donated an Onshape token yet.</p>
+    {% endif %}
+</div>
+{% endblock %}

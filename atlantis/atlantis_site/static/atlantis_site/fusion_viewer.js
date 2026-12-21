@@ -212,6 +212,13 @@ function el(tag, className, text) {
 // Toolbar and menu icons: thin strokes in the text colour, so they follow
 // the button's state and the light and dark themes.
 const LINE = (d, extra = '') => SVG(`<path d="${d}" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>${extra}`);
+// The history marker's buttons, drawn like the timeline's playback controls.
+const PLAY_ICONS = {
+    first: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 3v10M12.5 3.5 6 8l6.5 4.5z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>',
+    back: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11 3.5 4.5 8l6.5 4.5z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>',
+    forward: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.5 11.5 8 5 12.5z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>',
+    last: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M12 3v10M3.5 3.5 10 8l-6.5 4.5z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>',
+};
 const TOOL_ICONS = {
     move: LINE('M8 2v12M2 8h12M6 4l2-2 2 2M6 12l2 2 2-2M4 6L2 8l2 2M12 6l2 2-2 2'),
     rotate: LINE('M13 8a5 5 0 1 1-1.6-3.7M13.2 2.6v2.6h-2.6'),
@@ -697,6 +704,9 @@ export function init(card, app = FUSION) {
         });
 
     function show(design) {
+        // Whatever the reader keeps running for the design (a mesher for
+        // rolling the timeline back) stops with the viewer.
+        if (design.dispose) cleanups.push(() => design.dispose());
         if (design.picture) {
             pictureUrl = URL.createObjectURL(new Blob([design.picture], { type: 'image/png' }));
             cleanups.push(() => URL.revokeObjectURL(pictureUrl));
@@ -751,7 +761,7 @@ export function init(card, app = FUSION) {
             }
         }
         if (design.timeline) {
-            timeline(design.timeline, viewer);
+            timeline(design.timeline, viewer, design);
         } else {
             timelineOnRequest(design, viewer, summarize);
         }
@@ -796,6 +806,8 @@ export function init(card, app = FUSION) {
         model.add(picked);
         const sketchesByName = new Map();
         const meshes = [];
+        // Every drawn body and its object, for rolling the timeline back.
+        const everyBody = [];
         // What a click can land on: shown, not cut away by a section, and
         // inside what is isolated. The section and isolate code below set
         // the last two.
@@ -1757,6 +1769,7 @@ export function init(card, app = FUSION) {
                         if (body.hidden && !allHidden) object.visible = false;
                         bodies.add(object);
                         meshes.push(object.children[0]);
+                        everyBody.push({ body, object });
                     }
                     const node = setLeaf(entry({ label: name, icon: BODY_ICON, object, onChange: changed, off: !body, offTitle: app.hiddenNote(name),
                         onSelect: object ? () => select(object) : null }));
@@ -2730,7 +2743,69 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
             cleanups.push(() => clearTimeout(later));
         }
 
+        // The timeline rolled back: sketches made after the marker hidden,
+        // and, where the reader knows how the model looked then, the bodies
+        // it replaces hidden and that model drawn in their place.
+        const rolledSketches = new Map();
+        const rolledBodies = new Map();
+        const rolledObjects = [];
+        function rollSketches(later) {
+            for (const [object, was] of rolledSketches) object.visible = was;
+            rolledSketches.clear();
+            for (const name of later) {
+                const object = sketchesByName.get(name);
+                if (!object || rolledSketches.has(object)) continue;
+                rolledSketches.set(object, object.visible);
+                object.visible = false;
+            }
+            changed();
+        }
+        function rollBodies(list, replaces) {
+            for (const object of rolledObjects) {
+                object.removeFromParent();
+                const at = meshes.indexOf(object.children[0]);
+                if (at >= 0) meshes.splice(at, 1);
+                object.traverse((part) => { part.geometry?.dispose(); part.material?.dispose(); });
+            }
+            rolledObjects.length = 0;
+            for (const [object, was] of rolledBodies) {
+                object.visible = was;
+                rows.get(object)?.classList.remove('is-rolled');
+            }
+            rolledBodies.clear();
+            if (isolated) setIsolate(false);
+            if (list) {
+                // As the editors list only what exists at the marker, the
+                // bodies it replaces are dimmed in the browser.
+                for (const { body, object } of everyBody) {
+                    if (!replaces(body)) continue;
+                    rolledBodies.set(object, object.visible);
+                    object.visible = false;
+                    rows.get(object)?.classList.add('is-rolled');
+                }
+                // Saved hidden stays hidden, unless all of it was (as for
+                // the finished model).
+                const allOff = list.length && list.every(({ body }) => body.hidden);
+                for (const { component, body } of list) {
+                    const object = bodyObject(body, body.name || 'Body');
+                    if (body.hidden && !allOff) object.visible = false;
+                    (componentGroups[component] || model).add(object);
+                    rolledObjects.push(object);
+                    meshes.push(object.children[0]);
+                }
+            }
+            // The new bodies take the current style, section and overhang.
+            dressed = -1;
+            overhang.key = '';
+            if (destroyed) return;
+            if (selected) select(null);
+            changed();
+        }
+        cleanups.push(() => rollBodies(null));
+
         return {
+            rollSketches,
+            rollBodies,
             // Sketches that arrive after the design (Onshape's), filed under
             // the design itself.
             addSketches(list) {
@@ -2880,7 +2955,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
                 label.hidden = true;
                 summarize(sketches.length);
                 timelineArrived?.(steps);
-                timeline(steps, viewer);
+                timeline(steps, viewer, design);
             } catch (error) {
                 if (destroyed) return;
                 load.disabled = false;
@@ -2890,7 +2965,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         });
     }
 
-    function timeline(steps, viewer) {
+    function timeline(steps, viewer, design) {
         const bar = card.querySelector('[data-fusion-timeline]');
         const track = bar.querySelector('[data-fusion-steps]');
         const label = bar.querySelector('[data-fusion-step]');
@@ -2905,6 +2980,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
             current = null;
             viewer?.pick(null);
         };
+        const items = [];
         steps.forEach((step, k) => {
             const kind = step.kind || kindOf(step.name);
             const item = button(`rv-fusion-step is-${kind}`, ICONS[kind], `${step.name} (step ${k + 1} of ${steps.length})`);
@@ -2919,6 +2995,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
                 showFeature(step, lit);
             });
             track.append(item);
+            items.push(item);
         });
         // One row that scrolls sideways; a plain mouse wheel scrolls it too.
         track.addEventListener('wheel', (event) => {
@@ -2927,6 +3004,136 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
             event.preventDefault();
             track.scrollLeft += event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
         }, { passive: false });
+        historyMarker(steps, viewer, design, track, label, items);
+    }
+
+    // Fusion's history marker: dragged back along the timeline (or moved by
+    // the buttons beside it or the arrow keys), it shows the design as it
+    // was after that step. Steps after it are dimmed and sketches made after
+    // it hidden; where the reader can say how the model looked then (a
+    // FreeCAD file keeps each feature's shape, Onshape can be asked), the
+    // model rolls back too, once the marker stops.
+    function historyMarker(steps, viewer, design, track, label, items) {
+        const total = steps.length;
+        if (!viewer || !total || design?.noRollback) return;
+        const row = el('div', 'rv-fusion-timeline-row');
+        track.replaceWith(row);
+        const play = el('div', 'rv-fusion-play');
+        let at = total;
+        const controls = [
+            ['first', 'Back to the start (Home)', () => 0],
+            ['back', 'One step back (←)', () => at - 1],
+            ['forward', 'One step forward (→)', () => at + 1],
+            ['last', 'To the end (End)', () => total],
+        ].map(([name, title, to]) => {
+            const control = button('rv-fusion-play-button', PLAY_ICONS[name], title);
+            control.addEventListener('click', () => go(to(), true));
+            play.append(control);
+            return control;
+        });
+        row.append(play, track);
+        const marker = el('span', 'rv-fusion-marker');
+        marker.tabIndex = 0;
+        marker.title = 'Drag back to see the design as it was';
+        marker.setAttribute('role', 'slider');
+        marker.setAttribute('aria-label', 'History marker');
+        marker.setAttribute('aria-valuemin', '0');
+        marker.setAttribute('aria-valuemax', String(total));
+        let token = 0;
+        let pending = null;
+        const say = (text) => {
+            label.textContent = text;
+            label.hidden = !text;
+            label.classList.toggle('is-rolled', Boolean(text));
+        };
+        const place = (k) => {
+            at = Math.max(0, Math.min(total, k));
+            // Moving the marker in the page takes the keyboard focus off it.
+            const focused = document.activeElement === marker;
+            track.insertBefore(marker, items[at] || null);
+            if (focused) marker.focus({ preventScroll: true });
+            items.forEach((item, i) => item.classList.toggle('is-rolled', i >= at));
+            marker.setAttribute('aria-valuenow', String(at));
+            marker.setAttribute('aria-valuetext', at === total ? 'The end of the history' : `After step ${at} of ${total}`);
+            const lost = controls.includes(document.activeElement);
+            controls[0].disabled = controls[1].disabled = at === 0;
+            controls[2].disabled = controls[3].disabled = at === total;
+            // A button that just turned itself off hands the keys to the marker.
+            if (lost && document.activeElement?.disabled) marker.focus({ preventScroll: true });
+            // Scrolled into view within the timeline only, never the page.
+            const strip = track.getBoundingClientRect();
+            const bar = marker.getBoundingClientRect();
+            if (bar.left < strip.left) track.scrollLeft -= strip.left - bar.left + 12;
+            else if (bar.right > strip.right) track.scrollLeft += bar.right - strip.right + 12;
+        };
+        // Sketches follow the marker as it moves; the model (meshing, or a
+        // request) waits until it settles.
+        const go = (k, settle) => {
+            place(k);
+            // (By name: a sketch, or a drawing such as FreeCAD's Draft
+            // shapes, made after the marker.)
+            viewer.rollSketches(steps.slice(at).map((step) => step.name));
+            clearTimeout(pending);
+            const mine = ++token;
+            if (at === total) {
+                viewer.rollBodies(null);
+                say('');
+                return;
+            }
+            const where = `At step ${at} of ${total}${at ? `, ${steps[at - 1].name}` : ''}.`;
+            if (!design?.rollback) {
+                say(`${where} ${app.rollbackNote || 'Only sketches roll back: the file keeps just the finished model.'}`);
+                return;
+            }
+            if (!settle) { say(where); return; }
+            say(`${where} Loading the model as it was…`);
+            pending = setTimeout(async () => {
+                if (destroyed) return;
+                try {
+                    const state = await design.rollback(at);
+                    if (destroyed || mine !== token) return;
+                    viewer.rollBodies(state.bodies, state.replaces);
+                    say(where);
+                } catch (error) {
+                    if (destroyed || mine !== token) return;
+                    say(`${where} Couldn't load the model as it was: ${error.body?.message || error.message}.`);
+                }
+            }, 200);
+        };
+        cleanups.push(() => { clearTimeout(pending); token++; });
+        // The marker moves in the page as it is dragged, which would drop
+        // pointer capture, so the drag is followed on the window.
+        marker.addEventListener('pointerdown', (event) => {
+            if (event.button !== 0) return;
+            event.preventDefault();
+            marker.focus();
+            marker.classList.add('is-dragging');
+            const drag = new AbortController();
+            const move = (moved) => {
+                const k = items.filter((item) => {
+                    const box = item.getBoundingClientRect();
+                    return box.left + box.width / 2 < moved.clientX;
+                }).length;
+                if (k !== at) go(k, Boolean(design?.rollbackLive));
+            };
+            const up = () => {
+                drag.abort();
+                marker.classList.remove('is-dragging');
+                if (!destroyed) go(at, true);
+            };
+            window.addEventListener('pointermove', move, { signal: drag.signal });
+            window.addEventListener('pointerup', up, { signal: drag.signal });
+            window.addEventListener('pointercancel', up, { signal: drag.signal });
+            cleanups.push(() => drag.abort());
+        });
+        marker.addEventListener('keydown', (event) => {
+            const to = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: total }[event.key];
+            if (to === undefined) return;
+            event.preventDefault();
+            event.stopPropagation();
+            go(to, true);
+        });
+        place(total);
     }
 
     return handle;

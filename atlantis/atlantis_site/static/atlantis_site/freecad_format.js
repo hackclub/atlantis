@@ -1321,6 +1321,7 @@ export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenL
         const profile = linkSubs(object.properties.get('Profile'))[0]?.object;
         timeline.push({
             name: object.label,
+            object: object.name,
             title: isSketch(object.type) ? 'Sketch' : python ? python.replace(/([a-z])([A-Z])/g, '$1 $2') : TITLE_OF(object.type),
             kind: kindOfType(object.type),
             sketch: isSketch(object.type),
@@ -1369,6 +1370,99 @@ export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenL
     }
     const { joints, grounded } = readJoints(objects, order, { components, componentFor, partOf, partMatrix, placementOf, toCm });
 
+    // The model as it was after the first `count` steps of the history. A
+    // PartDesign feature keeps its body's whole shape as of that feature,
+    // so a body is drawn as its last solid feature before the marker; any
+    // other step's own shape is drawn unless a step before the marker used
+    // it (a cut uses up the box it cut), as FreeCAD shows them. Bodies the
+    // history doesn't make (links, imported shapes) stay as they are.
+    // `meshWith(bytes)` triangulates a shape file, as `mesh` does.
+    const stepObjects = timeline.map((s) => s.object || null);
+    const replaced = new Set();
+    for (const name of stepObjects) if (name) replaced.add(bodyOf(name) || name);
+    const DATUM = /^PartDesign::(Plane|Line|Point|CoordinateSystem|ShapeBinder|SubShapeBinder|Body)/;
+    const usedBy = (object) => {
+        const out = new Set();
+        for (const [key, property] of object.properties) {
+            // What it's attached to or grouped with isn't used up by it.
+            if (/^(Group|ExpressionEngine|Support|AttachmentSupport|MapMode|Origin|Tip|BaseFeature)$/.test(key)) continue;
+            for (const name of links(property)) out.add(name);
+            for (const { object: name } of linkSubs(property)) out.add(name);
+            const single = link(property);
+            if (single) out.add(single);
+        }
+        return out;
+    };
+    const rolled = new Map();
+    // A body stops at its Tip, as FreeCAD draws it; features after the Tip
+    // are kept but not shown.
+    const pastTip = new Set();
+    for (const object of objects.values()) {
+        if (!object.type.startsWith('PartDesign::Body')) continue;
+        const features = links(object.properties.get('Group'));
+        const tip = link(object.properties.get('Tip'));
+        const at = features.indexOf(tip);
+        if (at >= 0) for (const name of features.slice(at + 1)) pastTip.add(name);
+    }
+    async function rollback(count, meshWith) {
+        const before = stepObjects.slice(0, count).filter(Boolean);
+        const last = new Map();
+        const free = [];
+        for (const name of before) {
+            const object = objects.get(name);
+            if (!object || isFlat(object.type) || !hasShape(object)) continue;
+            const body = bodyOf(name);
+            if (body) { if (!DATUM.test(object.type) && !pastTip.has(name)) last.set(body, name); } else free.push(name);
+        }
+        // Whatever a step before the marker used (a body a cut took, a box
+        // a body was built on) is used up by then.
+        const used = new Set();
+        for (const name of before) {
+            const object = objects.get(name);
+            const owner = bodyOf(name) || name;
+            for (const other of usedBy(object)) if (other !== name && other !== owner && bodyOf(other) !== owner) used.add(bodyOf(other) || other);
+            const base = link(object?.properties.get('BaseFeature'));
+            if (base && bodyOf(name) && !bodyOf(base)) used.add(base);
+        }
+        // What a later step uses was hidden by that step, not by the user.
+        const usedLater = new Set();
+        for (const name of stepObjects.slice(count).filter(Boolean)) {
+            const object = objects.get(name);
+            if (!object) continue;
+            for (const other of usedBy(object)) usedLater.add(bodyOf(other) || other);
+            const base = link(object.properties.get('BaseFeature'));
+            if (base) usedLater.add(bodyOf(base) || base);
+        }
+        const drawn = [...last].filter(([owner]) => !used.has(owner)).map(([owner, name]) => ({ owner, name }))
+            .concat(free.filter((name) => !used.has(name)).map((name) => ({ owner: name, name })));
+        const bodies = [];
+        for (const { owner, name } of drawn) {
+            const file = hasShape(objects.get(name));
+            if (!file.endsWith('.brp')) continue;
+            if (!rolled.has(file)) {
+                const job = read(file).then((bytes) => meshWith(bytes));
+                // A failed mesh is tried again next time.
+                job.catch(() => rolled.delete(file));
+                rolled.set(file, job);
+            }
+            let meshes;
+            try { meshes = await rolled.get(file); } catch { continue; }
+            if (!meshes.length || !meshes.some((m) => m.index.length)) continue;
+            const component = componentFor(owner);
+            const body = bodyFrom(meshes, toCm(partMatrix(component.part)));
+            // The owner's colour: a feature's faces don't match its body's.
+            const colours = await coloursOf(objects.get(owner));
+            if (colours.length) body.color = colours[0];
+            body.name = objects.get(owner).label;
+            body.object = owner;
+            // Saved hidden, and not by a later step that used it, stays hidden.
+            body.hidden = !shown(objects.get(owner)) && !usedLater.has(owner);
+            const index = components.indexOf(component);
+            bodies.push({ component: index < 0 ? 0 : index, body });
+        }
+        return { bodies, replaces: (body) => replaced.has(body.object) };
+    }
+
     // Who made the file and when, as FreeCAD keeps them on the document.
     const detail = (label, value) => (value ? [[label, value]] : []);
     const when = (value) => (value ? value.replace('T', ' ').replace(/([+-]\d\d:\d\d|Z)$/, ' ($1)') : '');
@@ -1402,5 +1496,6 @@ export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenL
         // and which part holds a part.
         placementOf,
         parentOf: (name) => partOf(name),
+        rollbackWith: stepObjects.some(Boolean) ? rollback : null,
     };
 }

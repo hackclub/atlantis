@@ -361,6 +361,26 @@ export function init(card) {
             },
             async read(data, update) {
                 const design = await designOf(data, update);
+                // Dragging the timeline back asks Onshape for the parts as
+                // its rollback bar would show them there; an assembly's mates
+                // don't roll back.
+                if (tab.type === 'PARTSTUDIO' && tab.rollbackUrl) {
+                    const states = new Map();
+                    design.rollback = (count) => {
+                        if (!states.has(count)) {
+                            const job = getJson(tab.rollbackUrl.replace(/\/0\/$/, `/${count}/`)).then((answer) => ({
+                                bodies: answer.bodies.map((part) => ({ component: 0, body: bodyOf(part, partShape(part), part.name || 'Part') })),
+                                replaces: () => true,
+                            }));
+                            // A failed read is asked again next time.
+                            job.catch(() => states.delete(count));
+                            states.set(count, job);
+                        }
+                        return states.get(count);
+                    };
+                } else {
+                    design.noRollback = true;
+                }
                 // Said once the parts are placed, so their progress lines
                 // don't write over it.
                 if (data.pending) {
@@ -396,8 +416,6 @@ export function init(card) {
             ].filter(Boolean).join(' · ');
             foot.hidden = false;
             foot.querySelector('[data-onshape-link]').href = doc.link;
-            foot.querySelector('[data-onshape-as]').textContent = `Read as ${doc.as}`;
-            foot.querySelector('[data-onshape-disconnect]').hidden = doc.as === "the site's Onshape key";
             if (!doc.tabs.length) {
                 status('This document has no Part Studios or Assemblies to preview.');
                 return;
@@ -422,8 +440,8 @@ export function init(card) {
         .catch((error) => {
             const body = error.body || {};
             status(body.message || `Couldn't open the document: ${error.message}.`);
-            summary.textContent = body.error === 'connect' || body.error === 'reconnect' ? 'Needs your Onshape account' : 'Preview unavailable';
-            if ((body.error === 'connect' || body.error === 'reconnect') && body.canConnect) connect.hidden = false;
+            summary.textContent = body.poolUrl ? 'Onshape pool is empty' : 'Preview unavailable';
+            if (body.poolUrl) connect.hidden = false;
             if (body.link) {
                 foot.hidden = false;
                 foot.querySelector('[data-onshape-link]').href = body.link;
