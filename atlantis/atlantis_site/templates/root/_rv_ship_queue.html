@@ -30,17 +30,18 @@
             </thead>
             <tbody>
                 {% for ship in ships %}
-                    <tr class="rq-row" tabindex="0" data-href="{% url queue.detail ship.id %}{% if review_query %}?{{ review_query }}{% endif %}">
+                    {% url queue.detail ship.id as row_url %}
+                    <tr class="rq-row" tabindex="0" data-href="{{ row_url }}{% if review_query %}?{{ review_query }}{% endif %}">
                         <td class="rq-col-num">{{ ship.queue_index }}</td>
                         <td>
                             <div class="rq-project-cell">
-                                {% if ship.project.image_display_url %}
-                                    <img class="rq-cover" src="{{ ship.project.image_display_url }}" alt="Cover of {{ ship.project.title }}" loading="lazy">
+                                {% if ship.project.image_url %}
+                                    <img class="rq-cover" src="{{ ship.project.image_display_url }}" alt="Cover of {{ ship.project.title }}" loading="lazy" decoding="async" width="56" height="42">
                                 {% else %}
                                     <span class="rq-cover rq-cover-none" aria-hidden="true"></span>
                                 {% endif %}
                                 <div>
-                                    <a class="rq-project" href="{% url queue.detail ship.id %}{% if review_query %}?{{ review_query }}{% endif %}">{{ ship.project.title }}</a>
+                                    <a class="rq-project" href="{{ row_url }}{% if review_query %}?{{ review_query }}{% endif %}">{{ ship.project.title }}</a>
                                     <span class="rq-desc">{{ ship.project.description|truncatechars:110 }}</span>
                                 </div>
                             </div>
