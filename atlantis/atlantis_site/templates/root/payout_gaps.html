@@ -56,6 +56,16 @@
     </small></p>
     {% if underpaid %}
     <p data-underpaid-total>{{ underpaid|length }} payout{{ underpaid|pluralize }}, {{ underpaid_total }} pearl{{ underpaid_total|pluralize }} short in all.</p>
+    {% if can_pay %}
+    <form method="post" action="{% url 'payout_gaps_pay' %}">
+        {% csrf_token %}
+        <button type="submit" data-pay-underpaid
+                data-confirm="Pay {{ underpaid_total }} pearl{{ underpaid_total|pluralize }} across {{ underpaid|length }} payout{{ underpaid|pluralize }}? Each shipper's balance goes up by what their payout was short."
+                data-confirm-ok="Pay them">
+            Pay all {{ underpaid_total }} pearl{{ underpaid_total|pluralize }}
+        </button>
+    </form>
+    {% endif %}
     <div class="table-scroll">
         <table class="users-table" data-underpaid>
             <thead>

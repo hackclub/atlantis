@@ -23,12 +23,18 @@ from .challenge import (
 )
 from .models import (
     CHALLENGE_BASE_PEARLS_PER_HOUR, CHALLENGE_BONUS_PEARLS_PER_HOUR, PAYOUT_MULTIPLIER_DEFAULT,
-    PEARLS_PER_HOUR, AuditLog, Journal, PearlBracket, Project, Ship, T2, T3, Timelapse,
+    PEARLS_PER_HOUR, AuditLog, Journal, PearlBracket, Profile, Project, Ship, T2, T3, Timelapse,
     TimelapseRemoval, TimelapseReviewEdit,
 )
 from .views.helpers import (
-    display_name, layers_for_minutes, payable_journals_for_ship, payable_ships_for_ship,
+    INT_FIELD_MAX, INT_FIELD_MIN, display_name, layers_for_minutes, payable_journals_for_ship,
+    payable_ships_for_ship,
 )
+
+# The audit action a top-up of an underpaid payout is recorded under.
+TOP_UP_ACTION = "payout_top_up"
+FLAT_RATE = "flat rate"
+SPLIT = "split"
 
 
 def bucket_label(key):
@@ -364,6 +370,10 @@ def underpaid_payouts():
     priced on exact minutes and rounded once, a half up. A payout from before
     the week split was flat-rate, and is checked the same way at that rate. A
     split payout whose breakdown wasn't recorded can't be rebuilt.
+
+    A top-up counts as paid: on a split payout it is already in
+    payout_layers, and on a flat-rate one, which has no payout_layers, it is
+    read back from its audit entry.
     """
     latest = T3.objects.filter(
         decision=T3.Decision.APPROVE, ship__status=Ship.ShipStatus.FINALIZED,
@@ -374,19 +384,26 @@ def underpaid_payouts():
     ).values_list("metadata", flat=True):
         if metadata.get("payout_breakdown") is not None:
             breakdowns[metadata.get("t3_id")] = metadata["payout_breakdown"]
+    flat_top_ups = {}
+    for metadata in AuditLog.objects.filter(
+        action=TOP_UP_ACTION, metadata__basis=FLAT_RATE,
+    ).values_list("metadata", flat=True):
+        t3_id = metadata["t3_id"]
+        flat_top_ups[t3_id] = flat_top_ups.get(t3_id, 0) + int(metadata["pearls"])
 
     rows, unchecked = [], 0
     for t3 in latest.select_related("ship__project__owner", "ship__project__owner__hackclub_profile"):
         multiplier = t3.payout_multiplier
         if t3.id in breakdowns:
-            paid, basis = t3.payout_layers or 0, "split"
+            paid, basis = t3.payout_layers or 0, SPLIT
             owed = round_pearls(sum(
                 (_pearl_minutes(int(line["minutes"]), Decimal(str(line["rate"])), multiplier)
                  for line in breakdowns[t3.id]),
                 Decimal(0),
             ))
         elif t3.payout_layers is None:
-            paid, basis = layers_for_minutes(t3.payout_time, multiplier), "flat rate"
+            paid = layers_for_minutes(t3.payout_time, multiplier) + flat_top_ups.get(t3.id, 0)
+            basis = FLAT_RATE
             owed = round_pearls(_pearl_minutes(t3.payout_time, PEARLS_PER_HOUR, multiplier))
         else:
             unchecked += 1
@@ -395,3 +412,63 @@ def underpaid_payouts():
             rows.append(Underpayment(t3, display_name(t3.ship.project.owner), paid, owed, basis))
     rows.sort(key=lambda row: (-row.short, row.t3.id))
     return rows, unchecked
+
+
+def pay_underpaid(actor):
+    """Pay every underpaid payout what it is short. Returns what was paid.
+
+    Call it inside a transaction. The ships are locked first, as t3_decision
+    and t3_undo lock them, and the list is read again under the lock, so a
+    second press or an undo racing this one sees what the first did and
+    nothing is paid twice.
+
+    A split payout's payout_layers is raised to what it is owed, so it stops
+    being listed and undoing the ship takes the whole of it back. A flat-rate
+    payout has no payout_layers to raise and can't be undone; its audit entry
+    is what marks it paid. Each top-up gets its own audit entry either way.
+    """
+    rows, _ = underpaid_payouts()
+    if not rows:
+        return []
+    locked = set(
+        Ship.objects.select_for_update()
+        .filter(id__in={row.t3.ship_id for row in rows}).order_by("id")
+        .values_list("id", flat=True)
+    )
+    rows, _ = underpaid_payouts()
+
+    paid = []
+    for row in rows:
+        t3 = row.t3
+        if t3.ship_id not in locked:
+            continue
+        owner = t3.ship.project.owner
+        owner_profile, _ = Profile.objects.get_or_create(user=owner)
+        profile = Profile.objects.select_for_update().get(pk=owner_profile.pk)
+        if not INT_FIELD_MIN <= profile.layers + row.short <= INT_FIELD_MAX:
+            continue
+        balance_before = profile.layers
+        profile.layers += row.short
+        profile.save(update_fields=["layers"])
+        if row.basis == SPLIT:
+            t3.payout_layers = row.owed
+            t3.save(update_fields=["payout_layers"])
+        AuditLog.objects.create(
+            actor=actor,
+            action=TOP_UP_ACTION,
+            target=f"Ship #{t3.ship_id} ({t3.ship.project.title})"[:255],
+            metadata={
+                "ship_id": t3.ship_id,
+                "t3_id": t3.id,
+                "project": t3.ship.project.title,
+                "owner": owner.username,
+                "basis": row.basis,
+                "paid_before": row.paid,
+                "owed": row.owed,
+                "pearls": row.short,
+                "balance_before": balance_before,
+                "balance_after": profile.layers,
+            },
+        )
+        paid.append(row)
+    return paid

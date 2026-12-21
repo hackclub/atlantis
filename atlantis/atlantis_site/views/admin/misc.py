@@ -1,6 +1,9 @@
 from datetime import datetime, time, timedelta
 
-from django.shortcuts import render
+from django.contrib import messages
+from django.db import transaction
+from django.shortcuts import redirect, render
+from django.views.decorators.http import require_POST
 from django.db.models import Count, Q
 from django.core.paginator import Paginator
 from django.utils.dateparse import parse_date
@@ -9,7 +12,9 @@ from django.contrib.auth.models import User
 
 from ... import weeks
 from ...models import AuditLog, Project, Ship, T1, T2, TimelapseReview
-from ..helpers import check_perms, display_name, format_minutes, staff_member_required
+from ..helpers import (
+    check_perms, display_name, format_minutes, run_in_background, send_slack_dm, staff_member_required,
+)
 
 # What a reviewer lead audits: the decisions reviewers make and what is said
 # about them. The rest of the log (addresses viewed, users edited, orders) is
@@ -211,7 +216,75 @@ def payout_gaps(request):
         "underpaid": underpaid,
         "underpaid_total": sum(row.short for row in underpaid),
         "unchecked": unchecked,
+        "can_pay": request.user.has_perm("atlantis_site.organizer"),
     })
+
+
+def top_up_dms(paid):
+    """[(slack id, DM)] telling each shipper what their top-ups added: one DM
+    a shipper, however many of their payouts were short."""
+    by_owner = {}
+    for row in paid:
+        by_owner.setdefault(row.t3.ship.project.owner_id, []).append(row)
+    dms = []
+    for rows in by_owner.values():
+        owner = rows[0].t3.ship.project.owner
+        profile = getattr(owner, "hackclub_profile", None)
+        if not profile or not profile.slack_id:
+            continue
+
+        def ref(row):
+            project = row.t3.ship.project
+            return f"<https://atlantis.hackclub.com/projects/{project.id}|{project.title}>"
+
+        total = sum(row.short for row in rows)
+        pearls = f"{total} more pearl{'s' if total != 1 else ''}"
+        if len(rows) == 1:
+            dm = (
+                f"Your payout for {ref(rows[0])} was rounded down by mistake, "
+                f"so you've just received {pearls} for it!"
+            )
+        else:
+            parts = ", ".join(f"{row.short} for {ref(row)}" for row in rows)
+            dm = (
+                f"Some of your payouts were rounded down by mistake, "
+                f"so you've just received {pearls}: {parts}!"
+            )
+        dms.append((profile.slack_id, dm))
+    return dms
+
+
+@require_POST
+@staff_member_required
+@check_perms(["atlantis_site.organizer"])
+def payout_gaps_pay(request):
+    """Pay every underpaid payout on the gaps page what it is short."""
+    from ... import payout_audit as audit
+
+    with transaction.atomic():
+        paid = audit.pay_underpaid(request.user)
+    # Only once the pearls are committed, so nobody is told about a top-up
+    # that rolled back.
+    for slack_id, dm in top_up_dms(paid):
+        run_in_background(send_slack_dm, dm, slack_id)
+    if paid:
+        pearls = sum(row.short for row in paid)
+        owners = len({row.t3.ship.project.owner_id for row in paid})
+        messages.success(
+            request,
+            f"Paid {pearls} pearl{'s' if pearls != 1 else ''} across {len(paid)} "
+            f"payout{'s' if len(paid) != 1 else ''} to {owners} shipper{'s' if owners != 1 else ''}.",
+        )
+    remaining, _ = audit.underpaid_payouts()
+    if not paid and not remaining:
+        messages.info(request, "Nothing was underpaid, so nothing was paid.")
+    if remaining:
+        messages.error(
+            request,
+            f"{len(remaining)} payout{'s' if len(remaining) != 1 else ''} couldn't be paid; "
+            "they're still listed below.",
+        )
+    return redirect("payout_gaps")
 
 
 # The grants that put someone on the T1 or T2 desk, so they can be picked on

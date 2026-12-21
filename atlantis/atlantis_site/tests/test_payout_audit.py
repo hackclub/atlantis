@@ -9,7 +9,7 @@ from decimal import Decimal
 
 from django.urls import reverse
 
-from ..models import AuditLog, Ship, T2, T3
+from ..models import AuditLog, Profile, Ship, T2, T3
 from .base import (
 	BaseTestCase,
 	approve_timelapse,
@@ -187,3 +187,76 @@ class PayoutGapsTests(BaseTestCase):
 		self.assertEqual(self.client.get(reverse("payout_gaps")).status_code, 302)
 		self.client.force_login(grant_perms(make_user("org"), "organizer"))
 		self.assertEqual(self.client.get(reverse("payout_gaps")).status_code, 200)
+
+	def _underpaid_pair(self):
+		# 100 bonus minutes owe 12 but paid 11; 125 flat-rate minutes owe 17 but paid 16.
+		split = self._finalized(100, 11, [{"week": "Week 1", "minutes": 100, "rate": "7"}])
+		flat = self._finalized(125, None)
+		return split, flat
+
+	def _balance(self, user=None):
+		return Profile.objects.get_or_create(user=user or self.author)[0].layers
+
+	def test_an_organizer_pays_every_underpaid_payout_once(self):
+		split, flat = self._underpaid_pair()
+		before = self._balance()
+		organizer = grant_perms(make_user("org"), "organizer")
+		self.client.force_login(organizer)
+
+		response = self.client.post(reverse("payout_gaps_pay"))
+		self.assertRedirects(response, reverse("payout_gaps"), fetch_redirect_response=False)
+		self.assertEqual(self._balance(), before + 2)
+		split.refresh_from_db()
+		flat.refresh_from_db()
+		# The split payout now records what it paid in all, so undoing it takes back all of it.
+		self.assertEqual(split.payout_layers, 12)
+		self.assertIsNone(flat.payout_layers)
+		entries = AuditLog.objects.filter(action="payout_top_up").order_by("id")
+		self.assertEqual(
+			[(e.actor, e.metadata["t3_id"], e.metadata["basis"], e.metadata["pearls"]) for e in entries],
+			[(organizer, split.id, "split", 1), (organizer, flat.id, "flat rate", 1)],
+		)
+
+		# One DM for the shipper, naming both projects' top-ups.
+		dm = self.slack_dm_mocks["misc"]
+		dm.assert_called_once()
+		text, slack_id = dm.call_args.args
+		self.assertEqual(slack_id, "U0TEST")
+		self.assertIn("you've just received 2 more pearls: 1 for <", text)
+		self.assertEqual(text.count(f"/projects/{self.project.id}|"), 2)
+
+		self.assertEqual(self._gaps().context["underpaid"], [])
+		self.client.force_login(organizer)
+		self.client.post(reverse("payout_gaps_pay"))
+		self.assertEqual(self._balance(), before + 2)
+		self.assertEqual(AuditLog.objects.filter(action="payout_top_up").count(), 2)
+		dm.assert_called_once()
+
+	def test_each_shipper_gets_one_dm_for_their_own_top_up(self):
+		self._finalized(100, 11, [{"week": "Week 1", "minutes": 100, "rate": "7"}])
+		other = make_user("other", slack_id="U0OTHER")
+		self.project = make_project(other, shippable=True)
+		self._finalized(125, None)
+		self.client.force_login(grant_perms(make_user("org"), "organizer"))
+		self.client.post(reverse("payout_gaps_pay"))
+
+		sent = {call.args[1]: call.args[0] for call in self.slack_dm_mocks["misc"].call_args_list}
+		self.assertEqual(set(sent), {"U0TEST", "U0OTHER"})
+		self.assertIn("was rounded down by mistake, so you've just received 1 more pearl for it!", sent["U0OTHER"])
+		self.assertIn(f"/projects/{self.project.id}|", sent["U0OTHER"])
+
+	def test_only_organizers_can_pay(self):
+		self._underpaid_pair()
+		before = self._balance()
+		response = self._gaps()
+		self.assertFalse(response.context["can_pay"])
+		self.assertNotContains(response, "data-pay-underpaid")
+		self.assertEqual(self.client.post(reverse("payout_gaps_pay")).status_code, 302)
+		self.assertEqual(self._balance(), before)
+		self.slack_dm_mocks["misc"].assert_not_called()
+
+		self.client.force_login(grant_perms(make_user("org"), "organizer"))
+		self.assertContains(self.client.get(reverse("payout_gaps")), "data-pay-underpaid")
+		self.assertEqual(self.client.get(reverse("payout_gaps_pay")).status_code, 405)
+		self.assertEqual(self._balance(), before)
+

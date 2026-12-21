@@ -75,6 +75,7 @@ urlpatterns = [
     path("root/review/audit/", review_audit, name="review_audit"),
     path("root/review/audit/payouts/", payout_audit, name="payout_audit"),
     path("root/review/audit/payouts/gaps/", payout_gaps, name="payout_gaps"),
+    path("root/review/audit/payouts/gaps/pay", payout_gaps_pay, name="payout_gaps_pay"),
     path("root/review/counts/", review_counts, name="review_counts"),
     path("root/review/audit/lapse/<int:review_id>/", lapse_review_edit, name="lapse_review_edit"),
     path("root/review/audit/lapse/<int:review_id>/save", lapse_review_save, name="lapse_review_save"),
