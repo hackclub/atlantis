@@ -326,7 +326,7 @@ export function init(card) {
         current = null;
         const kind = VIEWERS[extension(file.name)];
         if (kind.text) {
-            showText(file);
+            showTextFile(file);
             return;
         }
         if (kind.image) {
@@ -400,7 +400,7 @@ export function init(card) {
     }
 
     // A text file as text, in a box of its own under the list.
-    function showText(file) {
+    function showTextFile(file) {
         const host = el('div', 'rv-zip-viewer');
         const head = el('div', 'rv-zip-viewer-head');
         const note = el('span', 'rv-zip-viewer-summary');

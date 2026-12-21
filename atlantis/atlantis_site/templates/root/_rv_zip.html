@@ -42,7 +42,9 @@ large one waits for a click. Needs the import map in _stl_loader.html.
                 .then((viewer) => viewer.init(card))
                 .catch(() => {
                     started = false;
-                    card.querySelector('[data-zip-status]').textContent = "Couldn't load the file list. Reopen this panel to try again.";
+                    const line = card.querySelector('[data-zip-status]');
+                    line.classList.remove('is-busy');
+                    line.textContent = "Couldn't load the file list. Reopen this panel to try again.";
                 });
         }
 
