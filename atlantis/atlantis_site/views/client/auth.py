@@ -1,5 +1,6 @@
 from django.shortcuts import redirect
 from django.contrib.auth import login, logout, get_user_model
+from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
 
 from ... import airtable
@@ -11,12 +12,29 @@ from ..helpers import slack_client, rate_limit, fit, invite_to_autojoin_channels
 import os
 
 FORCE_REAUTH_COOKIE = "hca_force_reauth"
+# Where to land after signing in, when the page that started it asked to
+# come back. Kept in the session across the trip to HCA.
+NEXT_SESSION_KEY = "login_next"
+
+
+def _local_next(request, raw):
+    """`raw` if it is a path on this site, else None: never another host,
+    so a link can't use the sign-in to send someone elsewhere."""
+    if raw and raw.startswith("/") and not raw.startswith("//") and url_has_allowed_host_and_scheme(
+            raw, allowed_hosts={request.get_host()}, require_https=request.is_secure()):
+        return raw
+    return None
 
 @require_POST
 @rate_limit("login", 2)
 def login_view(request):
+    next_path = _local_next(request, request.POST.get("next", ""))
     if request.user.is_authenticated:
-        return redirect("dashboard")
+        return redirect(next_path or "dashboard")
+    if next_path:
+        request.session[NEXT_SESSION_KEY] = next_path
+    else:
+        request.session.pop(NEXT_SESSION_KEY, None)
 
     redirect_uri = os.environ["HCA_CALLBACK_URI"]
 
@@ -115,8 +133,9 @@ def auth_callback(request):
     if created and slack_id:
         invite_to_autojoin_channels_in_background([slack_id], f"signup for user #{user.id}")
 
+    next_path = _local_next(request, request.session.pop(NEXT_SESSION_KEY, ""))
     login(request, user)
-    response = redirect("dashboard")
+    response = redirect(next_path or "dashboard")
     response.delete_cookie(FORCE_REAUTH_COOKIE)
     return response
 

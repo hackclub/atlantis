@@ -99,11 +99,12 @@ LDDB_API_BASE_URL = os.environ.get("LDDB_API_BASE_URL", "https://assay.lapse.hac
 LDDB_API_KEY = os.environ.get("LDDB_API_KEY", "")
 
 # Onshape, for previewing an Onshape link on the review pages. Every call to
-# Onshape's API needs a signed-in identity, so each reviewer connects their own
-# account (OAuth2: register an app in Onshape's Developer Portal with only the
-# read scope and this site's /root/onshape/callback as its redirect URL). A
-# site-wide API key pair, if set, stands in for reviewers who haven't
-# connected. With neither, Onshape links get no preview.
+# Onshape's API needs a signed-in identity, so anyone signed in can add their
+# own account to a shared pool at /onshape/ (OAuth2: register an app in
+# Onshape's Developer Portal with only the read scope and this site's
+# /root/onshape/callback as its redirect URL), and the preview takes the
+# pooled accounts in turn. A site-wide API key pair, if set, stands in when the
+# pool has no calls left. With neither, Onshape links get no preview.
 ONSHAPE_CLIENT_ID = os.environ.get("ONSHAPE_CLIENT_ID", "")
 ONSHAPE_CLIENT_SECRET = os.environ.get("ONSHAPE_CLIENT_SECRET", "")
 ONSHAPE_REDIRECT_URI = os.environ.get("ONSHAPE_REDIRECT_URI", "")

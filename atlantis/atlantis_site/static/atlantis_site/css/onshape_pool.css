@@ -1,0 +1,91 @@
+/* The page anyone signed in uses to add their Onshape account to the
+   preview's pool (atlantis_site/onshape_pool.html): one sheet of the site's
+   panel paper on the desk. Loaded after desk.css and paper.css. */
+
+:root {
+    --desk-art: url('../assets/img/projects/background.webp');
+}
+
+.onshape-pool {
+    display: grid;
+    gap: 18px;
+    margin: clamp(24px, 6vh, 72px) auto 0;
+    color: var(--ink);
+}
+
+.onshape-pool h1 {
+    margin: 0;
+    font-weight: 400;
+    font-size: 34px;
+    line-height: 1.1;
+}
+
+.onshape-pool h2 {
+    margin: 0;
+    font-weight: 400;
+    font-size: 24px;
+    line-height: 1.2;
+}
+
+.onshape-pool p {
+    margin: 0;
+}
+
+.onshape-pool-totals {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 20px;
+    font-size: 19px;
+    color: var(--ink-soft);
+}
+
+.onshape-pool-totals strong {
+    font-weight: 400;
+    color: var(--ink);
+}
+
+.onshape-pool-mine,
+.onshape-pool-join {
+    display: grid;
+    gap: 10px;
+    padding-top: 18px;
+    border-top: 2px dashed #E4D8BE;
+}
+
+.onshape-pool-usage {
+    font-size: 19px;
+    color: var(--ink-soft);
+}
+
+.onshape-pool-meter {
+    height: 10px;
+    overflow: hidden;
+    border: 2px solid #E0D3B6;
+    border-radius: 999px;
+    background: #FFFFFF;
+}
+
+.onshape-pool-meter span {
+    display: block;
+    height: 100%;
+    max-width: 100%;
+    background: #6B4A24;
+}
+
+.onshape-pool-warn {
+    color: var(--ink-danger);
+}
+
+.onshape-pool .modal-actions form {
+    margin: 0;
+}
+
+.modal-actions button.onshape-pool-remove {
+    border-color: #DCCDAC;
+    background-color: #FFFFFF;
+    color: var(--ink-danger);
+}
+
+.modal-actions button.onshape-pool-remove:hover {
+    background-color: #F2EDE1;
+}

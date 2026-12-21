@@ -6,7 +6,7 @@ from django.test import TestCase, override_settings
 from django.urls import reverse
 
 from ..models import Profile
-from ..views.client.auth import FORCE_REAUTH_COOKIE
+from ..views.client.auth import FORCE_REAUTH_COOKIE, NEXT_SESSION_KEY
 from .base import TEST_ENCRYPTION_KEY, TEST_STORAGES, User, make_user
 
 TOKEN = {
@@ -210,3 +210,28 @@ class AuthCallbackTests(TestCase):
 
 		profile = User.objects.get(username="user_abc123").hackclub_profile
 		self.assertEqual(profile.get_hca_token()["access_token"], "at-123")
+
+
+@override_settings(ADDRESS_ENCRYPTION_KEY=TEST_ENCRYPTION_KEY, STORAGES=TEST_STORAGES)
+@patch.dict(os.environ, {"DEFAULT_PFP": "https://example.com/default.png"})
+@patch("atlantis_site.views.client.auth.slack_client.users_info")
+@patch("atlantis_site.views.client.auth.oauth.hackclub.authorize_access_token")
+class ReturnAfterSignInTests(TestCase):
+	def _sign_in_from(self, mock_token, next_path):
+		session = self.client.session
+		session[NEXT_SESSION_KEY] = next_path
+		session.save()
+		mock_token.return_value = {"userinfo": dict(USERINFO), **TOKEN}
+		return self.client.get(reverse("auth_callback"))
+
+	def test_a_page_on_this_site_is_returned_to(self, mock_token, mock_slack):
+		mock_slack.return_value = SLACK_USER_RESPONSE
+		response = self._sign_in_from(mock_token, reverse("onshape_pool"))
+		self.assertRedirects(response, reverse("onshape_pool"), fetch_redirect_response=False)
+
+	def test_another_site_is_never_returned_to(self, mock_token, mock_slack):
+		mock_slack.return_value = SLACK_USER_RESPONSE
+		for elsewhere in ("https://evil.example/", "//evil.example/", "/\\evil.example/"):
+			self.client.logout()
+			response = self._sign_in_from(mock_token, elsewhere)
+			self.assertRedirects(response, reverse("dashboard"), fetch_redirect_response=False)

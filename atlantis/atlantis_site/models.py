@@ -1324,14 +1324,28 @@ class LapseAccount(models.Model):
 		return bool(self.access_token) and not self.is_expired
 
 
-class OnshapeAccount(models.Model):
-	"""A reviewer's connection to their Onshape account, for the Onshape preview.
+class OnshapeAccountQuerySet(models.QuerySet):
+	def available(self):
+		"""Accounts the preview may call as now: connected, not paused, not
+		turned away by Onshape for its allowance, and with calls left by the
+		site's own count."""
+		return self.exclude(encrypted_token="").filter(
+			paused=False, limited_at__isnull=True, used__lt=models.F("allowance"))
 
-	One per user, made when they come back from Onshape's authorize page. The
-	preview calls Onshape as the reviewer, so its calls count against their
-	own plan's API allowance rather than one shared key's (see onshape.py).
-	The token is kept as the Lapse and HCA ones are: Fernet-encrypted at rest,
-	never rendered, sent nowhere but Onshape.
+
+class OnshapeAccount(models.Model):
+	"""Someone's Onshape account, shared with the Onshape preview's pool.
+
+	One per user, made when they come back from Onshape's authorize page. Any
+	signed-in user can add theirs; the preview takes the accounts in turn
+	(see onshape.with_pool), so its calls are spread over everyone's
+	allowance rather than one shared key's. The token is kept as the Lapse and
+	HCA ones are: Fernet-encrypted at rest, never rendered, sent nowhere but
+	Onshape.
+
+	`used` is the site's own count of the calls made as this account that
+	Onshape charges for, so organisers can see what is left without asking
+	Onshape. Allowances are per year and are taken as not renewing.
 
 	Onshape's access tokens last an hour and come with a refresh token that
 	lasts as long as the reviewer's grant, so an expired one is renewed on the
@@ -1347,14 +1361,43 @@ class OnshapeAccount(models.Model):
 	onshape_user_id = models.CharField(max_length=64, blank=True, default="")
 	name = models.CharField(max_length=120, blank=True, default="")
 
+	# Calls a year Onshape allows an account through the API, taken as the
+	# same for everyone; an organiser can set another number on an account.
+	DEFAULT_ALLOWANCE = 2000
+	allowance = models.PositiveIntegerField(default=DEFAULT_ALLOWANCE)
+	used = models.PositiveIntegerField(default=0)
+	last_used_at = models.DateTimeField(null=True, blank=True)
+	# Kept out of the pool by an organiser, without losing its count.
+	paused = models.BooleanField(default=False)
+	# When Onshape last said the allowance was used up, whatever our count
+	# says. Cleared when an organiser edits the account.
+	limited_at = models.DateTimeField(null=True, blank=True)
+
 	encrypted_token = models.TextField(blank=True, default="")
 	expires_at = models.DateTimeField(null=True, blank=True)
 
 	connected_at = models.DateTimeField(auto_now_add=True)
 	updated_at = models.DateTimeField(auto_now=True)
 
+	objects = OnshapeAccountQuerySet.as_manager()
+
 	def __str__(self):
 		return f"Onshape account {self.name or self.onshape_user_id} for {self.user_id}"
+
+	@property
+	def remaining(self):
+		return max(0, self.allowance - self.used)
+
+	@property
+	def state(self):
+		"""One word for where the account stands in the pool."""
+		if not self.encrypted_token:
+			return "reconnect"
+		if self.paused:
+			return "paused"
+		if self.limited_at or self.used >= self.allowance:
+			return "used up"
+		return "active"
 
 	def save_token(self, token):
 		from .crypto import encrypt_token
@@ -1368,8 +1411,8 @@ class OnshapeAccount(models.Model):
 		return decrypt_token(self.encrypted_token) or {}
 
 	def forget_token(self):
-		"""Drop a credential Onshape has refused, so the card asks the
-		reviewer to connect again rather than failing the same way each time."""
+		"""Drop a credential Onshape has refused, so the pool skips the
+		account until its owner connects it again."""
 		self.encrypted_token = ""
 		self.expires_at = timezone.now()
 		self.save(update_fields=["encrypted_token", "expires_at", "updated_at"])

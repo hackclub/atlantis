@@ -3788,9 +3788,9 @@ html.rv-fusion-locked { overflow: hidden; }
     font: inherit;
     font-size: 12.5px;
     font-weight: 600;
+    text-decoration: none;
     cursor: pointer;
 }
-.root-page .rv-onshape-hint { font-size: 11.5px; color: var(--fu-ink-3); }
 .root-page .rv-onshape-icon { flex: none; margin-right: 5px; vertical-align: -2px; }
 .root-page .rv-onshape-tabs {
     display: flex;
@@ -3834,13 +3834,4 @@ html.rv-fusion-locked { overflow: hidden; }
     color: var(--fu-ink-3);
 }
 .root-page .rv-onshape-foot a { color: var(--oc-tide); }
-.root-page .rv-onshape-foot form { margin: 0 0 0 auto; }
-.root-page .rv-onshape-link-button {
-    padding: 0;
-    border: 0;
-    background: none;
-    color: var(--fu-ink-3);
-    font: inherit;
-    text-decoration: underline;
-    cursor: pointer;
-}
+.root-page .rv-onshape-foot a + a { margin-left: auto; color: var(--fu-ink-3); }

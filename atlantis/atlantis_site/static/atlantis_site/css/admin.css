@@ -1083,3 +1083,29 @@
 .root-page a.role-count:hover {
     border-left-color: var(--oc-lagoon);
 }
+
+/* The organiser's Onshape pool table (root/onshape_pool.html): each row's
+   plan, allowance, used count and pause edit in place. */
+.root-page .onshape-pool-table select,
+.root-page .onshape-pool-table .onshape-pool-number {
+    font: inherit;
+    font-size: 13px;
+    padding: 4px 6px;
+}
+
+.root-page .onshape-pool-table .onshape-pool-number {
+    width: 96px;
+}
+
+.root-page .onshape-pool-table .row-actions form {
+    display: inline;
+}
+
+.root-page .onshape-pool-table > tbody > tr > td {
+    vertical-align: middle;
+}
+
+/* The stat tiles already leave room under them. */
+.root-page .onshape-pool-admin .users-table {
+    margin-top: 0;
+}

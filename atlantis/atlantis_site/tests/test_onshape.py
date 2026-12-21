@@ -4,6 +4,7 @@ from unittest.mock import patch
 from django.core.cache import cache
 from django.test import override_settings
 from django.urls import reverse
+from django.utils import timezone
 
 from .. import onshape
 from ..models import OnshapeAccount
@@ -109,11 +110,11 @@ class OnshapePreviewTests(BaseTestCase):
 		response = self.client.get(reverse("review_project", args=[self.ship.id]))
 		self.assertContains(response, f'data-onshape-url="{reverse("onshape_document", args=[self.project.id])}"')
 
-	def test_without_a_connection_the_reviewer_is_asked_to_connect(self):
+	def test_with_an_empty_pool_the_card_points_to_the_pool_page(self):
 		response = self.client.get(reverse("onshape_document", args=[self.project.id]))
 		self.assertEqual(response.status_code, 401)
 		self.assertEqual(response.json()["error"], "connect")
-		self.assertTrue(response.json()["canConnect"])
+		self.assertEqual(response.json()["poolUrl"], reverse("onshape_pool"))
 
 	def test_tabs_and_a_part_studio_are_read_as_the_reviewer_once(self):
 		self.connect()
@@ -310,3 +311,97 @@ class OnshapeMateTests(BaseTestCase):
 		self.assertEqual(result.kind, "slow")
 		onshape._remember_failure("onshape:test:slow", result)
 		self.assertIsNone(cache.get("onshape:test:slow"))
+
+
+def pooled(username, **fields):
+	account = OnshapeAccount.objects.create(user=make_user(username), **fields)
+	account.save_token({"access_token": username, "refresh_token": "refresh", "expires_in": 3600})
+	account.save()
+	return account
+
+
+@override_settings(**KEYS)
+class OnshapePoolTests(BaseTestCase):
+	def setUp(self):
+		super().setUp()
+		cache.clear()
+
+	def test_calls_take_the_pooled_accounts_in_turn(self):
+		first, second = pooled("first"), pooled("second")
+		turns = [onshape.next_pooled_account().pk for _ in range(4)]
+		self.assertEqual(turns, [first.pk, second.pk, first.pk, second.pk])
+
+	def test_accounts_without_calls_left_are_skipped(self):
+		pooled("spent", used=2000)
+		pooled("paused", paused=True)
+		pooled("refused", limited_at=timezone.now())
+		live = pooled("live")
+		self.assertEqual({onshape.next_pooled_account().pk for _ in range(3)}, {live.pk})
+
+	def test_a_read_moves_on_when_an_account_cant_open_the_document(self):
+		first, second = pooled("first"), pooled("second")
+		seen = []
+
+		def read(caller):
+			seen.append(caller.account.pk)
+			if caller.account.pk == first.pk:
+				raise onshape.OnshapeError("forbidden", "not shared")
+			return "parts"
+
+		result, caller = onshape.with_pool(read)
+		self.assertEqual(result, "parts")
+		self.assertEqual(seen, [first.pk, second.pk])
+
+	def test_an_account_onshape_says_is_used_up_leaves_the_pool(self):
+		account = pooled("spent")
+
+		def read(caller):
+			raise onshape.OnshapeError("limited", "used up")
+
+		with self.assertRaises(onshape.OnshapeError):
+			onshape.with_pool(read)
+		account.refresh_from_db()
+		self.assertIsNotNone(account.limited_at)
+		self.assertEqual(account.state, "used up")
+
+	def test_charged_calls_are_counted_on_the_account(self):
+		account = pooled("counted")
+		onshape.Caller(account)._count(3)
+		account.refresh_from_db()
+		self.assertEqual(account.used, 3)
+		self.assertEqual(account.remaining, 1997)
+
+	def test_anyone_signed_in_can_add_their_account(self):
+		user = make_user("maker")
+		self.client.force_login(user)
+		self.assertEqual(self.client.get(reverse("onshape_pool")).status_code, 200)
+		response = self.client.post(reverse("onshape_connect"))
+		self.assertTrue(response["Location"].startswith("https://oauth.onshape.com/oauth/authorize?"))
+		state = self.client.session["onshape_oauth"]["state"]
+		with patch.object(onshape, "exchange_code", return_value={"access_token": "t", "refresh_token": "r", "expires_in": 3600}), \
+				patch.object(onshape.Caller, "get", return_value={"id": "u1", "name": "Maker"}):
+			back = self.client.get(reverse("onshape_callback"), {"code": "c", "state": state})
+		self.assertRedirects(back, reverse("onshape_pool"), fetch_redirect_response=False)
+		account = OnshapeAccount.objects.get(user=user)
+		self.assertEqual((account.name, account.allowance, account.used), ("Maker", 2000, 0))
+
+	def test_the_donate_page_opens_signed_out_with_its_preview_card(self):
+		response = self.client.get(reverse("onshape_pool"))
+		self.assertContains(response, 'property="og:title" content="Donate your Onshape token"')
+		self.assertContains(response, "assets/img/og/onshape-pool.jpg")
+		self.assertContains(response, reverse("login"))
+
+	def test_only_organisers_see_and_change_the_pool(self):
+		account = pooled("shared")
+		self.client.force_login(grant_perms(make_user("rev"), "t1_review"))
+		self.assertNotEqual(self.client.get(reverse("onshape_pool_admin")).status_code, 200)
+		self.client.post(reverse("onshape_pool_delete", args=[account.pk]))
+		self.assertTrue(OnshapeAccount.objects.filter(pk=account.pk).exists())
+
+		self.client.force_login(grant_perms(make_user("org"), "organizer"))
+		self.assertContains(self.client.get(reverse("onshape_pool_admin")), "shared")
+		self.client.post(reverse("onshape_pool_edit", args=[account.pk]), {"allowance": "4000", "used": "120"})
+		account.refresh_from_db()
+		self.assertEqual((account.allowance, account.used, account.paused), (4000, 120, False))
+		self.client.post(reverse("onshape_pool_delete", args=[account.pk]))
+		self.assertFalse(OnshapeAccount.objects.filter(pk=account.pk).exists())

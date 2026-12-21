@@ -416,8 +416,6 @@ export function init(card) {
             ].filter(Boolean).join(' · ');
             foot.hidden = false;
             foot.querySelector('[data-onshape-link]').href = doc.link;
-            foot.querySelector('[data-onshape-as]').textContent = `Read as ${doc.as}`;
-            foot.querySelector('[data-onshape-disconnect]').hidden = doc.as === "the site's Onshape key";
             if (!doc.tabs.length) {
                 status('This document has no Part Studios or Assemblies to preview.');
                 return;
@@ -442,8 +440,8 @@ export function init(card) {
         .catch((error) => {
             const body = error.body || {};
             status(body.message || `Couldn't open the document: ${error.message}.`);
-            summary.textContent = body.error === 'connect' || body.error === 'reconnect' ? 'Needs your Onshape account' : 'Preview unavailable';
-            if ((body.error === 'connect' || body.error === 'reconnect') && body.canConnect) connect.hidden = false;
+            summary.textContent = body.poolUrl ? 'Onshape pool is empty' : 'Preview unavailable';
+            if (body.poolUrl) connect.hidden = false;
             if (body.link) {
                 foot.hidden = false;
                 foot.querySelector('[data-onshape-link]').href = body.link;

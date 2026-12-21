@@ -10,7 +10,7 @@ from ...views.admin.timelapse_review import timelapse_review_dash, timelapse_rev
 from ...views.admin.shop import shop_dash, create_item, edit_item, delete_item, reorder_categories, fulfillment_dash, update_order_status, view_order_address
 from ...views.admin.reviewer_shop import reviewer_shop_dash, buy_reviewer_item, create_reviewer_item, edit_reviewer_item, delete_reviewer_item
 from ...views.admin.management import users, backfill_emails, invite_to_channels, unfinished_hours_csv, edit_user, set_user_ban, view_user_address, manage_projects, admin_edit_project, db_delete_project, db_delete_projects, db_delete_journal
-from ...views.admin.onshape import onshape_connect, onshape_callback, onshape_disconnect, onshape_document, onshape_tab, onshape_features, onshape_rollback
+from ...views.admin.onshape import onshape_connect, onshape_callback, onshape_disconnect, onshape_document, onshape_tab, onshape_features, onshape_rollback, onshape_pool, onshape_pool_admin, onshape_pool_edit, onshape_pool_delete
 from ...views.admin.challenge import challenge_dash, challenge_user, grant_saver, remove_hours, undo_hour_removal, override_week, extend_final_week, extend_prep_weeks, buffer_rescued_csv
 
 __all__ = [
@@ -26,5 +26,6 @@ __all__ = [
     "reviewer_shop_dash", "buy_reviewer_item", "create_reviewer_item", "edit_reviewer_item", "delete_reviewer_item",
     "users", "backfill_emails", "invite_to_channels", "unfinished_hours_csv", "edit_user", "set_user_ban", "view_user_address", "manage_projects", "admin_edit_project", "db_delete_project", "db_delete_projects", "db_delete_journal",
     "onshape_connect", "onshape_callback", "onshape_disconnect", "onshape_document", "onshape_tab", "onshape_features", "onshape_rollback",
+    "onshape_pool", "onshape_pool_admin", "onshape_pool_edit", "onshape_pool_delete",
     "challenge_dash", "challenge_user", "grant_saver", "remove_hours", "undo_hour_removal", "override_week", "extend_final_week", "extend_prep_weeks", "buffer_rescued_csv",
 ]

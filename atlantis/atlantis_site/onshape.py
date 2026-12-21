@@ -6,11 +6,12 @@ included. So the preview asks Onshape for what it would draw itself — each
 tab's faces, already tessellated, and its feature list — and hands the page a
 compact copy of that.
 
-Whose identity: the reviewer's own, by default. Each reviewer connects their
-Onshape account once (OAuth2, the app registered read-only), so the calls a
-preview makes count against their own plan's allowance rather than one shared
-key's. A site-wide API key pair can stand in for reviewers who haven't
-connected, if one is configured.
+Whose identity: a pool's. Anyone signed in to the site can add their Onshape
+account (OAuth2, the app registered read-only), and the preview takes the
+accounts in turn, so its calls are spread over everyone's plan allowance
+rather than one shared key's. The site counts the calls each account makes
+against its allowance, without asking Onshape. A site-wide API key pair, if
+one is configured, stands in when the pool has nothing left.
 
 What a call costs is the reason for the cache. Onshape gives every tab an
 element microversion that changes whenever the tab does, and anything read at
@@ -44,6 +45,8 @@ from urllib.parse import urlencode, urlparse
 import requests
 from django.conf import settings
 from django.core.cache import cache
+from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 
 logger = logging.getLogger(__name__)
@@ -216,30 +219,20 @@ def new_state():
 class Caller:
 	"""Makes signed GETs against the API as one identity.
 
-	`account` is a reviewer's OnshapeAccount, or None to use the site's keys.
-	A reviewer's token is refreshed when it has run out, and once more if
-	Onshape refuses it anyway.
+	`account` is a pooled OnshapeAccount, or None to use the site's keys. An
+	account's token is refreshed when it has run out, and once more if
+	Onshape refuses it anyway. Calls Onshape charges for are added to the
+	account's count as they are made.
 	"""
 
-	def __init__(self, account=None):
+	def __init__(self, account=None, started=None):
 		self.account = account
 		self.calls = 0
-		self.started = time.monotonic()
+		self.started = time.monotonic() if started is None else started
 
 	def _left(self):
 		"""Seconds this request still has for Onshape."""
 		return _BUDGET - (time.monotonic() - self.started)
-
-	@classmethod
-	def for_user(cls, user):
-		from .models import OnshapeAccount
-
-		account = OnshapeAccount.objects.filter(user=user).first() if oauth_configured() else None
-		if account and account.has_token():
-			return cls(account)
-		if keys_configured():
-			return cls(None)
-		raise OnshapeError("connect", "No Onshape connection to call with")
 
 	def _bearer(self, force_refresh=False):
 		account = self.account
@@ -373,10 +366,18 @@ class Caller:
 			self.account.forget_token()
 			for k in refused:
 				answers[k] = OnshapeError("reconnect", f"Onshape refused the credentials for {prepared[k][0]}")
+		# Onshape charges only for answers it gave without an error.
+		self._count(sum(1 for answer in answers if not isinstance(answer, Exception) and answer.status_code < 400))
 		return [
 			answer if isinstance(answer, OnshapeError) else self._result(prepared[k][0], answer)
 			for k, answer in enumerate(answers)
 		]
+
+	def _count(self, charged):
+		if self.account and charged:
+			from .models import OnshapeAccount
+			OnshapeAccount.objects.filter(pk=self.account.pk).update(used=F("used") + charged)
+
 
 	def get(self, path, params=None):
 		"""GET /api/<version><path> and return its JSON."""
@@ -385,6 +386,71 @@ class Caller:
 			raise result
 		return result
 
+
+
+# ---------- the pool of accounts ----------
+
+# How many pooled accounts a read tries before giving up on the pool: the
+# next one is tried when one can't open the document or is out of calls.
+POOL_TRIES = 3
+_NEXT_ACCOUNT = ("forbidden", "reconnect", "limited")
+
+
+def next_pooled_account(exclude=()):
+	"""The pooled account whose turn it is: of those with calls left, the
+	one called as longest ago. Taking it marks it used now, under a row lock
+	where the database has them, so two reads at once take different ones."""
+	from .models import OnshapeAccount
+
+	if not oauth_configured():
+		return None
+	with transaction.atomic():
+		account = (
+			OnshapeAccount.objects.select_for_update(skip_locked=True)
+			.available().exclude(pk__in=list(exclude))
+			.order_by(F("last_used_at").asc(nulls_first=True), "pk")
+			.first()
+		)
+		if account:
+			account.last_used_at = timezone.now()
+			account.save(update_fields=["last_used_at"])
+	return account
+
+
+def pool_is_empty():
+	from .models import OnshapeAccount
+
+	return not (keys_configured() or (oauth_configured() and OnshapeAccount.objects.available().exists()))
+
+
+def with_pool(read):
+	"""Run read(caller) as the next pooled account, moving to another one
+	when Onshape won't open the document for it or it is out of calls, and
+	to the site's keys, if set, when the pool has none left to try. Returns
+	what read returned and the caller that read it."""
+	tried = set()
+	error = None
+	started = time.monotonic()
+	for _ in range(POOL_TRIES):
+		account = next_pooled_account(exclude=tried)
+		if account is None:
+			break
+		tried.add(account.pk)
+		caller = Caller(account, started)
+		try:
+			return read(caller), caller
+		except OnshapeError as exc:
+			if exc.kind not in _NEXT_ACCOUNT:
+				raise
+			if exc.kind == "limited":
+				type(account).objects.filter(pk=account.pk).update(limited_at=timezone.now())
+			error = exc
+	if keys_configured():
+		caller = Caller(None, started)
+		return read(caller), caller
+	if error and error.kind == "forbidden":
+		raise error
+	raise OnshapeError("connect", "No pooled Onshape account has calls left")
 
 # ---------- reading a document ----------
 
