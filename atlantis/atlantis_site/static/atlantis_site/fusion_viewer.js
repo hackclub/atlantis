@@ -94,6 +94,9 @@ const AXIS_X = 0xe0383e;
 const AXIS_Y = 0x2ea043;
 const AXIS_Z = 0x2f6fe0;
 const BETWEEN = 0xff3d7f;
+// Section analysis paints the inside of a cut body in this colour, as
+// Fusion does.
+const CAP = 0xd9534f;
 
 const mounted = new WeakSet();
 
@@ -264,7 +267,7 @@ function bodyObject(body, label) {
         // Pushed back a little so the edges drawn on its faces stay visible.
         polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
     }));
-    mesh.userData = { body: true, faceStarts: body.faceStarts, label: `Face of ${label}` };
+    mesh.userData = { body: true, source: body, faceStarts: body.faceStarts, surfaces: body.faceSurfaces || null, label: `Face of ${label}` };
     group.add(mesh);
     if (body.edges) {
         const edges = new THREE.BufferGeometry();
@@ -694,6 +697,18 @@ export function init(card, app = FUSION) {
         model.add(picked);
         const sketchesByName = new Map();
         const meshes = [];
+        // What a click can land on: shown, not cut away by a section, and
+        // inside what is isolated. The section and isolate code below set
+        // the last two.
+        const cut = { plane: null };
+        let isolated = null;
+        const within = (object) => {
+            if (!isolated) return true;
+            for (let o = object; o; o = o.parent) if (o === isolated) return true;
+            return false;
+        };
+        const keptPoint = (point) => !cut.plane || cut.plane.distanceToPoint(point) >= -1e-6;
+        const kept = (hit) => isShown(hit.object) && within(hit.object) && keptPoint(hit.point);
 
         // ---- moving things: a gizmo on the selected body or component ----
         const gizmo = new TransformControls(camera, renderer.domElement);
@@ -713,9 +728,204 @@ export function init(card, app = FUSION) {
         gizmo.setSpace('local');
         const pivotStart = new THREE.Matrix4();
         const selectedStart = new THREE.Matrix4();
+
+        // ---- assemblies: a part moves only as its joints allow ----
+        // design.joints (from the Onshape reader, for one) lists joints
+        // between components: a type, the two components' indexes (null for
+        // the ground) and the joint's frame in the design's coordinates.
+        // Components fastened together move as one cluster; from the
+        // grounded ones out, each other cluster hangs off the joint that
+        // reaches it first, so it moves as that joint allows and carries
+        // what hangs off it.
+        const componentGroups = [];
+        let mechanism = null;
+        const DOF = {
+            fastened: { move: [0, 0, 0], turn: [0, 0, 0], label: 'Fastened' },
+            revolute: { move: [0, 0, 0], turn: [0, 0, 1], label: 'Revolute' },
+            slider: { move: [0, 0, 1], turn: [0, 0, 0], label: 'Slider' },
+            cylindrical: { move: [0, 0, 1], turn: [0, 0, 1], label: 'Cylindrical' },
+            pinSlot: { move: [1, 0, 0], turn: [0, 0, 1], label: 'Pin slot' },
+            planar: { move: [1, 1, 0], turn: [0, 0, 1], label: 'Planar' },
+            ball: { move: [0, 0, 0], turn: [1, 1, 1], label: 'Ball' },
+        };
+        function buildMechanism() {
+            const joints = (design.joints || []).filter((joint) => joint && (joint.a !== joint.b));
+            if (!joints.length || !componentGroups.length) return null;
+            model.updateMatrixWorld(true);
+            const toModel = model.matrixWorld.clone().invert();
+            const start = new Map(componentGroups.map((g) => [g, toModel.clone().multiply(g.matrixWorld)]));
+            // Clusters: components joined by fastened joints, by union-find.
+            const parent = componentGroups.map((_, k) => k);
+            const find = (k) => (parent[k] === k ? k : (parent[k] = find(parent[k])));
+            const key = (index) => (index === null || index === undefined ? -1 : find(index));
+            for (const joint of joints) {
+                if (joint.type === 'fastened' && joint.a !== null && joint.b !== null) parent[find(joint.a)] = find(joint.b);
+            }
+            const clusters = new Map();
+            componentGroups.forEach((group, k) => {
+                if (!k) return; // the root component's own bodies stay put
+                const c = find(k);
+                if (!clusters.has(c)) clusters.set(c, { id: c, groups: [], joint: null, parent: null, children: [], locked: false, extra: [] });
+                clusters.get(c).groups.push(group);
+            });
+            const grounded = new Set((design.grounded || []).map((k) => find(k)));
+            // A joint to the ground (null) grounds its other side when fastened.
+            for (const joint of joints) {
+                if (joint.type !== 'fastened') continue;
+                if (joint.a === null && joint.b !== null) grounded.add(find(joint.b));
+                if (joint.b === null && joint.a !== null) grounded.add(find(joint.a));
+            }
+            const frameOf = (joint) => {
+                const z = new THREE.Vector3(...joint.z).normalize();
+                const x = new THREE.Vector3(...joint.x);
+                x.addScaledVector(z, -x.dot(z)).normalize();
+                const y = new THREE.Vector3().crossVectors(z, x);
+                return new THREE.Matrix4().makeBasis(x, y, z).setPosition(...joint.origin);
+            };
+            const links = joints.filter((joint) => joint.type !== 'fastened' || joint.a === null || joint.b === null)
+                .map((joint) => ({ ...joint, ka: key(joint.a), kb: key(joint.b), frame: frameOf(joint) }))
+                .filter((joint) => joint.ka !== joint.kb);
+            // Out from the ground: the first joint to reach a cluster is its
+            // own; any more joints between placed clusters must agree with it
+            // (two hinges on one axis do), or the cluster is locked.
+            const placed = new Set();
+            const queue = [];
+            const root = (c) => { placed.add(c); queue.push(c); };
+            for (const c of grounded) if (clusters.has(c)) { clusters.get(c).locked = true; root(c); }
+            for (const link of links) {
+                if (link.ka === -1 && clusters.has(link.kb) && !placed.has(link.kb)) { clusters.get(link.kb).joint = link; root(link.kb); }
+                if (link.kb === -1 && clusters.has(link.ka) && !placed.has(link.ka)) { clusters.get(link.ka).joint = link; root(link.ka); }
+            }
+            const walk = () => {
+                while (queue.length) {
+                    const c = queue.shift();
+                    for (const link of links) {
+                        const other = link.ka === c ? link.kb : link.kb === c ? link.ka : null;
+                        if (other === null || other === -1 || !clusters.has(other)) continue;
+                        const cluster = clusters.get(other);
+                        if (!placed.has(other)) {
+                            cluster.joint = link;
+                            cluster.parent = c;
+                            clusters.get(c)?.children.push(other);
+                            placed.add(other);
+                            queue.push(other);
+                        } else if (cluster.joint !== link && clusters.get(c)?.joint !== link && cluster.parent !== null
+                            && cluster.parent !== c && clusters.get(c)?.parent !== other) {
+                            cluster.extra.push(link);
+                        }
+                    }
+                }
+            };
+            walk();
+            // What is left floats free, carrying what hangs off it.
+            for (const c of clusters.keys()) if (!placed.has(c)) { root(c); walk(); }
+            // A second joint on a cluster agrees with its own when it allows
+            // every motion the own one does: a hinge and a plane square to
+            // its axis, say, or two hinges on one line. Each joint's motions
+            // are twists (a turn about a line, or a slide), compared in the
+            // design's coordinates; a joint this can't follow doesn't count.
+            const twists = (link) => {
+                const dof = DOF[link.type];
+                if (!dof) return null;
+                const origin = new THREE.Vector3().setFromMatrixPosition(link.frame);
+                const out = [];
+                for (let k = 0; k < 3; k++) {
+                    const axis = new THREE.Vector3().setFromMatrixColumn(link.frame, k).normalize();
+                    if (dof.turn[k]) out.push([...axis.toArray(), ...new THREE.Vector3().crossVectors(origin, axis).toArray()]);
+                    if (dof.move[k]) out.push([0, 0, 0, ...axis.toArray()]);
+                }
+                return out;
+            };
+            const allows = (basis, twist) => {
+                // What is left of the twist once its parts along the basis
+                // (made orthogonal) are taken away.
+                const ortho = [];
+                for (const v of basis) {
+                    const w = v.slice();
+                    for (const u of ortho) { const d = w.reduce((s, x, i) => s + x * u[i], 0); for (let i = 0; i < 6; i++) w[i] -= d * u[i]; }
+                    const n = Math.hypot(...w);
+                    if (n > 1e-9) ortho.push(w.map((x) => x / n));
+                }
+                const r = twist.slice();
+                for (const u of ortho) { const d = r.reduce((s, x, i) => s + x * u[i], 0); for (let i = 0; i < 6; i++) r[i] -= d * u[i]; }
+                return Math.hypot(...r) <= 1e-4 * Math.max(1, Math.hypot(...twist));
+            };
+            for (const cluster of clusters.values()) {
+                const own = cluster.joint ? twists(cluster.joint) : null;
+                for (const link of cluster.extra) {
+                    const other = twists(link);
+                    if (!other) continue;
+                    if (!own || !own.every((twist) => allows(other, twist))) cluster.locked = true;
+                }
+            }
+            const clusterOf = (object) => {
+                for (let o = object; o; o = o.parent) {
+                    const k = componentGroups.indexOf(o);
+                    if (k > 0) return clusters.get(find(k));
+                }
+                return null;
+            };
+            // Where a group is now, against where it started (design space).
+            const moved = (group) => toModel.clone().multiply(group.matrixWorld).multiply(start.get(group).clone().invert());
+            return {
+                clusterOf,
+                // Everything that moves with the cluster: its groups and those
+                // of every cluster hanging off it.
+                movers(cluster) {
+                    const out = [];
+                    const visit = (c) => { out.push(...c.groups); c.children.forEach((k) => visit(clusters.get(k))); };
+                    visit(cluster);
+                    return out;
+                },
+                // The cluster's joint frame where it is now, in world space,
+                // and the motion it allows; null for no joint.
+                motion(cluster) {
+                    if (cluster.locked) return { locked: true, label: cluster.joint ? DOF[cluster.joint.type]?.label : 'Grounded' };
+                    const joint = cluster.joint;
+                    if (!joint) return null;
+                    const dof = DOF[joint.type];
+                    if (!dof) return { free: true, label: joint.label || 'Not enforced' };
+                    const parentGroup = cluster.parent !== null && cluster.parent !== undefined ? clusters.get(cluster.parent)?.groups[0] : null;
+                    model.updateMatrixWorld(true);
+                    const placedFrame = (parentGroup ? moved(parentGroup) : new THREE.Matrix4()).multiply(joint.frame);
+                    return { ...dof, name: joint.name, frame: model.matrixWorld.clone().multiply(placedFrame) };
+                },
+                count: joints.length,
+            };
+        }
+        let movers = [];
+        let explodedOffset = () => null;
+        const moverStarts = new Map();
+        let motion = null;
+        // The gizmo shows only the handles the joint allows.
+        function fitGizmo() {
+            const mode = gizmo.getMode();
+            const allowed = motion && motion.frame ? (mode === 'rotate' ? motion.turn : motion.move) : [1, 1, 1];
+            const locked = motion?.locked;
+            gizmo.showX = !locked && Boolean(allowed[0]);
+            gizmo.showY = !locked && Boolean(allowed[1]);
+            gizmo.showZ = !locked && Boolean(allowed[2]);
+            modeButtons.forEach((b) => {
+                const own = motion && motion.frame ? (b.dataset.fusionMode === 'rotate' ? motion.turn : motion.move) : [1, 1, 1];
+                b.hidden = !selected || locked || !own.some(Boolean);
+            });
+            if (motion && motion.frame && !allowed.some(Boolean)) {
+                const other = mode === 'rotate' ? 'translate' : 'rotate';
+                const otherAllowed = other === 'rotate' ? motion.turn : motion.move;
+                if (otherAllowed.some(Boolean)) {
+                    gizmo.setMode(other);
+                    modeButtons.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.fusionMode === other)));
+                    fitGizmo();
+                }
+            }
+        }
         function placePivot() {
             pivot.position.copy(centreOfMass(selected));
             model.getWorldQuaternion(pivot.quaternion);
+            if (motion?.frame) {
+                // At the joint, lined up with it.
+                motion.frame.decompose(pivot.position, pivot.quaternion, new THREE.Vector3());
+            }
             pivot.updateMatrixWorld();
         }
 
@@ -725,16 +935,38 @@ export function init(card, app = FUSION) {
         };
         function select(object) {
             if (selected) rows.get(selected)?.classList.remove('is-selected');
+            if (mechanism === null && design.joints?.length) mechanism = buildMechanism() || false;
+            // In an assembly with joints, a part is picked up with its cluster
+            // (what is fastened to it) and moves as the cluster's joint allows.
+            const cluster = object && mechanism ? mechanism.clusterOf(object) : null;
             selected = object && isShown(object) ? object : null;
+            motion = cluster && selected ? mechanism.motion(cluster) : null;
+            movers = cluster && selected ? mechanism.movers(cluster) : selected ? [selected] : [];
             if (selected) {
                 placePivot();
-                gizmo.attach(pivot);
+                if (motion?.locked) gizmo.detach();
+                else gizmo.attach(pivot);
                 rows.get(selected)?.classList.add('is-selected');
             } else {
                 gizmo.detach();
             }
             modeButtons.forEach((b) => { b.hidden = !selected; });
+            fitGizmo();
+            showMotion();
             render();
+        }
+        // A line under the toolbar saying what the joint lets the part do.
+        const motionNote = el('p', 'rv-fusion-motion');
+        motionNote.hidden = true;
+        stage.append(motionNote);
+        function showMotion() {
+            if (!motion || !selected) { motionNote.hidden = true; return; }
+            const name = motion.name ? ` (${motion.name})` : '';
+            motionNote.textContent = motion.locked
+                ? `${motion.label === 'Grounded' ? 'Grounded' : `Held by its joints${name}`}: it can't move here.`
+                : motion.free ? `Its joint${name} isn't one this preview can follow, so it moves freely.`
+                    : `${motion.label} joint${name}: it moves only as the joint allows, and what hangs off it follows.`;
+            motionNote.hidden = false;
         }
         const changed = () => {
             if (selected && !isShown(selected)) select(null);
@@ -745,26 +977,41 @@ export function init(card, app = FUSION) {
         gizmo.addEventListener('mouseDown', () => {
             onGizmo = true;
             if (picks.length) setPicks([]);
-            if (!home.has(selected)) home.set(selected, { position: selected.position.clone(), quaternion: selected.quaternion.clone() });
             resetButton.hidden = false;
             pivot.updateMatrixWorld();
             pivotStart.copy(pivot.matrixWorld).invert();
-            selected.updateMatrixWorld();
+            moverStarts.clear();
+            for (const object of movers) {
+                if (!home.has(object)) {
+                    const position = object.position.clone();
+                    const offset = explodedOffset(object);
+                    if (offset) position.sub(offset);
+                    home.set(object, { position, quaternion: object.quaternion.clone() });
+                }
+                object.updateMatrixWorld();
+                moverStarts.set(object, object.matrixWorld.clone());
+            }
             selectedStart.copy(selected.matrixWorld);
         });
         gizmo.addEventListener('objectChange', () => {
             pivot.updateMatrixWorld();
-            const matrix = pivot.matrixWorld.clone().multiply(pivotStart).multiply(selectedStart)
-                .premultiply(selected.parent.matrixWorld.clone().invert());
-            matrix.decompose(selected.position, selected.quaternion, selected.scale);
+            const delta = pivot.matrixWorld.clone().multiply(pivotStart);
+            for (const object of movers) {
+                const matrix = delta.clone().multiply(moverStarts.get(object))
+                    .premultiply(object.parent.matrixWorld.clone().invert());
+                matrix.decompose(object.position, object.quaternion, object.scale);
+            }
         });
         modeButtons.forEach((b) => b.addEventListener('click', () => {
             gizmo.setMode(b.dataset.fusionMode);
             modeButtons.forEach((other) => other.setAttribute('aria-pressed', String(other === b)));
+            fitGizmo();
         }));
         resetButton.addEventListener('click', () => {
             for (const [object, start] of home) {
                 object.position.copy(start.position);
+                const offset = explodedOffset(object);
+                if (offset) object.position.add(offset);
                 object.quaternion.copy(start.quaternion);
             }
             home.clear();
@@ -803,7 +1050,7 @@ export function init(card, app = FUSION) {
         });
         // A double click picks up the body under the pointer to move it.
         renderer.domElement.addEventListener('dblclick', () => {
-            const hit = raycaster.intersectObjects(meshes, false).find((h) => isShown(h.object));
+            const hit = raycaster.intersectObjects(meshes, false).find(kept);
             if (!hit) return;
             setPicks([]);
             select(hit.object.parent);
@@ -841,11 +1088,12 @@ export function init(card, app = FUSION) {
             const pb = new THREE.Vector3();
             const near = [];
             model.traverse((object) => {
-                if (!object.isLineSegments || !object.userData.starts || object.parent === marks || !isShown(object)) return;
+                if (!object.isLineSegments || !object.userData.starts || object.parent === marks || !isShown(object) || !within(object)) return;
                 const position = object.geometry.attributes.position;
                 for (let k = 0; k + 1 < position.count; k += 2) {
                     a.fromBufferAttribute(position, k).applyMatrix4(object.matrixWorld);
                     b.fromBufferAttribute(position, k + 1).applyMatrix4(object.matrixWorld);
+                    if (!keptPoint(a) && !keptPoint(b)) continue;
                     pa.copy(a).project(camera);
                     pb.copy(b).project(camera);
                     if (pa.z > 1 || pb.z > 1) continue;
@@ -867,7 +1115,7 @@ export function init(card, app = FUSION) {
                 if (camera.isOrthographicCamera) sight.set(point.clone().addScaledVector(view, -distance), view);
                 else sight.set(camera.position, point.clone().sub(camera.position).normalize());
                 sight.far = distance;
-                const face = sight.intersectObjects(meshes, false).find((h) => isShown(h.object));
+                const face = sight.intersectObjects(meshes, false).find(kept);
                 return !face || face.distance > distance - Math.max(perPixel * 4, distance * 2e-3);
             });
             if (!hit) return pickFace();
@@ -898,7 +1146,7 @@ export function init(card, app = FUSION) {
         }
 
         function pickFace() {
-            const hit = raycaster.intersectObjects(meshes, false).find((h) => isShown(h.object));
+            const hit = raycaster.intersectObjects(meshes, false).find(kept);
             const starts = hit?.object.userData.faceStarts;
             if (!starts || !starts.length) return null;
             let face = 0;
@@ -924,7 +1172,18 @@ export function init(card, app = FUSION) {
             // Flat when every piece faces the same way, within half a degree.
             const flat = triangles.every((t) => t.getArea() < area * 1e-9 || t.getNormal(new THREE.Vector3()).dot(normal) > 0.99996);
             const segments = triangles.flatMap((t) => [[t.a, t.b], [t.b, t.c], [t.c, t.a]]);
-            return { type: flat ? 'Plane' : 'Face', area, normal: flat ? normal : null, centre, triangles, segments, label: hit.object.userData.label };
+            // The face's exact surface, where the reader found it, placed
+            // as the body is now.
+            const exact = hit.object.userData.surfaces?.[face] || null;
+            let surface = null;
+            if (exact && exact.kind !== 'spline') {
+                const turn = new THREE.Matrix3().setFromMatrix4(matrix);
+                surface = { ...exact };
+                if (exact.point) surface.point = new THREE.Vector3(...exact.point).applyMatrix4(matrix);
+                for (const key of ['axis', 'normal']) if (exact[key]) surface[key] = new THREE.Vector3(...exact[key]).applyMatrix3(turn).normalize();
+            }
+            const type = surface ? surface.kind[0].toUpperCase() + surface.kind.slice(1) : flat ? 'Plane' : 'Face';
+            return { type, area, normal: flat ? normal : null, centre, triangles, segments, surface, label: hit.object.userData.label };
         }
 
         function mark(pick) {
@@ -958,6 +1217,11 @@ export function init(card, app = FUSION) {
 
         const areaText = (squareCentimetres) => `${(squareCentimetres * 100).toFixed(2)} mm\u00b2`;
         const describe = (pick) => {
+            const s = pick.surface;
+            if (s?.kind === 'cylinder') return `Cylinder \u2300 ${lengthText(s.radius * 2)}`;
+            if (s?.kind === 'sphere') return `Sphere \u2300 ${lengthText(s.radius * 2)}`;
+            if (s?.kind === 'cone') return `Cone ${s.angle.toFixed(1)}\u00b0`;
+            if (s?.kind === 'torus') return `Fillet R ${lengthText(s.minor)}`;
             if (pick.triangles) return `${pick.type === 'Plane' ? 'Flat face' : 'Face'} ${areaText(pick.area)}`;
             if (pick.type === 'Point') return 'Point';
             if (pick.type === 'Circle') return `Circle \u2300 ${lengthText(pick.radius * 2)}`;
@@ -970,6 +1234,11 @@ export function init(card, app = FUSION) {
             const rows = [];
             const [one, two] = picks;
             if (!two) {
+                const s = one.surface;
+                if (s?.kind === 'cylinder' || s?.kind === 'sphere') rows.push(['Diameter', lengthText(s.radius * 2)], ['Radius', lengthText(s.radius)]);
+                if (s?.kind === 'cone') rows.push(['Half angle', `${s.angle.toFixed(2)}\u00b0`]);
+                if (s?.kind === 'torus') rows.push(['Radius', lengthText(s.minor)], ['Around', lengthText(s.major)]);
+                if (s?.axis) rows.push(['Axis', ['x', 'y', 'z'].map((axis) => s.axis[axis].toFixed(3)).join(', ')]);
                 if (one.triangles) {
                     rows.push(['Area', areaText(one.area)]);
                     if (one.normal) rows.push(['Normal', ['x', 'y', 'z'].map((axis) => one.normal[axis].toFixed(3)).join(', ')]);
@@ -987,6 +1256,17 @@ export function init(card, app = FUSION) {
             const { gap, pair } = closestBetween(one, two);
             const delta = pair[1].clone().sub(pair[0]);
             rows.push(['Distance', lengthText(gap)]);
+            // Exact surfaces: the distance between two parallel axes, or
+            // from an axis to a plane along it.
+            const [a, b] = [one.surface, two.surface];
+            const lineGap = (p, d, q) => q.clone().sub(p).cross(d).length();
+            if (a?.axis && b?.axis && Math.abs(a.axis.dot(b.axis)) > 0.99996) {
+                rows.push(['Axis to axis', lengthText(lineGap(a.point, a.axis, b.point))]);
+            }
+            const axisPlane = (axis, plane) => (axis?.axis && plane?.kind === 'plane' && Math.abs(axis.axis.dot(plane.normal)) < 1e-4
+                ? Math.abs(axis.point.clone().sub(plane.point).dot(plane.normal)) : null);
+            const toPlane = axisPlane(a, b) ?? axisPlane(b, a);
+            if (toPlane !== null) rows.push(['Axis to plane', lengthText(toPlane)]);
             // Two parallel flat faces: how far apart their planes are.
             if (one.normal && two.normal && Math.abs(one.normal.dot(two.normal)) > 0.99996) {
                 rows.push(['Plane to Plane', lengthText(Math.abs(one.normal.dot(two.centre.clone().sub(one.centre))))]);
@@ -1082,9 +1362,11 @@ export function init(card, app = FUSION) {
             for (const { body, object } of shown) {
                 const geometry = object.children[0].geometry;
                 const solid = massOf(geometry);
-                closed = closed && solid.closed;
-                volume += solid.volume;
-                if (grams !== null) grams += solid.volume * densityOf(body);
+                // The program's own volume where the file gives one.
+                const own = body.volume ?? null;
+                closed = closed && (solid.closed || own !== null);
+                volume += own ?? solid.volume;
+                if (grams !== null) grams += (own ?? solid.volume) * densityOf(body);
                 area += body.area ?? surfaceArea(geometry);
                 geometry.computeBoundingBox();
                 box.union(geometry.boundingBox);
@@ -1092,10 +1374,13 @@ export function init(card, app = FUSION) {
             const rows = [];
             if (!one) rows.push(['Bodies', String(shown.length), 'Shown bodies (light bulb on)']);
             if (closed && grams !== null) rows.push(['Mass', `${grouped(grams, 3)} g`, 'Volume times the physical material\'s density']);
-            rows.push(['Volume', closed ? `${grouped(volume * 1000, 2)} mm\u00b3` : 'open mesh', closed ? 'From the display mesh' : 'A body here is not closed, so it has no volume to show']);
+            const exact = shown.every(({ body }) => body.volume != null);
+            rows.push(['Volume', closed ? `${grouped(volume * 1000, 2)} mm\u00b3` : 'open mesh',
+                !closed ? 'A body here is not closed, so it has no volume to show' : exact ? `${app.name}'s own volume` : 'From the display mesh']);
             rows.push(['Area', `${grouped(area * 100, 2)} mm\u00b2`, `${app.name}'s own surface area where the file names the body, else the display mesh's`]);
             const materials = [...new Set(shown.map(({ body }) => body.material).filter(Boolean))].join(', ');
             if (materials) rows.push(['Material', materials]);
+            else if (design.material?.kind) rows.push(['Material', design.material.kind, 'The physical material\'s class, as the file names it']);
             if (density) rows.push(['Density', `${density.toFixed(3)} g/cm\u00b3`, 'The physical material\'s']);
             const look = one ? one.body.appearanceName : [...new Set(shown.map(({ body }) => body.appearanceName).filter(Boolean))].join(', ');
             if (look) rows.push(['Appearance', look]);
@@ -1103,9 +1388,24 @@ export function init(card, app = FUSION) {
                 const size = box.getSize(new THREE.Vector3());
                 rows.push(['Size', `${[size.x, size.y, size.z].map((v) => grouped(v * 10, 1)).join(' \u00d7 ')} mm`, 'Along the design\'s X, Y and Z']);
             }
+            if (one?.body.centreOfMass) {
+                rows.push(['Centre of mass', `${one.body.centreOfMass.map((v) => grouped(v * 10, 2)).join(', ')} mm`, `${app.name}'s own, in the design's X, Y and Z`]);
+            }
+            // Moments of inertia about the centre of mass, along the design's
+            // axes, as Fusion's Properties give them (kg mm\u00b2).
+            if (one?.body.inertia && density) {
+                const kgmm2 = (v) => `${grouped(v * density * 0.1, 2)} kg mm\u00b2`;
+                const i = one.body.inertia;
+                rows.push(['Ixx', kgmm2(i.xx), 'Moment of inertia about the centre of mass, round X']);
+                rows.push(['Iyy', kgmm2(i.yy), 'Round Y']);
+                rows.push(['Izz', kgmm2(i.zz), 'Round Z']);
+            }
             if (one) rows.push(['Faces', String(one.body.faceStarts?.length || 0)]);
+            const fromMesh = [exact ? null : 'Volume', grams !== null && !exact ? 'mass' : null, 'size'].filter(Boolean);
+            // A hidden Fusion body is drawn from its exact shape, not a display mesh.
+            const source = shown.every(({ body }) => body.fromBrep) ? 'the triangles drawn from its exact shape' : 'the display mesh';
             showSheet({ icon: one ? BODY_ICON : COMPONENT_ICON, title: 'Properties', name: one ? one.name : (design.name || design.rootName || 'Design'),
-                rows, note: `Read-only. Volume${grams !== null ? ', mass' : ''} and size come from the display mesh, so curved faces make them a little smaller than ${app.name}'s.` });
+                rows, note: `Read-only. ${fromMesh.join(', ').replace(/^./, (c) => c.toUpperCase())} ${fromMesh.length > 1 ? 'come' : 'comes'} from ${source}${exact ? '' : `, so curved faces make ${fromMesh.length > 1 ? 'them' : 'it'} a little smaller than ${app.name}'s`}.` });
         }
         const tree = el('ul', 'rv-fusion-tree');
         const root = entry({
@@ -1174,6 +1474,7 @@ export function init(card, app = FUSION) {
         components.forEach((component, index) => {
             const group = new THREE.Group();
             model.add(group);
+            componentGroups[index] = group;
             let parent = root.children;
             if (index) {
                 // Fusion shows each placed copy (an occurrence) of a
@@ -1284,7 +1585,7 @@ export function init(card, app = FUSION) {
             // away in a hidden sketch doesn't shrink the model to a dot.
             const box = new THREE.Box3();
             model.traverse((object) => {
-                if ((object.isMesh || object.isLineSegments) && object.parent !== marks && isShown(object)) box.expandByObject(object);
+                if ((object.isMesh || object.isLineSegments) && object.parent !== marks && isShown(object) && within(object)) box.expandByObject(object);
             });
             if (box.isEmpty()) box.setFromObject(model);
             placeGrid(box);
@@ -1638,6 +1939,530 @@ export function init(card, app = FUSION) {
         upButton.addEventListener('click', () => { zUp = !zUp; fit(); });
         tools.querySelectorAll('[data-fusion-scene]').forEach((b) => { b.hidden = false; });
 
+        // ---- display styles, section and overhang analysis, isolate ----
+        // The body materials are patched once, the first time any of these
+        // is used: the cut side of a section is painted in CAP, and faces a
+        // printer would need supports for are tinted.
+        const uniforms = {
+            uSection: { value: 0 }, uCap: { value: new THREE.Color(CAP) },
+            uOverhang: { value: 0 }, uOverhangCos: { value: Math.cos(THREE.MathUtils.degToRad(45)) },
+            uBedY: { value: 0 }, uBedTolerance: { value: 0.02 },
+        };
+        const patched = new WeakSet();
+        const edgesOf = (mesh) => mesh.parent ? mesh.parent.children.filter((c) => c.isLineSegments) : [];
+        let style = 'edges';
+        function prepare(mesh) {
+            const material = mesh.material;
+            if (patched.has(material)) return;
+            patched.add(material);
+            material.userData.base = { transparent: material.transparent, opacity: material.opacity, depthWrite: material.depthWrite };
+            material.onBeforeCompile = (shader) => {
+                Object.assign(shader.uniforms, uniforms);
+                shader.fragmentShader = shader.fragmentShader
+                    .replace('#include <common>', `#include <common>
+uniform float uSection; uniform vec3 uCap; uniform float uOverhang; uniform float uOverhangCos;
+uniform float uBedY; uniform float uBedTolerance;`)
+                    .replace('#include <dithering_fragment>', `#include <dithering_fragment>
+if (uOverhang > 0.5 && gl_FrontFacing) {
+    vec3 worldNormal = inverseTransformDirection(normal, viewMatrix);
+    vec3 worldPoint = (inverse(viewMatrix) * vec4(-vViewPosition, 1.0)).xyz;
+    float down = -worldNormal.y;
+    if (down > 0.996 && worldPoint.y < uBedY + uBedTolerance) gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.18, 0.45, 0.9), 0.55);
+    else if (down > uOverhangCos) gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(0.93, 0.2, 0.16), 0.7);
+}
+if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
+            };
+            material.customProgramCacheKey = () => 'rv-fusion-analysis';
+            material.needsUpdate = true;
+        }
+        // Puts the current style, section and isolation on every body,
+        // including bodies drawn after the style was picked.
+        function dress() {
+            for (const mesh of meshes) {
+                prepare(mesh);
+                const material = mesh.material;
+                const base = material.userData.base;
+                const xray = style === 'xray';
+                material.visible = style !== 'wireframe';
+                material.transparent = xray || base.transparent;
+                material.opacity = xray ? 0.28 : base.opacity;
+                material.depthWrite = xray ? false : base.depthWrite;
+                const planes = cut.plane ? [cut.plane] : [];
+                if (material.clippingPlanes?.length !== planes.length) {
+                    material.clippingPlanes = planes;
+                    material.needsUpdate = true;
+                }
+                for (const edge of edgesOf(mesh)) {
+                    edge.material.visible = style !== 'shaded';
+                    if (edge.material.clippingPlanes?.length !== planes.length) {
+                        edge.material.clippingPlanes = planes;
+                        edge.material.needsUpdate = true;
+                    }
+                }
+            }
+        }
+        let dressed = 0;
+        let dressing = false;
+        // A body drawn later (one loaded on request) is dressed on the next
+        // frame.
+        beforeRender.push(() => {
+            if (dressing && meshes.length !== dressed) { dress(); dressed = meshes.length; }
+        });
+        function restyle() {
+            dressing = true;
+            dress();
+            dressed = meshes.length;
+            render();
+        }
+
+        // The menus in the toolbar: one open at a time, closed by a click
+        // elsewhere or Esc.
+        const menus = [...tools.querySelectorAll('[data-fusion-menu-button]')].map((opener) => {
+            const menu = opener.nextElementSibling;
+            const set = (open) => {
+                menu.hidden = !open;
+                opener.setAttribute('aria-expanded', String(open));
+            };
+            opener.addEventListener('click', (event) => {
+                event.stopPropagation();
+                const open = menu.hidden;
+                menus.forEach((other) => other.set(false));
+                set(open);
+            });
+            return { menu, set };
+        });
+        document.addEventListener('click', (event) => {
+            if (!event.target.closest?.('.rv-fusion-menu')) menus.forEach((m) => m.set(false));
+        }, { signal: stop.signal });
+        escapes.push(() => {
+            const open = menus.find((m) => !m.menu.hidden);
+            if (!open) return false;
+            open.set(false);
+            return true;
+        });
+        function menuItem(menu, label, role, onChoose, title = '') {
+            const item = el('button', 'rv-fusion-menu-item', label);
+            item.type = 'button';
+            item.setAttribute('role', role);
+            if (title) item.title = title;
+            item.addEventListener('click', () => {
+                menus.forEach((m) => m.set(false));
+                onChoose();
+            });
+            menu.append(item);
+            return item;
+        }
+
+        // Fusion's visual styles, the ones a reviewer uses.
+        const displayMenu = tools.querySelector('[data-fusion-display-menu]');
+        const STYLES = [
+            ['edges', 'Shaded with edges', 'Faces and the edges between them, as Fusion opens a design'],
+            ['shaded', 'Shaded', 'Faces only, without edge lines'],
+            ['wireframe', 'Wireframe', 'Edges only: see every edge, including ones behind faces'],
+            ['xray', 'X-ray', 'See-through faces, to look inside a body'],
+        ];
+        const styleItems = STYLES.map(([value, label, title]) => {
+            const item = menuItem(displayMenu, label, 'menuitemradio', () => setStyle(value), title);
+            item.dataset.value = value;
+            return item;
+        });
+        function setStyle(value) {
+            style = value;
+            styleItems.forEach((item) => item.setAttribute('aria-checked', String(item.dataset.value === value)));
+            restyle();
+        }
+        styleItems.forEach((item) => item.setAttribute('aria-checked', String(item.dataset.value === style)));
+        displayMenu.append(el('span', 'rv-fusion-menu-line'));
+        menuItem(displayMenu, 'Capture image', 'menuitem', capture, 'Save what the viewer shows as a PNG picture');
+
+        // Saves the view as a PNG on a white background, named for the design.
+        function capture() {
+            render();
+            const source = renderer.domElement;
+            const out = document.createElement('canvas');
+            out.width = source.width;
+            out.height = source.height;
+            const context = out.getContext('2d');
+            context.fillStyle = '#ffffff';
+            context.fillRect(0, 0, out.width, out.height);
+            context.drawImage(source, 0, 0);
+            out.toBlob((blob) => {
+                if (!blob) return;
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(blob);
+                link.download = `${(design.name || design.rootName || 'design').replace(/[\\/:*?"<>|]+/g, '_')}.png`;
+                document.body.append(link);
+                link.click();
+                link.remove();
+                setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+            }, 'image/png');
+        }
+
+        // The box the bodies fill, in the design's own axes.
+        function designBox() {
+            const box = new THREE.Box3();
+            const toDesign = model.matrixWorld.clone().invert();
+            for (const mesh of meshes) {
+                if (!isShown(mesh) || !within(mesh)) continue;
+                if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+                box.union(mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrixWorld).applyMatrix4(toDesign));
+            }
+            return box;
+        }
+
+        // Section analysis: a plane across one of the design's axes, moved
+        // with a slider; the side past it is cut away and the cut painted.
+        const inspectMenu = tools.querySelector('[data-fusion-inspect-menu]');
+        const sectionPanel = card.querySelector('[data-fusion-section-panel]');
+        const section = { axis: 2, at: 0.5, flip: false, box: null };
+        const local = new THREE.Plane();
+        function placeCut() {
+            if (!cut.plane) return;
+            const { axis, at, flip, box } = section;
+            const min = box.min.getComponent(axis);
+            const max = box.max.getComponent(axis);
+            const position = min + (max - min) * at;
+            const normal = new THREE.Vector3().setComponent(axis, flip ? 1 : -1);
+            local.set(normal, flip ? -position : position);
+            cut.plane.copy(local).applyMatrix4(model.matrixWorld);
+            section.position = position;
+        }
+        beforeRender.push(placeCut);
+        const sectionItem = menuItem(inspectMenu, 'Section analysis', 'menuitemcheckbox', () => setSection(!cut.plane),
+            'Cut the model open along a plane (S)');
+        function setSection(on) {
+            if (on && !cut.plane) {
+                section.box = designBox();
+                if (section.box.isEmpty()) return;
+                cut.plane = new THREE.Plane();
+                renderer.localClippingEnabled = true;
+            } else if (!on) {
+                cut.plane = null;
+            }
+            uniforms.uSection.value = on ? 1 : 0;
+            sectionItem.setAttribute('aria-checked', String(on));
+            sectionPanel.hidden = !on;
+            if (on) drawSectionPanel();
+            restyle();
+        }
+        sectionItem.setAttribute('aria-checked', 'false');
+        function drawSectionPanel() {
+            const head = el('div', 'rv-fusion-dialog-head');
+            const title = el('span', 'rv-fusion-dialog-title');
+            title.append(el('span', '', 'SECTION ANALYSIS'));
+            const close = button('rv-fusion-dialog-close', '&times;', 'End the section');
+            close.addEventListener('click', () => setSection(false));
+            head.append(title, close);
+            const body = el('div', 'rv-fusion-dialog-body');
+            const axes = el('div', 'rv-fusion-segmented');
+            axes.setAttribute('role', 'group');
+            axes.setAttribute('aria-label', 'Cut across');
+            ['X', 'Y', 'Z'].forEach((name, axis) => {
+                const choice = el('button', 'rv-fusion-tool', name);
+                choice.type = 'button';
+                choice.title = `Cut across the ${name} axis`;
+                choice.setAttribute('aria-pressed', String(section.axis === axis));
+                choice.addEventListener('click', () => {
+                    section.axis = axis;
+                    section.box = designBox();
+                    drawSectionPanel();
+                    render();
+                });
+                axes.append(choice);
+            });
+            const flip = el('button', 'rv-fusion-tool', 'Flip');
+            flip.type = 'button';
+            flip.title = 'Keep the other side';
+            flip.setAttribute('aria-pressed', String(section.flip));
+            flip.addEventListener('click', () => {
+                section.flip = !section.flip;
+                flip.setAttribute('aria-pressed', String(section.flip));
+                render();
+            });
+            axes.append(flip);
+            const slider = el('input', 'rv-fusion-slider');
+            slider.type = 'range';
+            slider.min = '0';
+            slider.max = '1000';
+            slider.value = String(Math.round(section.at * 1000));
+            slider.setAttribute('aria-label', 'Where to cut');
+            const where = el('span', 'rv-fusion-param-value', '');
+            const show = () => {
+                placeCut();
+                where.textContent = `${['X', 'Y', 'Z'][section.axis]} = ${lengthText(section.position)}`;
+            };
+            slider.addEventListener('input', () => {
+                section.at = Number(slider.value) / 1000;
+                show();
+                render();
+            });
+            show();
+            const row = el('div', 'rv-fusion-param');
+            const cell = el('dd');
+            cell.append(where);
+            row.append(el('dt', '', 'Plane'), cell);
+            const list = el('dl', 'rv-fusion-params');
+            list.append(row);
+            body.append(axes, slider, list, el('p', 'rv-fusion-dialog-note',
+                'The cut faces are painted red. Measuring ignores what is cut away.'));
+            sectionPanel.replaceChildren(head, body);
+        }
+        escapes.push(() => {
+            if (!cut.plane) return false;
+            setSection(false);
+            return true;
+        });
+
+        // Overhang analysis, for 3D printing: faces pointing down more
+        // steeply than the angle (from flat, measured from the build plate)
+        // need supports. The model is printed the way up it is shown, on
+        // its lowest point; faces resting there are the bed contact.
+        const overhangPanel = card.querySelector('[data-fusion-overhang-panel]');
+        const overhang = { on: false, angle: 45, key: '', stats: null };
+        const overhangItem = menuItem(inspectMenu, 'Overhang analysis', 'menuitemcheckbox', () => setOverhang(!overhang.on),
+            'Colour the faces a 3D printer would need supports for (O)');
+        overhangItem.setAttribute('aria-checked', 'false');
+        function bedY() {
+            let lowest = Infinity;
+            for (const mesh of meshes) {
+                if (!isShown(mesh) || !within(mesh)) continue;
+                if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+                lowest = Math.min(lowest, mesh.geometry.boundingBox.clone().applyMatrix4(mesh.matrixWorld).min.y);
+            }
+            return Number.isFinite(lowest) ? lowest : 0;
+        }
+        beforeRender.push(() => { if (overhang.on) uniforms.uBedY.value = bedY(); });
+        function setOverhang(on) {
+            overhang.on = on;
+            uniforms.uOverhang.value = on ? 1 : 0;
+            overhangItem.setAttribute('aria-checked', String(on));
+            overhangPanel.hidden = !on;
+            overhang.key = '';
+            if (on) drawOverhangPanel();
+            restyle();
+        }
+        // The areas, worked out again whenever what is shown or where it
+        // sits has changed.
+        function overhangAreas() {
+            const cosine = Math.cos(THREE.MathUtils.degToRad(overhang.angle));
+            const bed = bedY();
+            const [a, b, c] = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+            const ab = new THREE.Vector3();
+            const ac = new THREE.Vector3();
+            let total = 0;
+            let support = 0;
+            let contact = 0;
+            for (const mesh of meshes) {
+                if (!isShown(mesh) || !within(mesh)) continue;
+                const position = mesh.geometry.attributes.position;
+                const index = mesh.geometry.index;
+                const count = index ? index.count : position.count;
+                for (let k = 0; k + 2 < count; k += 3) {
+                    const at = (n) => (index ? index.getX(k + n) : k + n);
+                    a.fromBufferAttribute(position, at(0)).applyMatrix4(mesh.matrixWorld);
+                    b.fromBufferAttribute(position, at(1)).applyMatrix4(mesh.matrixWorld);
+                    c.fromBufferAttribute(position, at(2)).applyMatrix4(mesh.matrixWorld);
+                    ab.subVectors(b, a);
+                    ac.subVectors(c, a);
+                    const normal = ab.cross(ac);
+                    const twice = normal.length();
+                    if (!twice) continue;
+                    const area = twice / 2;
+                    total += area;
+                    const down = -normal.y / twice;
+                    if (down > 0.996 && Math.max(a.y, b.y, c.y) < bed + uniforms.uBedTolerance.value) contact += area;
+                    else if (down > cosine) support += area;
+                }
+            }
+            return { total, support, contact };
+        }
+        function drawOverhangPanel() {
+            const stats = overhang.stats;
+            const head = el('div', 'rv-fusion-dialog-head');
+            const title = el('span', 'rv-fusion-dialog-title');
+            title.append(el('span', '', 'OVERHANG ANALYSIS'));
+            const close = button('rv-fusion-dialog-close', '&times;', 'End the analysis');
+            close.addEventListener('click', () => setOverhang(false));
+            head.append(title, close);
+            const body = el('div', 'rv-fusion-dialog-body');
+            const slider = el('input', 'rv-fusion-slider');
+            slider.type = 'range';
+            slider.min = '20';
+            slider.max = '80';
+            slider.value = String(overhang.angle);
+            slider.setAttribute('aria-label', 'Steepest overhang printed without supports');
+            slider.addEventListener('input', () => {
+                overhang.angle = Number(slider.value);
+                uniforms.uOverhangCos.value = Math.cos(THREE.MathUtils.degToRad(overhang.angle));
+                overhang.key = '';
+                render();
+            });
+            const list = el('dl', 'rv-fusion-params');
+            const row = (label, value, hint, swatch) => {
+                const item = el('div', 'rv-fusion-param');
+                if (hint) item.title = hint;
+                const cell = el('dd');
+                cell.append(el('span', 'rv-fusion-param-value', value));
+                const name = el('dt', '', label);
+                if (swatch) name.prepend(el('span', `rv-fusion-swatch is-${swatch}`));
+                item.append(name, cell);
+                list.append(item);
+            };
+            const share = (part) => (stats.total ? ` (${((part / stats.total) * 100).toFixed(1)}%)` : '');
+            row('Overhang angle', `${overhang.angle}\u00b0`, 'Faces leaning out further than this from upright need supports; most printers manage 45\u00b0');
+            if (stats) {
+                row('Needs support', `${(stats.support * 100).toFixed(0)} mm\u00b2${share(stats.support)}`, 'Down-facing area steeper than the overhang angle', 'support');
+                row('On the build plate', `${(stats.contact * 100).toFixed(0)} mm\u00b2`, 'Flat area resting on the plate at the lowest point', 'contact');
+            }
+            body.append(slider, list, el('p', 'rv-fusion-dialog-note',
+                'Printed the way up it is shown. Turn it with the up button or move the bodies to try another way up.'));
+            overhangPanel.replaceChildren(head, body);
+        }
+        afterRender.push(() => {
+            if (!overhang.on) return;
+            const key = meshes.filter((m) => isShown(m) && within(m)).map((m) => m.matrixWorld.elements.join()).join('|') + overhang.angle;
+            if (key === overhang.key) return;
+            overhang.key = key;
+            overhang.stats = overhangAreas();
+            const focused = overhangPanel.contains(document.activeElement) ? document.activeElement.className : null;
+            drawOverhangPanel();
+            if (focused) overhangPanel.querySelector(`.${focused.split(' ')[0]}`)?.focus();
+        });
+        escapes.push(() => {
+            if (!overhang.on) return false;
+            setOverhang(false);
+            return true;
+        });
+
+        // Exploded view: each part (a component in an assembly, otherwise a
+        // body) pushed out from the middle of the design, along the line from
+        // there to its own middle, by the slider's amount. The parts' own
+        // moves are kept; the explosion goes on top and comes off again.
+        const explodePanel = card.querySelector('[data-fusion-explode-panel]');
+        const explode = { on: false, amount: 0, parts: [] };
+        const explodeItem = menuItem(inspectMenu, 'Exploded view', 'menuitemcheckbox', () => setExplode(!explode.on),
+            'Pull the parts apart to see how they fit together (E)');
+        explodeItem.setAttribute('aria-checked', 'false');
+        function explodeParts() {
+            const groups = componentGroups.slice(1).filter((g) => g && g.children.length);
+            const parts = groups.length > 1 ? groups : meshes.map((mesh) => mesh.parent).filter(Boolean);
+            const box = new THREE.Box3();
+            parts.forEach((part) => box.expandByObject(part));
+            const middle = box.getCenter(new THREE.Vector3());
+            const size = box.getSize(new THREE.Vector3()).length() || 1;
+            return parts.map((part) => {
+                const own = new THREE.Box3().setFromObject(part).getCenter(new THREE.Vector3());
+                let away = own.clone().sub(middle);
+                if (away.length() < size * 1e-3) away = new THREE.Vector3(0, 0, 0);
+                // In the part's parent's coordinates, as its position is.
+                const parentTurn = new THREE.Matrix3().setFromMatrix4(part.parent.matrixWorld).invert();
+                return { part, direction: away.applyMatrix3(parentTurn), size };
+            });
+        }
+        let applied = [];
+        // Where a part would be without the exploded view, so that Reset
+        // puts parts moved while exploded back where they started.
+        explodedOffset = (part) => applied.find((entry) => entry.part === part)?.offset || null;
+        function applyExplode() {
+            applied.forEach(({ part, offset }) => part.position.sub(offset));
+            applied = [];
+            if (!explode.on || !explode.amount) { render(); return; }
+            for (const { part, direction } of explode.parts) {
+                const offset = direction.clone().multiplyScalar(explode.amount * 1.5);
+                part.position.add(offset);
+                applied.push({ part, offset });
+            }
+            if (selected) placePivot();
+            render();
+        }
+        function setExplode(on) {
+            if (on && !explode.on) {
+                model.updateMatrixWorld(true);
+                explode.parts = explodeParts();
+                if (explode.parts.length < 2) return;
+            }
+            explode.on = on;
+            if (!on) explode.amount = 0;
+            explodeItem.setAttribute('aria-checked', String(on));
+            explodePanel.hidden = !on;
+            if (on) {
+                const head = el('div', 'rv-fusion-dialog-head');
+                const title = el('span', 'rv-fusion-dialog-title');
+                title.append(el('span', '', 'EXPLODED VIEW'));
+                const close = button('rv-fusion-dialog-close', '&times;', 'Put the parts back together');
+                close.addEventListener('click', () => setExplode(false));
+                head.append(title, close);
+                const body = el('div', 'rv-fusion-dialog-body');
+                const slider = el('input', 'rv-fusion-slider');
+                slider.type = 'range';
+                slider.min = '0';
+                slider.max = '100';
+                slider.value = String(Math.round(explode.amount * 100));
+                slider.setAttribute('aria-label', 'How far apart');
+                slider.addEventListener('input', () => {
+                    explode.amount = Number(slider.value) / 100;
+                    applyExplode();
+                });
+                body.append(slider, el('p', 'rv-fusion-dialog-note',
+                    `${explode.parts.length} parts, pulled out from the middle of the design. Closing this puts them back.`));
+                explodePanel.replaceChildren(head, body);
+                if (!explode.amount) { explode.amount = 0.4; slider.value = '40'; }
+            }
+            applyExplode();
+        }
+        escapes.push(() => {
+            if (!explode.on) return false;
+            setExplode(false);
+            return true;
+        });
+
+        // Isolate: only the selection is drawn (and can be picked) until it
+        // is switched off. The browser's light bulbs are left as they were.
+        const isolateButton = tools.querySelector('[data-fusion-isolate]');
+        const hiddenForIsolate = [];
+        beforeRender.push(() => {
+            isolateButton.hidden = !(selected || isolated);
+            if (!isolated) return;
+            model.traverse((object) => {
+                if (object.parent === picked || !object.visible || !(object.isMesh || object.isLineSegments || object.isLine)) return;
+                if (object.parent === marks || within(object)) return;
+                object.visible = false;
+                hiddenForIsolate.push(object);
+            });
+        });
+        afterRender.push(() => {
+            while (hiddenForIsolate.length) hiddenForIsolate.pop().visible = true;
+        });
+        function setIsolate(on) {
+            isolated = on ? selected : null;
+            isolateButton.setAttribute('aria-pressed', String(Boolean(isolated)));
+            isolateButton.textContent = isolated ? 'Show all' : 'Isolate';
+            isolateButton.title = isolated ? 'Show everything again (I)' : 'Show only the selection (I)';
+            if (overhang.on) overhang.key = '';
+            // Frame what is left, from where the view is now.
+            fit(camera.position.clone().sub(controls.target));
+        }
+        isolateButton.addEventListener('click', () => setIsolate(!isolated && Boolean(selected)));
+        escapes.push(() => {
+            if (!isolated) return false;
+            setIsolate(false);
+            return true;
+        });
+
+        // S, O, E and I, like F, while the pointer is over the viewer.
+        document.addEventListener('keydown', (event) => {
+            if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
+            if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName) || event.target.isContentEditable) return;
+            if (!hovered && !frame.contains(document.activeElement) && !frame.classList.contains('is-fullpage')) return;
+            const key = event.key.toLowerCase();
+            if (key === 's') setSection(!cut.plane);
+            else if (key === 'o') setOverhang(!overhang.on);
+            else if (key === 'i' && (selected || isolated)) setIsolate(!isolated);
+            else if (key === 'e') setExplode(!explode.on);
+            else return;
+            event.preventDefault();
+        }, { signal: stop.signal });
+
         function resize() {
             const width = stage.clientWidth;
             const height = stage.clientHeight;
@@ -1653,6 +2478,18 @@ export function init(card, app = FUSION) {
         cleanups.push(() => observer.disconnect());
         resize();
         fit();
+
+        // What each face is exactly (a cylinder of this radius, ...), for
+        // measuring, worked out once the design is on screen.
+        if (design.exactFaces) {
+            const later = setTimeout(() => {
+                design.exactFaces().then((found) => {
+                    if (destroyed || !found) return;
+                    for (const mesh of meshes) mesh.userData.surfaces = mesh.userData.source?.faceSurfaces || mesh.userData.surfaces;
+                }).catch(() => { /* measuring still reads the display mesh */ });
+            }, 200);
+            cleanups.push(() => clearTimeout(later));
+        }
 
         return {
             // Lights up the named sketch, or clears the light when there's none.

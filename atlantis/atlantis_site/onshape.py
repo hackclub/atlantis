@@ -744,6 +744,9 @@ def _assembly_structure(definition, ref):
 			"hidden": bool(occurrence.get("hidden")),
 		})
 	mates = []
+	joints = []
+	transforms = {tuple(o.get("path") or []): o.get("transform") for o in root.get("occurrences") or []}
+	name_of = lambda step: str((instances.get(step) or {}).get("name") or "")[:120]
 	for feature in root.get("features") or []:
 		data = feature.get("featureData") or {}
 		if str(feature.get("featureType") or "").lower() != "mate":
@@ -756,7 +759,63 @@ def _assembly_structure(definition, ref):
 			"parameters": [],
 			"settings": [["Mate type", _word(data.get("mateType"))]] if data.get("mateType") else [],
 		})
-	return {"sources": sources, "occurrences": occurrences, "features": mates}
+		joint = _joint(data, transforms, name_of)
+		if joint and not feature.get("suppressed"):
+			joints.append(joint)
+	# The top-level instances Onshape holds still ("fixed").
+	fixed = sorted({name_of(o["path"][0]) for o in root.get("occurrences") or [] if o.get("fixed") and o.get("path")})
+	return {"sources": sources, "occurrences": occurrences, "features": mates, "joints": joints, "fixed": fixed}
+
+
+# Onshape's mate types as the viewer's joint types; any other mate (parallel,
+# tangent, ...) is listed but not followed.
+_JOINTS = {
+	"FASTENED": "fastened", "REVOLUTE": "revolute", "SLIDER": "slider", "CYLINDRICAL": "cylindrical",
+	"PIN_SLOT": "pinSlot", "PLANAR": "planar", "BALL": "ball",
+}
+
+
+def _joint(data, transforms, name_of):
+	"""A mate as a joint between the top-level instances it joins, with its
+	frame in the assembly's coordinates (metres): the first mated entity's
+	mate connector, placed by that occurrence's transform."""
+	entities = data.get("matedEntities") or []
+	if len(entities) != 2:
+		return None
+	sides = []
+	for entity in entities:
+		path = entity.get("matedOccurrence") or []
+		if not path:
+			return None
+		sides.append(path)
+	cs = entities[0].get("matedCS") or {}
+	# Onshape's examples name the axes xAxis and zAxis; its published schema
+	# names them getxAxis and getzAxis, so either is taken.
+	try:
+		origin = [float(v) for v in cs["origin"]]
+		x_axis = [float(v) for v in (cs.get("xAxis") or cs["getxAxis"])]
+		z_axis = [float(v) for v in (cs.get("zAxis") or cs["getzAxis"])]
+	except (KeyError, TypeError, ValueError):
+		return None
+	if len(origin) != 3 or len(x_axis) != 3 or len(z_axis) != 3:
+		return None
+	m = transforms.get(tuple(sides[0]))
+	if not m or len(m) != 16:
+		return None
+	m = [float(v) for v in m]
+	point = lambda p: [m[r * 4] * p[0] + m[r * 4 + 1] * p[1] + m[r * 4 + 2] * p[2] + m[r * 4 + 3] for r in range(3)]
+	turn = lambda v: [m[r * 4] * v[0] + m[r * 4 + 1] * v[1] + m[r * 4 + 2] * v[2] for r in range(3)]
+	kind = _JOINTS.get(str(data.get("mateType") or "").upper(), "other")
+	return {
+		"name": str(data.get("name") or "Mate")[:120],
+		"type": kind,
+		"label": _word(data.get("mateType")) if data.get("mateType") else "",
+		"a": name_of(sides[0][0]),
+		"b": name_of(sides[1][0]),
+		"origin": point(origin),
+		"x": turn(x_axis),
+		"z": turn(z_axis),
+	}
 
 
 def assembly(caller, ref, tab, tabs):
@@ -765,7 +824,7 @@ def assembly(caller, ref, tab, tabs):
 	per version; then two for each Part Studio it uses that nobody has read
 	at that version yet, all at once. A Part Studio in this document is the
 	same entry its own tab uses, so opening both costs its calls once."""
-	key = f"onshape:asm:{ref['did']}:{tab['id']}:{tab['microversion'] or ref['wvmid']}"
+	key = f"onshape:asm2:{ref['did']}:{tab['id']}:{tab['microversion'] or ref['wvmid']}"
 	structure = _remembered(key)
 	if structure is None:
 		base = f"{_wvm_path(ref['did'], ref['wvm'], ref['wvmid'])}/e/{tab['id']}"
@@ -806,7 +865,8 @@ def assembly(caller, ref, tab, tabs):
 		{"path": o["path"], "part": index[(o["source"], o["partId"])], "transform": o["transform"], "hidden": o["hidden"]}
 		for o in structure["occurrences"] if (o["source"], o["partId"]) in index
 	]
-	return {"kind": ASSEMBLY, "parts": parts, "occurrences": occurrences, "features": structure["features"]}
+	return {"kind": ASSEMBLY, "parts": parts, "occurrences": occurrences, "features": structure["features"],
+		"joints": structure.get("joints", []), "fixed": structure.get("fixed", [])}
 
 
 def read_tab(caller, ref, tab, tabs):

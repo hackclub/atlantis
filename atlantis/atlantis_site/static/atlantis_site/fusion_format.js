@@ -10,11 +10,14 @@
 //
 // The format is undocumented, so every read is defensive: a record that does
 // not parse is skipped, and a design with no mesh cache or no timeline says so
-// rather than failing. Pure, with no imports, so it can run outside a browser;
-// the caller passes in a Zstandard decoder (newer Fusion compresses with it).
+// rather than failing. Pure (its one import, fusion_brep.js, is too), so it
+// can run outside a browser; the caller passes in a Zstandard decoder (newer
+// Fusion compresses with it).
 
 const utf16 = new TextDecoder('utf-16le');
 const utf8 = new TextDecoder();
+
+import { readBrepBodies } from './fusion_brep.js';
 
 // ---------- zip ----------
 
@@ -711,9 +714,33 @@ function readBodies(segment, ids) {
             if (value >= 1 && value <= 100000) number = value;
             break;
         }
-        // The area is followed by a zero and the body's centre of mass.
-        const centre = [20, 28, 36].map((k) => view.getFloat64(end + k, true));
-        found.set(id, { number, area: view.getFloat64(end + 4, true), centre: centre.every(Number.isFinite) ? centre : null });
+        // The area is followed by a zero and the body's centre of mass, then
+        // (from 48 bytes on) its moments of volume about the component's
+        // origin, as Fusion's Properties work them out, in cm^5: Ixx, Iyy
+        // and Izz, then the products of inertia for xy, xz and yz (with
+        // their usual minus sign). Its volume comes 172 bytes after it.
+        const at = end + 4;
+        const area = view.getFloat64(at, true);
+        const centre = [16, 24, 32].map((k) => view.getFloat64(at + k, true));
+        const volume = at + 180 <= segment.length ? view.getFloat64(at + 172, true) : NaN;
+        const record = { number, area, centre: centre.every(Number.isFinite) ? centre : null };
+        if (Number.isFinite(volume) && volume > 0 && volume < 1e9 && area > 0) {
+            record.volume = volume;
+            const [ixx, iyy, izz, pxy, pxz, pyz] = [48, 56, 64, 72, 80, 88].map((k) => view.getFloat64(at + k, true));
+            const c = record.centre;
+            if (c && [ixx, iyy, izz, pxy, pxz, pyz].every(Number.isFinite) && ixx >= 0 && iyy >= 0 && izz >= 0) {
+                // About the centre of mass (parallel axes), still volume only.
+                record.inertia = {
+                    xx: ixx - volume * (c[1] * c[1] + c[2] * c[2]),
+                    yy: iyy - volume * (c[0] * c[0] + c[2] * c[2]),
+                    zz: izz - volume * (c[0] * c[0] + c[1] * c[1]),
+                    xy: -pxy - volume * c[0] * c[1],
+                    xz: -pxz - volume * c[0] * c[2],
+                    yz: -pyz - volume * c[1] * c[2],
+                };
+            }
+        }
+        found.set(id, record);
     }
     return found;
 }
@@ -774,8 +801,12 @@ function nameBodies(components, records, matrix = null) {
         unused.forEach((record, k) => { if (score(record) < (match < 0 ? Infinity : score(unused[match]))) match = k; });
         if (match < 0) continue;
         body.name = `Body${unused[match].number}`;
-        // Fusion's own surface area, exact where the mesh's is near.
+        // Fusion's own surface area, exact where the mesh's is near, and
+        // its own volume, centre of mass and moments.
         body.area = unused[match].area;
+        if (unused[match].volume) body.volume = unused[match].volume;
+        if (unused[match].centre) body.centreOfMass = unused[match].centre;
+        if (unused[match].inertia && !matrix) body.inertia = unused[match].inertia;
         unused.splice(match, 1);
     }
     // A record with no surface at all is a body some later feature used up
@@ -1009,6 +1040,10 @@ function readAppearances(properties, into) {
     // A physical material's record, and its density (kg/m\u00b3): the
     // first value Fusion's materials could have, in the structural record.
     for (const match of text.matchAll(/PhysMatSchema[\s\S]{4}([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12})/g)) into.physical.add(match[1]);
+    // Its class in Autodesk's material classification ("...Metal.Ferrous.
+    // Carbon Steel"). The material's own name isn't kept, only its library
+    // id (PrismMaterial-018 is Fusion's Steel).
+    for (const match of text.matchAll(/Autodesk\.Material Classifications\.([\w .-]+)/g)) into.classes.add(match[1].trim());
     for (const match of text.matchAll(/Structural\w*Schema/g)) {
         for (let k = match.index + match[0].length; k + 8 <= Math.min(view.byteLength, match.index + 500); k++) {
             const value = view.getFloat64(k, true);
@@ -1071,12 +1106,110 @@ function paintBodies(components, appearances) {
     }
 }
 
+// Draws the bodies that were hidden when the design was saved (so have no
+// display mesh) from their exact geometry, the B-rep in Breps.BlobParts,
+// whose bodies come in the order of the design's body list. A drawn body
+// must have the surface area Fusion recorded for it, within 3%, so a body
+// drawn badly is left listed as before. They start switched off, as Fusion
+// would show them.
+// The bodies' exact geometry, or null. Skipped for a very big file, which
+// would hold the preview up.
+async function readBreps(entries, zstd) {
+    const entry = [...entries.entries()].find(([name]) => /Breps\.BlobParts\/[^/]+\.smbh$/.test(name))?.[1];
+    if (!entry || entry.size > 6 * 1048576) return null;
+    try {
+        const bytes = await unzipEntry(entry, zstd);
+        // In a worker where the browser has them, so the page doesn't
+        // stall while the faces are worked out (a second on a big design).
+        if (typeof Worker !== 'undefined') {
+            try {
+                return await new Promise((resolve, reject) => {
+                    const worker = new Worker(new URL('./fusion_brep_worker.js', import.meta.url), { type: 'module' });
+                    worker.onmessage = ({ data }) => { worker.terminate(); if (data.error) reject(new Error(data.error)); else resolve(data.bodies); };
+                    worker.onerror = (event) => { worker.terminate(); event.preventDefault?.(); reject(new Error('worker failed')); };
+                    const copy = bytes.slice();
+                    worker.postMessage(copy.buffer, [copy.buffer]);
+                });
+            } catch {
+                // A browser that can't start one reads them here.
+            }
+        }
+        return readBrepBodies(bytes);
+    } catch {
+        return null;
+    }
+}
+
+// Each drawn face's exact surface (a cylinder's radius and axis, a plane,
+// ...) for measuring, matched to the B-rep's faces by where they are and
+// how big: the display mesh keeps its faces in another order.
+function describeFaces(component, records, breps) {
+    const faces = (triangles, starts) => Array.from(starts, (from, k) => {
+        const to = k + 1 < starts.length ? starts[k + 1] : triangles.length / 9;
+        let area = 0;
+        const centre = [0, 0, 0];
+        for (let t = from; t < to; t++) {
+            const i = t * 9;
+            const a = surfaceArea(triangles.subarray(i, i + 9));
+            area += a;
+            for (let c = 0; c < 3; c++) centre[c] += (a * (triangles[i + c] + triangles[i + 3 + c] + triangles[i + 6 + c])) / 3;
+        }
+        return { area, centre: centre.map((v) => v / (area || 1)) };
+    });
+    for (const body of component.bodies) {
+        const at = records.findIndex((record) => `Body${record.number}` === body.name);
+        const brep = at >= 0 ? breps[at] : null;
+        if (!brep || !brep.surfaces || !body.faceStarts) continue;
+        if (body.fromBrep) { body.faceSurfaces = brep.surfaces; continue; }
+        const drawn = faces(body.triangles, body.faceStarts);
+        const exact = faces(brep.triangles, brep.faceStarts).map((face, k) => ({ ...face, surface: brep.surfaces[k] }));
+        const taken = new Set();
+        body.faceSurfaces = drawn.map((face) => {
+            let best = -1;
+            let bestDistance = Infinity;
+            exact.forEach((candidate, k) => {
+                if (taken.has(k) || !candidate.surface) return;
+                if (Math.abs(candidate.area - face.area) > Math.max(face.area * 0.05, 1e-4)) return;
+                const distance = Math.hypot(...candidate.centre.map((v, c) => v - face.centre[c]));
+                if (distance < bestDistance) { bestDistance = distance; best = k; }
+            });
+            if (best < 0 || bestDistance > 0.05) return null;
+            taken.add(best);
+            return exact[best].surface;
+        });
+    }
+}
+
+function drawHiddenBodies(component, records, breps) {
+    const still = [];
+    for (const name of component.hidden) {
+        const at = records.findIndex((record) => `Body${record.number}` === name);
+        const record = records[at];
+        const brep = at >= 0 ? breps[at] : null;
+        const area = brep ? surfaceArea(brep.triangles) : 0;
+        if (!brep || !brep.triangles.length || Math.abs(area - record.area) > record.area * 0.03) {
+            still.push(name);
+            continue;
+        }
+        component.bodies.push({
+            name, triangles: brep.triangles, normals: brep.normals, faceStarts: brep.faceStarts,
+            edges: brep.edges, edgeStarts: brep.edgeStarts, area: record.area, hidden: true, fromBrep: true,
+            volume: record.volume, centreOfMass: record.centre, inertia: record.inertia,
+            faceSurfaces: brep.surfaces,
+            // The design's material colour: the B-rep says nothing of looks.
+            appearance: null, faceAppearances: Array.from(brep.faceStarts, () => null),
+        });
+    }
+    component.hidden = still;
+}
+
 async function readDesign(bytes, zstd) {
     const entries = listZip(bytes);
     const world = entryEnding(entries, 'OGS/DefaultScene/world');
     const stream = entryEnding(entries, 'OGS/DefaultScene/stream_mesh_000');
     const packed = entryEnding(entries, 'OGS/DefaultScene/Fusion_mesh_000');
     const segment = entryEnding(entries, 'FusionDesignSegmentType1/BulkStream.dat');
+    let exactFaces = null;
     let components = world && stream
         ? readScene(await unzipEntry(world, zstd), await unzipEntry(stream, zstd), packed ? await unzipEntry(packed, zstd) : null)
         : null;
@@ -1104,7 +1237,26 @@ async function readDesign(bytes, zstd) {
             components = kept;
         }
         components.forEach((component) => { component.hidden = []; });
-        components[0].hidden = nameBodies(components, readBodyRecords(bulk));
+        const records = readBodyRecords(bulk);
+        components[0].hidden = nameBodies(components, records);
+        // The exact geometry draws hidden bodies, so it is read first when
+        // there are any. Otherwise it only tells measuring what each face
+        // is (a cylinder of this radius, ...), and the viewer asks for it
+        // once the design is on screen.
+        const root = components[0];
+        if (root.hidden.length) {
+            const breps = await readBreps(entries, zstd);
+            if (breps) {
+                drawHiddenBodies(root, records, breps);
+                describeFaces(root, records, breps);
+            }
+        } else {
+            exactFaces = async () => {
+                const breps = await readBreps(entries, zstd);
+                if (breps) describeFaces(root, records, breps);
+                return Boolean(breps);
+            };
+        }
         nameSketches(components, timeline);
     }
     const hiddenBodies = components ? components.flatMap((component) => component.hidden || []) : [];
@@ -1113,7 +1265,7 @@ async function readDesign(bytes, zstd) {
     if (components) {
         const appearances = {
             colours: new Map(), material: null, looks: new Map(), lookNames: new Map(), materialLook: null,
-            physical: new Set(), densities: new Set(),
+            physical: new Set(), densities: new Set(), classes: new Set(),
         };
         for (const [name, entry] of entries) {
             if (!name.endsWith('.protein')) continue;
@@ -1130,6 +1282,7 @@ async function readDesign(bytes, zstd) {
         // body has; a body's own material isn't read.
         if (appearances.physical.size === 1 && appearances.densities.size === 1) {
             material = { density: [...appearances.densities][0] / 1000 };
+            if (appearances.classes.size === 1) material.kind = [...appearances.classes][0].split('.').join(' \u203a ');
         }
     }
     // The picture Fusion saved of the design (its own render, as the Data
@@ -1138,7 +1291,7 @@ async function readDesign(bytes, zstd) {
     let pictureBytes = null;
     try { pictureBytes = picture ? await unzipEntry(picture, zstd) : null; } catch { /* a nicety too */ }
     return {
-        components, timeline, hiddenBodies, material, picture: pictureBytes,
+        components, timeline, hiddenBodies, material, picture: pictureBytes, exactFaces,
         rootName: bulk ? readRootName(bulk) : null,
         upAxis: bulk ? readUpAxis(bulk) : null,
     };
