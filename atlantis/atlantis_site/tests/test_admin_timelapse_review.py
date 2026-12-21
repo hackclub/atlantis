@@ -221,7 +221,7 @@ class TimelapseReviewQueueTests(BaseTestCase):
 
 		self.assertEqual([p.id for p in response.context["projects"]], [self.project.id])
 		self.assertEqual(
-			[lapse.id for lapse in response.context["projects"][0].lapses],
+			response.context["projects"][0].lapse_ids,
 			[first.id, second.id],
 		)
 
@@ -233,7 +233,7 @@ class TimelapseReviewQueueTests(BaseTestCase):
 		response = self.client.get(reverse("timelapse_review_dash") + "?filter=all")
 		self.assertEqual([p.id for p in response.context["projects"]], [self.project.id])
 		self.assertEqual(
-			[lapse.id for lapse in response.context["projects"][0].lapses], [pending.id]
+			response.context["projects"][0].lapse_ids, [pending.id]
 		)
 		# The one already signed off moves to the desk's decided table.
 		self.assertEqual(
@@ -456,7 +456,7 @@ class TimelapseDecisionTests(BaseTestCase):
 		response = self.client.get(reverse("timelapse_review_dash") + "?filter=all")
 		self.assertEqual([p.id for p in response.context["projects"]], [self.project.id])
 		self.assertEqual(
-			[lapse.id for lapse in response.context["projects"][0].lapses], [later.id]
+			response.context["projects"][0].lapse_ids, [later.id]
 		)
 
 	def test_notes_on_the_pass_are_optional(self):

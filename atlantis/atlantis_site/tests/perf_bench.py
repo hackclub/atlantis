@@ -178,7 +178,7 @@ class PageBenchmark(TestCase):
 			from collections import Counter
 			import re
 			shapes = Counter(re.sub(r"\d+", "N", q["sql"])[:160] for q in ctx.captured_queries)
-			for shape, k in shapes.most_common(8):
+			for shape, k in shapes.most_common(int(os.environ.get("BENCH_SHAPES", 8))):
 				print(f"   x{k:<4} {shape}")
 			for q in sorted(ctx.captured_queries, key=lambda q: -float(q["time"]))[:4]:
 				print(f"   {float(q['time']) * 1000:7.1f} ms  {q['sql'][:200]}")
@@ -224,6 +224,15 @@ class PageBenchmark(TestCase):
 			("admin fraud project", f"/root/fraud_review/{ship_t3.pk}"),
 			("admin timelapse dash", "/root/timelapse_review/"),
 			("admin timelapse project", f"/root/timelapse_review/{tl_project}"),
+			# A session started from a desk carries the desk's tab on every
+			# URL, and the timelapse desk always names one. These are the pages
+			# reviewers actually load while working a queue.
+			("admin review project (session)", f"/root/review/{ship_t1.pk}?filter=unclaimed"),
+			("admin ysws project (session)", f"/root/ysws_review/{ship_t2.pk}?filter=unclaimed"),
+			("admin fraud project (session)", f"/root/fraud_review/{ship_t3.pk}?filter=unclaimed"),
+			("admin timelapse project (session)", f"/root/timelapse_review/{tl_project}?filter=shipped"),
+			("admin review next", "/root/review/next"),
+			("admin timelapse next (session)", "/root/timelapse_review/next?filter=shipped"),
 			("admin review audit", "/root/review/audit/"),
 			("admin audit log", "/root/audit_log/"),
 			("admin fulfillment", "/root/fulfillment/"),

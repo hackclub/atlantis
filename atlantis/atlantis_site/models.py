@@ -1,13 +1,15 @@
+import functools
 import os
 from datetime import timedelta
 from decimal import Decimal
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.contrib.auth.models import User
 from django.conf import settings
-from django.urls import reverse
+from django.urls import get_script_prefix, reverse
+from django.utils.http import RFC3986_SUBDELIMS
 from django.utils import timezone
 
 
@@ -39,12 +41,24 @@ PAYOUT_MULTIPLIER_STEP = Decimal("0.1")
 PAYOUT_MULTIPLIER_DEFAULT = Decimal("1.0")
 
 
+@functools.lru_cache(maxsize=8)
+def _media_prefix(script_prefix):
+	"""Where serve_media lives under `script_prefix`, resolved once per prefix."""
+	marker = "x"
+	return reverse("serve_media", args=[marker])[:-len(marker)]
+
+
 def media_url(value):
+	"""serve_media's URL for a stored key, quoted the way reverse() quotes it.
+
+	Called for every image on a review desk, several times a row, and a full
+	reverse() each time was a real share of the desk's render.
+	"""
 	if not value:
 		return ""
 	if value.startswith(("http://", "https://")):
 		return value
-	return reverse("serve_media", args=[value])
+	return _media_prefix(get_script_prefix()) + quote(value, safe=RFC3986_SUBDELIMS + "/~:@")
 
 ALLOWED_EDITORS = [
 	"Fusion 360",

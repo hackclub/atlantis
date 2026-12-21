@@ -1490,7 +1490,10 @@
     background: var(--oc-surface-2);
 }
 
+/* Floated so it sits inside the box: a legend left in flow is drawn over
+   the fieldset's top border, splitting the heading across the edge. */
 .root-page .rv-checklist legend {
+    float: left;
     display: flex;
     align-items: baseline;
     gap: 7px;
@@ -1513,6 +1516,7 @@
 }
 
 .root-page .rv-checklist ul {
+    clear: both;
     margin: 6px 0 0;
     padding: 0;
     list-style: none;

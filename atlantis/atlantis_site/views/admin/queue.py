@@ -29,9 +29,10 @@ from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.paginator import Paginator
 from django.db.models import (
-    BooleanField, Case, Count, Exists, ExpressionWrapper, IntegerField, Min, OuterRef, Prefetch, Q, Subquery,
+    BooleanField, Case, Count, Exists, ExpressionWrapper, IntegerField, Min, OuterRef, Q, Subquery,
     Sum, Value, When,
 )
+from django.contrib.postgres.aggregates import ArrayAgg
 from django.db.models.functions import Coalesce
 from django.http import JsonResponse
 from django.shortcuts import redirect
@@ -47,7 +48,8 @@ from ...models import (
 )
 from ..helpers import (
     staff_member_required, approved_minutes_by_project, approved_minutes_for_journals, display_name, format_minutes,
-    payable_minutes_by_ship, timelapse_cleared_ships, tracked_minutes_for_journals,
+    approved_minutes_of_annotated, payable_minutes_by_ship, timelapse_cleared_ships,
+    tracked_minutes_for_journals,
 )
 
 # How long a claim survives without a heartbeat. Long enough to read a project
@@ -72,28 +74,44 @@ SHIP_STATUS_FOR = {
 }
 
 
-def project_lapse_prefetch():
-    """The unreviewed lapses of a project, oldest first, with their footage
-    counted and summed.
+def project_lapse_totals():
+    """What the timelapse desk shows of a project's unreviewed lapses, summed
+    in SQL on the project's own row: when the oldest arrived, how many there
+    are, their footage counted and timed, and the ships they hold out of T1.
 
-    The desk lists every queued project's lapses under it, so they load as one
-    extra query for the whole page rather than one per project. The footage is
-    counted in SQL rather than prefetched: the desk only shows totals, and
-    building a model for every recording in the queue was most of its load time.
+    The desk only ever shows these totals, and loading every waiting lapse as
+    a model to add them up was most of its load time. Every review page in a
+    session that started from the desk rebuilds the desk's table to place
+    itself in it, so that cost was paid on every page, not just the desk.
+
+    One annotate() call, so all five share the one join onto journals and
+    recordings: the lapse count is distinct because each lapse appears once
+    per recording, and the rest read either the recordings or a minimum,
+    which that repetition doesn't change.
     """
-    return Prefetch(
-        "journals",
-        queryset=(
-            Journal.objects
-            .filter(timelapse_review__isnull=True)
-            .annotate(
-                recording_count=Count("timelapses"),
-                tracked_seconds_total=Coalesce(Sum("timelapses__tracked_seconds"), 0),
-            )
-            .order_by("created_at", "id")
+    unreviewed = Q(journals__timelapse_review__isnull=True)
+    return {
+        "waiting_since": Min("journals__created_at", filter=unreviewed),
+        "lapse_count": Count("journals", filter=unreviewed, distinct=True),
+        "recording_count": Count("journals__timelapses", filter=unreviewed),
+        "tracked_seconds_total": Coalesce(
+            Sum("journals__timelapses__tracked_seconds", filter=unreviewed), 0,
         ),
-        to_attr="pending_lapses",
-    )
+        # Oldest first, once per recording: decorate_rows drops the repeats.
+        # DISTINCT can't be combined with ordering by another column.
+        "lapse_id_list": ArrayAgg(
+            "journals__id",
+            filter=unreviewed,
+            order_by=("journals__created_at", "journals__id"),
+            default=Value([]),
+        ),
+        "held_ship_ids": ArrayAgg(
+            "journals__ship_id",
+            filter=unreviewed & Q(journals__ship_id__isnull=False),
+            distinct=True,
+            default=Value([]),
+        ),
+    }
 
 
 def owner_in_debt(owner_path):
@@ -260,15 +278,11 @@ class Queue:
             return (
                 Project.objects
                 .filter(deleted=False)
-                .annotate(waiting_since=Min(
-                    "journals__created_at",
-                    filter=Q(journals__timelapse_review__isnull=True),
-                ))
+                .annotate(**project_lapse_totals())
                 .filter(waiting_since__isnull=False)
                 .annotate(in_debt=owner_in_debt("owner"))
                 .annotate(priority=queue_priority("waiting_since"))
                 .select_related("owner", "owner__hackclub_profile")
-                .prefetch_related(project_lapse_prefetch())
                 .order_by("priority", "waiting_since", "id")
             )
         base = Ship.objects.filter(status=SHIP_STATUS_FOR[self.key], project__deleted=False)
@@ -724,19 +738,12 @@ def decorate_rows(queue_key, items):
         row.age_display = age_display(waiting)
         row.age_bucket = age_bucket(waiting, queue.sla_days)
         if queue_key == "lookout":
-            # Counted by project_lapse_prefetch, not decorate_lapses: the desk
-            # never loads the recordings themselves.
-            row.lapses = row.pending_lapses
-            row.lapse_count = len(row.lapses)
-            row.recording_count = sum(lapse.recording_count for lapse in row.lapses)
-            row.tracked_seconds_total = sum(
-                lapse.tracked_seconds_total for lapse in row.lapses
-            )
+            # Counted by project_lapse_totals, not decorate_lapses: the desk
+            # never loads the lapses or recordings themselves.
+            row.lapse_ids = list(dict.fromkeys(row.lapse_id_list))
             row.tracked_label = format_minutes(row.tracked_seconds_total // 60)
             # The ships this project can't get into T1 until the queue clears it.
-            row.held_ships = sorted({
-                lapse.ship_id for lapse in row.lapses if lapse.ship_id
-            })
+            row.held_ships = sorted(row.held_ship_ids)
         else:
             row.approved_minutes = approved[row.project_id]
             row.time_spent_display = format_minutes(row.approved_minutes)
@@ -1690,9 +1697,11 @@ def owner_snapshot(user):
     profile in another tab.
     """
     profile = getattr(user, "hackclub_profile", None)
-    ships = Ship.objects.filter(project__owner=user)
-    finalized = ships.filter(status=Ship.ShipStatus.FINALIZED).count()
-    rejected = ships.filter(status=Ship.ShipStatus.REJECTED).count()
+    counts = Ship.objects.filter(project__owner=user).aggregate(
+        ships=Count("id"),
+        finalized=Count("id", filter=Q(status=Ship.ShipStatus.FINALIZED)),
+        rejected=Count("id", filter=Q(status=Ship.ShipStatus.REJECTED)),
+    )
     return {
         "user": user,
         "name": display_name(user),
@@ -1700,9 +1709,9 @@ def owner_snapshot(user):
         "avatar": profile.slack_pfp_url if profile else "",
         "pearls": profile.layers if profile else 0,
         "projects": user.projects.filter(deleted=False).count(),
-        "ships": ships.count(),
-        "finalized": finalized,
-        "rejected": rejected,
+        "ships": counts["ships"],
+        "finalized": counts["finalized"],
+        "rejected": counts["rejected"],
         "verified": bool(profile and profile.is_ysws_eligible),
     }
 
@@ -1797,25 +1806,35 @@ def review_heartbeat(request, queue_key, item_id):
     )
 
 
-def ship_snapshot(ship):
+def ship_snapshot(ship, journals=None):
     """The shape of the work behind a ship, counted once for the header strip.
 
     Everything a reviewer would otherwise scroll the journal list to count:
     how many entries there are, how many belong to *this* ship rather than an
     earlier one, how much Lookout footage backs them, and how much of the
     tracked time survived timelapse review.
+
+    `journals` is every journal of the project from annotate_recordings, which
+    the review pages already have: counted off them, the strip costs one
+    query instead of six.
     """
-    journals = list(ship.project.journals.all())
+    if journals is None:
+        journals = list(ship.project.journals.all())
+        tracked = tracked_minutes_for_journals(journals)
+        approved = approved_minutes_for_journals(journals)
+        recordings = Timelapse.objects.filter(journal__in=journals).count()
+    else:
+        tracked = sum(journal.review_tracked_seconds for journal in journals) // 60
+        approved = approved_minutes_of_annotated(journals)
+        recordings = sum(len(journal.timelapses.all()) for journal in journals)
     ship_journals = [journal for journal in journals if journal.ship_id == ship.id]
     ship_ids = list(ship.project.ships.order_by("created_at", "id").values_list("id", flat=True))
-    tracked = tracked_minutes_for_journals(journals)
-    approved = approved_minutes_for_journals(journals)
     return {
         "journals": len(journals),
         "ship_journals": len(ship_journals),
         # Both sources count: a Lapse timelapse and a Lookout session are the
         # same evidence for the same hours.
-        "recordings": Timelapse.objects.filter(journal__in=journals).count(),
+        "recordings": recordings,
         "tracked": tracked,
         "tracked_display": format_minutes(tracked),
         "approved": approved,
@@ -1949,6 +1968,7 @@ def annotate_recordings(journals):
             tracked += session.tracked_seconds or 0
             removed += session.review_removed_seconds
 
+        journal.review_tracked_seconds = tracked
         journal.review_tracked_display = format_minutes(tracked // 60)
         journal.review_removed_seconds = removed
         journal.review_approved_minutes = max(tracked - removed, 0) // 60

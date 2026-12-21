@@ -305,6 +305,26 @@ def airtable_screenshot_choice(request):
             return None, None, "", "The Airtable screenshot link has to be a reachable image URL."
     return None, None, url, None
 
+def latest_review(reviews):
+    """The newest of a ship's reviews at one tier, or None.
+
+    Read off `.all()` so a desk that prefetched every row's reviews (see
+    ROLLBACK_PREFETCH) checks all of them without a query each; a single
+    review being rolled back costs the one query it always did.
+    """
+    return max(reviews.all(), key=lambda review: (review.reviewed_at, review.id), default=None)
+
+
+def reviewed_since(reviews, moment):
+    return any(review.reviewed_at >= moment for review in reviews.all())
+
+
+# What the rollback and undo checks read, loaded once for a whole desk page.
+ROLLBACK_PREFETCH = (
+    "ship__t1_reviews", "ship__t2_reviews", "ship__t3_reviews", "ship__project__ships",
+)
+
+
 def t1_rollback_block(t1):
     """Why this T1 review can't be rolled back, or None when it can.
 
@@ -324,18 +344,16 @@ def t1_rollback_block(t1):
     if ship.status != expected:
         return f"the ship is now {ship.get_status_display().lower()}"
 
-    latest = ship.t1_reviews.order_by("-reviewed_at", "-id").first()
-    if latest.id != t1.id:
+    if latest_review(ship.t1_reviews).id != t1.id:
         return "a later T1 review has replaced it"
 
-    later_tier = (
-        ship.t2_reviews.filter(reviewed_at__gte=t1.reviewed_at).exists()
-        or ship.t3_reviews.filter(reviewed_at__gte=t1.reviewed_at).exists()
-    )
-    if later_tier:
+    if (
+        reviewed_since(ship.t2_reviews, t1.reviewed_at)
+        or reviewed_since(ship.t3_reviews, t1.reviewed_at)
+    ):
         return "a later tier has reviewed the ship since"
 
-    if t1.verdict == "rejected" and ship.project.ships.filter(id__gt=ship.id).exists():
+    if t1.verdict == "rejected" and any(other.id > ship.id for other in ship.project.ships.all()):
         return "the project has been reshipped since"
 
     return None
@@ -376,7 +394,7 @@ def review_dash(request):
 
     # Only worked out for someone who can act on it: it is a few queries a row.
     if can_roll_back(request.user):
-        reviews = T1.objects.select_related("ship", "ship__project").in_bulk(
+        reviews = T1.objects.select_related("ship", "ship__project").prefetch_related(*ROLLBACK_PREFETCH).in_bulk(
             [row["id"] for row in context["all_reviews"]]
         )
         for row in context["all_reviews"]:
@@ -401,7 +419,10 @@ def review_next(request):
 @staff_member_required
 @check_perms(T1_VIEW_PERMS)
 def review_project(request, ship_id):
-    ship = get_object_or_404(Ship, id=ship_id)
+    ship = get_object_or_404(
+        Ship.objects.select_related("project", "project__owner", "project__owner__hackclub_profile"),
+        id=ship_id,
+    )
     if is_own_item("t1", ship, request.user):
         return refuse_own_item(request, "t1")
     if not ship.timelapse_cleared:
@@ -413,7 +434,7 @@ def review_project(request, ship_id):
     hasMake = bool(printables and printables["makes"])
 
     owner = owner_snapshot(ship.project.owner)
-    subject = ship_snapshot(ship)
+    subject = ship_snapshot(ship, journals)
     return render(request, "root/review_project.html", {
         "ship": ship,
         "journals": journals,
@@ -422,7 +443,8 @@ def review_project(request, ship_id):
         "hasMake": hasMake,
         "printables": printables,
         "owner": owner,
-        "logged_time": approved_minutes_for_journals(ship.project.journals.all()),
+        # The same figure the header strip shows, already summed there.
+        "logged_time": subject["approved"],
         "subject": subject,
         "siblings": sibling_reviews(ship),
         "journal_stats": journal_stats(journals),
@@ -654,15 +676,13 @@ def t2_rollback_block(t2):
     if ship.status != expected:
         return f"the ship is now {ship.get_status_display().lower()}"
 
-    latest = ship.t2_reviews.order_by("-reviewed_at", "-id").first()
-    if latest.id != t2.id:
+    if latest_review(ship.t2_reviews).id != t2.id:
         return "a later T2 review has replaced it"
 
-    reviewed_since = (
-        ship.t1_reviews.filter(reviewed_at__gte=t2.reviewed_at).exists()
-        or ship.t3_reviews.filter(reviewed_at__gte=t2.reviewed_at).exists()
-    )
-    if reviewed_since:
+    if (
+        reviewed_since(ship.t1_reviews, t2.reviewed_at)
+        or reviewed_since(ship.t3_reviews, t2.reviewed_at)
+    ):
         return "the ship has been reviewed again since"
 
     # Leaving the T1 queue is refused while a lapse waits on timelapse review
@@ -681,7 +701,7 @@ def ysws_review_dash(request):
     context.update(filters, pending_count=len(ships))
 
     if can_roll_back(request.user):
-        reviews = T2.objects.select_related("ship", "ship__project").in_bulk(
+        reviews = T2.objects.select_related("ship", "ship__project").prefetch_related(*ROLLBACK_PREFETCH).in_bulk(
             [row["id"] for row in context["all_reviews"]]
         )
         for row in context["all_reviews"]:
@@ -712,7 +732,10 @@ def ysws_review_next(request):
 @staff_member_required
 @check_perms(T2_VIEW_PERMS)
 def ysws_review_project(request, ship_id):
-    ship = get_object_or_404(Ship, id=ship_id)
+    ship = get_object_or_404(
+        Ship.objects.select_related("project", "project__owner", "project__owner__hackclub_profile"),
+        id=ship_id,
+    )
     if is_own_item("t2", ship, request.user):
         return refuse_own_item(request, "t2")
     journals = annotate_recordings(ship.project.journals.order_by('-id'))
@@ -723,7 +746,7 @@ def ysws_review_project(request, ship_id):
     logged_time = payable_minutes_for_ship(ship)
     base_layers, payout_lines, _drawn = ship_payout(ship, logged_time)
     owner = owner_snapshot(ship.project.owner)
-    subject = ship_snapshot(ship)
+    subject = ship_snapshot(ship, journals)
     return render(request, "root/ysws_review_project.html", {
         "ship": ship,
         "journals": journals,
@@ -958,14 +981,22 @@ def fraud_review_dash(request):
     # reason; returns to T1/T2 are left as they are.
     can_undo = can_undo_t3(request.user)
     if can_undo:
-        reviews = T3.objects.select_related("ship", "ship__project").in_bulk(
-            [row["id"] for row in context["all_reviews"]]
-        )
+        reviews = T3.objects.select_related("ship", "ship__project").prefetch_related(
+            "ship__t3_reviews",
+        ).in_bulk([row["id"] for row in context["all_reviews"]])
+        # Each approval's audit entry, newest first, in one query for the page.
+        audits = {}
+        for audit in (
+            AuditLog.objects
+            .filter(action="t3_decision", metadata__t3_id__in=list(reviews))
+            .order_by("-created_at")
+        ):
+            audits.setdefault(audit.metadata.get("t3_id"), audit)
         for row in context["all_reviews"]:
             t3 = reviews.get(row["id"])
             if t3 is None or t3.decision != T3.Decision.APPROVE:
                 continue
-            row["rollback_block"] = t3_undo_block(t3)
+            row["rollback_block"] = t3_undo_block(t3, audits.get(t3.id))
             row["rollback_url"] = reverse("t3_undo", args=[t3.id])
             row["rollback_label"] = (
                 f"the finalization of {row['project']} by {row['reviewer']} "
@@ -997,7 +1028,10 @@ def fraud_review_next(request):
 @staff_member_required
 @check_perms(["atlantis_site.organizer", "atlantis_site.t3_review"])
 def fraud_review_project(request, ship_id):
-    ship = get_object_or_404(Ship, id=ship_id)
+    ship = get_object_or_404(
+        Ship.objects.select_related("project", "project__owner", "project__owner__hackclub_profile"),
+        id=ship_id,
+    )
     journals = annotate_recordings(ship.project.journals.order_by('-id'))
     timeline = build_journal_timeline(journals, ship.project.ships.all())
     logged_time = payable_minutes_for_ship(ship)
@@ -1012,7 +1046,7 @@ def fraud_review_project(request, ship_id):
     )
 
     owner = owner_snapshot(ship.project.owner)
-    subject = ship_snapshot(ship)
+    subject = ship_snapshot(ship, journals)
     return render(request, "root/fraud_review_project.html", {
         "ship": ship,
         "journals": journals,
@@ -1304,7 +1338,10 @@ def t3_finalization_audit(t3):
     )
 
 
-def t3_undo_block(t3, audit=None):
+_LOOK_UP = object()
+
+
+def t3_undo_block(t3, audit=_LOOK_UP):
     """Why this T3 approval can't be undone, or None when it can.
 
     Undoing puts the ship back in the T3 queue as though it had never been
@@ -1316,12 +1353,13 @@ def t3_undo_block(t3, audit=None):
     ship = t3.ship
     if ship.status != Ship.ShipStatus.FINALIZED:
         return f"the ship is now {ship.get_status_display().lower()}"
-    latest = ship.t3_reviews.order_by("-reviewed_at", "-id").first()
-    if latest.id != t3.id:
+    if latest_review(ship.t3_reviews).id != t3.id:
         return "a later T3 review has replaced it"
     if t3.payout_layers is None:
         return "it was paid before payouts were recorded"
-    audit = audit or t3_finalization_audit(t3)
+    # A desk passes what it found for the whole page, None included.
+    if audit is _LOOK_UP:
+        audit = t3_finalization_audit(t3)
     if audit is None or "payout_breakdown" not in audit.metadata:
         return "its payout breakdown wasn't recorded"
     return None
@@ -1450,7 +1488,10 @@ def t3_undo(request, t3_id):
 @check_perms(COMMENT_PERMS)
 @rate_limit("internal_comment", 2)
 def add_internal_comment(request, ship_id):
-    ship = get_object_or_404(Ship, id=ship_id)
+    ship = get_object_or_404(
+        Ship.objects.select_related("project", "project__owner", "project__owner__hackclub_profile"),
+        id=ship_id,
+    )
     text = request.POST.get("text", "").strip()
 
     if not text:
