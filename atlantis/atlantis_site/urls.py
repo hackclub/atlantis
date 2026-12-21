@@ -102,6 +102,7 @@ urlpatterns = [
     path("root/onshape/<int:project_id>/", onshape_document, name="onshape_document"),
     path("root/onshape/<int:project_id>/<str:element_id>/", onshape_tab, name="onshape_tab"),
     path("root/onshape/<int:project_id>/<str:element_id>/features/", onshape_features, name="onshape_features"),
+    path("root/onshape/<int:project_id>/<str:element_id>/rollback/<int:index>/", onshape_rollback, name="onshape_rollback"),
     path("root/users", users, name="users"),
     path("root/users/edit/<int:user_id>", edit_user, name="edit_user"),
     path("root/users/ban/<int:user_id>", set_user_ban, name="set_user_ban"),

@@ -74,7 +74,8 @@ export function mesher(base) {
                 worker.postMessage({ id, bytes: copy, format }, [copy]);
             });
         },
-        stop() { worker.terminate(); },
+        // Jobs still waiting fail, so nothing waits on them forever.
+        stop() { worker.terminate(); fail(new Error('the shape reader was stopped')); },
     };
 }
 
@@ -96,11 +97,40 @@ export function init(card, extra = {}) {
         ...FREECAD,
         async read(buffer, status) {
             worker = mesher(card.dataset.occtBase);
+            let design;
             try {
-                return await readFreeCADFile(buffer, (bytes) => worker.mesh(bytes), { status, sibling: extra.sibling || null });
+                design = await readFreeCADFile(buffer, (bytes) => worker.mesh(bytes), { status, sibling: extra.sibling || null });
             } finally {
                 worker.stop();
             }
+            // Rolling the timeline back meshes the features' own shapes, in
+            // a mesher started when it's first needed and stopped once it has
+            // been idle a while.
+            if (design.rollbackWith) {
+                let rolling = null;
+                let idle = null;
+                let busy = 0;
+                const meshWith = (bytes) => {
+                    clearTimeout(idle);
+                    rolling ||= mesher(card.dataset.occtBase);
+                    busy++;
+                    const job = rolling.mesh(bytes);
+                    const done = () => {
+                        busy--;
+                        if (busy) return;
+                        clearTimeout(idle);
+                        idle = setTimeout(() => { rolling?.stop(); rolling = null; }, 60000);
+                    };
+                    job.then(done, done);
+                    return job;
+                };
+                design.dispose = () => { clearTimeout(idle); rolling?.stop(); rolling = null; };
+                design.rollback = (count) => design.rollbackWith(count, meshWith);
+                // Fusion's marker rebuilds the model as it is dragged; the
+                // shapes FreeCAD saved can be drawn as quickly.
+                design.rollbackLive = true;
+            }
+            return design;
         },
         ...extra,
     });

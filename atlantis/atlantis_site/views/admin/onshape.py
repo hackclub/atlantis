@@ -155,7 +155,8 @@ def onshape_document(request, project_id):
 		"start": ref["eid"] if any(tab["id"] == ref["eid"] for tab in tabs) else (tabs[0]["id"] if tabs else ""),
 		"tabs": [
 			{**tab, "url": reverse("onshape_tab", args=[project_id, tab["id"]]), "link": onshape.document_url(ref, tab["id"]),
-				**({"featuresUrl": reverse("onshape_features", args=[project_id, tab["id"]])} if tab["type"] == onshape.PART_STUDIO else {})}
+				**({"featuresUrl": reverse("onshape_features", args=[project_id, tab["id"]]),
+					"rollbackUrl": reverse("onshape_rollback", args=[project_id, tab["id"], 0])} if tab["type"] == onshape.PART_STUDIO else {})}
 			for tab in tabs
 		],
 		"otherTabs": len(document["tabs"]) - len(tabs),
@@ -201,4 +202,18 @@ def onshape_features(request, project_id, element_id):
 		if tab["type"] != onshape.PART_STUDIO:
 			raise onshape.OnshapeError("missing", "Only a Part Studio has a feature list")
 		return onshape.part_studio_history(caller, ref, tab)
+	return _tab_request(request, project_id, element_id, read)
+
+
+@require_GET
+@staff_member_required
+@check_perms(T1_VIEW_PERMS)
+@gzip_page
+def onshape_rollback(request, project_id, element_id, index):
+	"""A Part Studio's parts with its rollback bar after its first `index`
+	features, asked for when a reviewer drags the timeline back."""
+	def read(caller, ref, tab, tabs):
+		if tab["type"] != onshape.PART_STUDIO:
+			raise onshape.OnshapeError("missing", "Only a Part Studio can be rolled back")
+		return onshape.part_studio_rollback(caller, ref, tab, index)
 	return _tab_request(request, project_id, element_id, read)

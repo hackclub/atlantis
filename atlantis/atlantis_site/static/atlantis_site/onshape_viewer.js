@@ -361,6 +361,26 @@ export function init(card) {
             },
             async read(data, update) {
                 const design = await designOf(data, update);
+                // Dragging the timeline back asks Onshape for the parts as
+                // its rollback bar would show them there; an assembly's mates
+                // don't roll back.
+                if (tab.type === 'PARTSTUDIO' && tab.rollbackUrl) {
+                    const states = new Map();
+                    design.rollback = (count) => {
+                        if (!states.has(count)) {
+                            const job = getJson(tab.rollbackUrl.replace(/\/0\/$/, `/${count}/`)).then((answer) => ({
+                                bodies: answer.bodies.map((part) => ({ component: 0, body: bodyOf(part, partShape(part), part.name || 'Part') })),
+                                replaces: () => true,
+                            }));
+                            // A failed read is asked again next time.
+                            job.catch(() => states.delete(count));
+                            states.set(count, job);
+                        }
+                        return states.get(count);
+                    };
+                } else {
+                    design.noRollback = true;
+                }
                 // Said once the parts are placed, so their progress lines
                 // don't write over it.
                 if (data.pending) {

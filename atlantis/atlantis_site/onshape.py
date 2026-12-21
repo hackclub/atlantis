@@ -788,6 +788,41 @@ def part_studio(caller, ref, tab):
 	return {"kind": PART_STUDIO, "bodies": bodies, "features": None}
 
 
+# The furthest back a Part Studio can be rolled: a feature list longer than
+# this is rolled only within its first features.
+ROLLBACK_LIMIT = 2000
+
+
+def part_studio_rollback(caller, ref, tab, index):
+	"""A Part Studio's parts as they were with the rollback bar after its
+	first `index` features, as Onshape's own rollback bar shows them: one
+	call, the first time anyone rolls to that place at this version; none
+	after. Names, materials and hidden parts come from the parts as they are
+	now, where the part is the same."""
+	index = max(0, min(int(index), ROLLBACK_LIMIT))
+	version = tab["microversion"] or ref["wvmid"]
+	key = f"onshape:rollback:{ref['did']}:{tab['id']}:{version}:{index}"
+	cached = _remembered(key)
+	if cached is not None:
+		return {"bodies": cached["bodies"], "index": index}
+	path, params = _mesh_requests(ref["did"], ref["wvm"], ref["wvmid"], tab["id"])[0]
+	faces = caller.many([(path, {**params, "rollbackBarIndex": str(index)})])[0]
+	if isinstance(faces, OnshapeError):
+		_remember_failure(key, faces)
+		raise faces
+	bodies = _bodies_from_faces(faces)
+	now = cache.get(_mesh_key(ref["did"], tab["id"], "", version)) or {}
+	known = {body.get("id"): body for body in now.get("bodies") or [] if isinstance(body, dict)}
+	for body in bodies:
+		same = known.get(body["id"])
+		if same:
+			for field in ("name", "hidden", "material", "density", "color", "opacity"):
+				if field in same:
+					body[field] = same[field]
+	_remember(key, {"bodies": bodies})
+	return {"bodies": bodies, "index": index}
+
+
 def part_studio_features(caller, ref, tab):
 	"""A Part Studio's feature list (see part_studio_history)."""
 	return part_studio_history(caller, ref, tab)["features"]
