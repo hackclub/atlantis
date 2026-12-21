@@ -48,7 +48,8 @@ from ...models import (
 )
 from ..helpers import (
     staff_member_required, approved_minutes_by_project, approved_minutes_for_journals, display_name, format_minutes,
-    payable_minutes_by_ship, timelapse_cleared_ships, tracked_minutes_for_journals,
+    approved_minutes_of_annotated, payable_minutes_by_ship, timelapse_cleared_ships,
+    tracked_minutes_for_journals,
 )
 
 # How long a claim survives without a heartbeat. Long enough to read a project
@@ -1696,9 +1697,11 @@ def owner_snapshot(user):
     profile in another tab.
     """
     profile = getattr(user, "hackclub_profile", None)
-    ships = Ship.objects.filter(project__owner=user)
-    finalized = ships.filter(status=Ship.ShipStatus.FINALIZED).count()
-    rejected = ships.filter(status=Ship.ShipStatus.REJECTED).count()
+    counts = Ship.objects.filter(project__owner=user).aggregate(
+        ships=Count("id"),
+        finalized=Count("id", filter=Q(status=Ship.ShipStatus.FINALIZED)),
+        rejected=Count("id", filter=Q(status=Ship.ShipStatus.REJECTED)),
+    )
     return {
         "user": user,
         "name": display_name(user),
@@ -1706,9 +1709,9 @@ def owner_snapshot(user):
         "avatar": profile.slack_pfp_url if profile else "",
         "pearls": profile.layers if profile else 0,
         "projects": user.projects.filter(deleted=False).count(),
-        "ships": ships.count(),
-        "finalized": finalized,
-        "rejected": rejected,
+        "ships": counts["ships"],
+        "finalized": counts["finalized"],
+        "rejected": counts["rejected"],
         "verified": bool(profile and profile.is_ysws_eligible),
     }
 
@@ -1803,25 +1806,35 @@ def review_heartbeat(request, queue_key, item_id):
     )
 
 
-def ship_snapshot(ship):
+def ship_snapshot(ship, journals=None):
     """The shape of the work behind a ship, counted once for the header strip.
 
     Everything a reviewer would otherwise scroll the journal list to count:
     how many entries there are, how many belong to *this* ship rather than an
     earlier one, how much Lookout footage backs them, and how much of the
     tracked time survived timelapse review.
+
+    `journals` is every journal of the project from annotate_recordings, which
+    the review pages already have: counted off them, the strip costs one
+    query instead of six.
     """
-    journals = list(ship.project.journals.all())
+    if journals is None:
+        journals = list(ship.project.journals.all())
+        tracked = tracked_minutes_for_journals(journals)
+        approved = approved_minutes_for_journals(journals)
+        recordings = Timelapse.objects.filter(journal__in=journals).count()
+    else:
+        tracked = sum(journal.review_tracked_seconds for journal in journals) // 60
+        approved = approved_minutes_of_annotated(journals)
+        recordings = sum(len(journal.timelapses.all()) for journal in journals)
     ship_journals = [journal for journal in journals if journal.ship_id == ship.id]
     ship_ids = list(ship.project.ships.order_by("created_at", "id").values_list("id", flat=True))
-    tracked = tracked_minutes_for_journals(journals)
-    approved = approved_minutes_for_journals(journals)
     return {
         "journals": len(journals),
         "ship_journals": len(ship_journals),
         # Both sources count: a Lapse timelapse and a Lookout session are the
         # same evidence for the same hours.
-        "recordings": Timelapse.objects.filter(journal__in=journals).count(),
+        "recordings": recordings,
         "tracked": tracked,
         "tracked_display": format_minutes(tracked),
         "approved": approved,
@@ -1955,6 +1968,7 @@ def annotate_recordings(journals):
             tracked += session.tracked_seconds or 0
             removed += session.review_removed_seconds
 
+        journal.review_tracked_seconds = tracked
         journal.review_tracked_display = format_minutes(tracked // 60)
         journal.review_removed_seconds = removed
         journal.review_approved_minutes = max(tracked - removed, 0) // 60

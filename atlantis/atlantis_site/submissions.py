@@ -155,7 +155,9 @@ def build_timelapse_audit(ship):
 	blocks = []
 	for journal in journals:
 		sessions = list(journal.timelapses.all())
-		lines = [f'"{journal.title}": {journal.tracked_display} tracked']
+		# Off the prefetched recordings: journal.tracked_display asks again.
+		journal_minutes = sum(session.tracked_seconds or 0 for session in sessions) // 60
+		lines = [f'"{journal.title}": {_display_hours(journal_minutes)} tracked']
 		review = journal.timelapse_review_or_none
 		if review and review.internal_notes:
 			lines.append(f"  reviewer's notes: {review.internal_notes}")

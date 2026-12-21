@@ -419,7 +419,10 @@ def review_next(request):
 @staff_member_required
 @check_perms(T1_VIEW_PERMS)
 def review_project(request, ship_id):
-    ship = get_object_or_404(Ship, id=ship_id)
+    ship = get_object_or_404(
+        Ship.objects.select_related("project", "project__owner", "project__owner__hackclub_profile"),
+        id=ship_id,
+    )
     if is_own_item("t1", ship, request.user):
         return refuse_own_item(request, "t1")
     if not ship.timelapse_cleared:
@@ -431,7 +434,7 @@ def review_project(request, ship_id):
     hasMake = bool(printables and printables["makes"])
 
     owner = owner_snapshot(ship.project.owner)
-    subject = ship_snapshot(ship)
+    subject = ship_snapshot(ship, journals)
     return render(request, "root/review_project.html", {
         "ship": ship,
         "journals": journals,
@@ -440,7 +443,8 @@ def review_project(request, ship_id):
         "hasMake": hasMake,
         "printables": printables,
         "owner": owner,
-        "logged_time": approved_minutes_for_journals(ship.project.journals.all()),
+        # The same figure the header strip shows, already summed there.
+        "logged_time": subject["approved"],
         "subject": subject,
         "siblings": sibling_reviews(ship),
         "journal_stats": journal_stats(journals),
@@ -728,7 +732,10 @@ def ysws_review_next(request):
 @staff_member_required
 @check_perms(T2_VIEW_PERMS)
 def ysws_review_project(request, ship_id):
-    ship = get_object_or_404(Ship, id=ship_id)
+    ship = get_object_or_404(
+        Ship.objects.select_related("project", "project__owner", "project__owner__hackclub_profile"),
+        id=ship_id,
+    )
     if is_own_item("t2", ship, request.user):
         return refuse_own_item(request, "t2")
     journals = annotate_recordings(ship.project.journals.order_by('-id'))
@@ -739,7 +746,7 @@ def ysws_review_project(request, ship_id):
     logged_time = payable_minutes_for_ship(ship)
     base_layers, payout_lines, _drawn = ship_payout(ship, logged_time)
     owner = owner_snapshot(ship.project.owner)
-    subject = ship_snapshot(ship)
+    subject = ship_snapshot(ship, journals)
     return render(request, "root/ysws_review_project.html", {
         "ship": ship,
         "journals": journals,
@@ -1021,7 +1028,10 @@ def fraud_review_next(request):
 @staff_member_required
 @check_perms(["atlantis_site.organizer", "atlantis_site.t3_review"])
 def fraud_review_project(request, ship_id):
-    ship = get_object_or_404(Ship, id=ship_id)
+    ship = get_object_or_404(
+        Ship.objects.select_related("project", "project__owner", "project__owner__hackclub_profile"),
+        id=ship_id,
+    )
     journals = annotate_recordings(ship.project.journals.order_by('-id'))
     timeline = build_journal_timeline(journals, ship.project.ships.all())
     logged_time = payable_minutes_for_ship(ship)
@@ -1036,7 +1046,7 @@ def fraud_review_project(request, ship_id):
     )
 
     owner = owner_snapshot(ship.project.owner)
-    subject = ship_snapshot(ship)
+    subject = ship_snapshot(ship, journals)
     return render(request, "root/fraud_review_project.html", {
         "ship": ship,
         "journals": journals,
@@ -1478,7 +1488,10 @@ def t3_undo(request, t3_id):
 @check_perms(COMMENT_PERMS)
 @rate_limit("internal_comment", 2)
 def add_internal_comment(request, ship_id):
-    ship = get_object_or_404(Ship, id=ship_id)
+    ship = get_object_or_404(
+        Ship.objects.select_related("project", "project__owner", "project__owner__hackclub_profile"),
+        id=ship_id,
+    )
     text = request.POST.get("text", "").strip()
 
     if not text:

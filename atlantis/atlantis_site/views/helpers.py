@@ -132,6 +132,14 @@ def approved_seconds_for_journals(journals):
 def approved_minutes_for_journals(journals):
     return approved_seconds_for_journals(journals) // 60
 
+def approved_minutes_of_annotated(journals):
+    """approved_minutes_for_journals for journals from annotate_recordings,
+    read off what it already summed rather than asked again. The same sum:
+    everything tracked less everything cut, floored once at the end."""
+    tracked = sum(journal.review_tracked_seconds for journal in journals)
+    removed = sum(journal.review_removed_seconds for journal in journals)
+    return max(tracked - removed, 0) // 60
+
 def approved_minutes_by_project(project_ids):
     """{project id: approved minutes over all its journals}, in two queries.
 
@@ -569,8 +577,20 @@ def build_journal_timeline(journals, ships):
             "journal": journal,
             "sort_key": journal.created_at,
         })
+    journals = list(journals)
+    # A review page hands over every journal of the project, annotated, so
+    # each ship's total is a sum over the ones it owns rather than two
+    # queries a ship. Anything else is asked of the database as before.
+    by_ship = None
+    if journals and all(hasattr(journal, "review_tracked_seconds") for journal in journals):
+        by_ship = {}
+        for journal in journals:
+            by_ship.setdefault(journal.ship_id, []).append(journal)
     for ship in ships:
-        total_time = approved_minutes_for_journals(ship.journals.all())
+        if by_ship is None:
+            total_time = approved_minutes_for_journals(ship.journals.all())
+        else:
+            total_time = approved_minutes_of_annotated(by_ship.get(ship.id, []))
         events.append({
             "type": "ship",
             "ship": ship,

@@ -178,7 +178,7 @@ class PageBenchmark(TestCase):
 			from collections import Counter
 			import re
 			shapes = Counter(re.sub(r"\d+", "N", q["sql"])[:160] for q in ctx.captured_queries)
-			for shape, k in shapes.most_common(8):
+			for shape, k in shapes.most_common(int(os.environ.get("BENCH_SHAPES", 8))):
 				print(f"   x{k:<4} {shape}")
 			for q in sorted(ctx.captured_queries, key=lambda q: -float(q["time"]))[:4]:
 				print(f"   {float(q['time']) * 1000:7.1f} ms  {q['sql'][:200]}")
