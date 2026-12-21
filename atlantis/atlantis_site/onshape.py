@@ -188,9 +188,10 @@ def refresh(refresh_token):
 	return _token_request({"grant_type": "refresh_token", "refresh_token": refresh_token})
 
 
-# An API key pair from Onshape's developer portal: letters and digits, the
-# access key about 24 characters and the secret about 48.
-_KEY = re.compile(r"[A-Za-z0-9]{16,100}")
+# An API key pair from Onshape's developer portal, often with a prefix such
+# as "on_". This only turns away what plainly isn't a key (spaces, slashes,
+# a line of text); the call to Onshape decides whether it works.
+_KEY = re.compile(r"[A-Za-z0-9_-]{8,200}")
 
 
 def clean_keys(access_key, secret_key):
