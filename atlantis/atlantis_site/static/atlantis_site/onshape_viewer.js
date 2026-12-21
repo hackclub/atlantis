@@ -1,4 +1,5 @@
 import { init as fusionViewer } from './fusion_viewer.js';
+import { meshPart } from './onshape_brep.js';
 
 // The Onshape card on the review pages (root/_rv_onshape.html). An Onshape
 // link has no file to fetch, so this asks the site, which reads the document
@@ -183,7 +184,7 @@ function partShape(part) {
             for (let v = from; v < to; v += 3) colors.set(rgb || part.color || [0.63, 0.63, 0.63], v);
         });
     }
-    return { triangles, normals, faceStarts, colors, ...edgesOf(triangles, faceStarts) };
+    return { triangles, normals, faceStarts, faceIds: part.faceIds || null, colors, ...edgesOf(triangles, faceStarts) };
 }
 
 // Points (x, y, z, x, y, z, ...) moved by Onshape's row-major 4x4 (metres),
@@ -366,18 +367,34 @@ export function init(card) {
                 // don't roll back.
                 if (tab.type === 'PARTSTUDIO' && tab.rollbackUrl) {
                     const states = new Map();
+                    // The finished parts' meshes, by part, for faces whose
+                    // surface Onshape names only by kind.
+                    const finished = new Map(data.bodies.map((part) => [part.id, partShape(part)]));
                     design.rollback = (count) => {
                         if (!states.has(count)) {
-                            const job = getJson(tab.rollbackUrl.replace(/\/0\/$/, `/${count}/`)).then((answer) => ({
-                                bodies: answer.bodies.map((part) => ({ component: 0, body: bodyOf(part, partShape(part), part.name || 'Part') })),
-                                replaces: () => true,
-                            }));
+                            const job = getJson(tab.rollbackUrl.replace(/\/0\/$/, `/${count}/`)).then((answer) => {
+                                let approximate = 0;
+                                const bodies = answer.bodies.map((part) => {
+                                    const mesh = meshPart(part.brep || {}, finished.get(part.id));
+                                    approximate += mesh.approximate;
+                                    const shape = { ...mesh, colors: null, ...edgesOf(mesh.triangles, mesh.faceStarts) };
+                                    return { component: 0, body: bodyOf(part, shape, part.name || 'Part') };
+                                });
+                                return {
+                                    bodies,
+                                    replaces: () => true,
+                                    note: approximate ? `${approximate} curved face${approximate === 1 ? '' : 's'} drawn from ${approximate === 1 ? 'its' : 'their'} edges only.` : null,
+                                };
+                            });
                             // A failed read is asked again next time.
                             job.catch(() => states.delete(count));
                             states.set(count, job);
                         }
                         return states.get(count);
                     };
+                    // As FreeCAD's: the model follows the marker as it is
+                    // dragged, each place asked for once it rests there.
+                    design.rollbackLive = true;
                 } else {
                     design.noRollback = true;
                 }

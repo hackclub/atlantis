@@ -17,7 +17,7 @@
 const utf16 = new TextDecoder('utf-16le');
 const utf8 = new TextDecoder();
 
-import { readBrepBodies } from './fusion_brep.js';
+import { readBrepBodies, readBrepHistory } from './fusion_brep.js';
 
 // ---------- zip ----------
 
@@ -1250,6 +1250,32 @@ function describeFaces(component, records, breps) {
     }
 }
 
+// The design's bodies at each step, from the modelling kernel's own undo
+// history kept with the B-rep: a function of a timeline feature's state
+// number giving that step's bodies, named and coloured as the finished
+// model's are, or null for a file without the history.
+async function readHistoryOf(entries, zstd, component, records) {
+    const entry = [...entries.entries()].find(([name]) => /Breps\.BlobParts\/[^/]+\.smbh$/.test(name))?.[1];
+    if (!entry || entry.size > 24 * 1048576) return null;
+    const at = readBrepHistory(await unzipEntry(entry, zstd));
+    if (!at) return null;
+    const byName = new Map(component.bodies.map((body) => [body.name, body]));
+    const stateAt = (number) => at(number).flatMap((brep) => {
+        if (!brep || !brep.triangles.length) return [];
+        const record = brep.finished >= 0 ? records[brep.finished] : null;
+        const name = record ? `Body${record.number}` : 'Body';
+        const finished = byName.get(name);
+        return [{
+            name, triangles: brep.triangles, normals: brep.normals, faceStarts: brep.faceStarts,
+            edges: brep.edges, edgeStarts: brep.edgeStarts, faceSurfaces: brep.surfaces, fromBrep: true,
+            hidden: Boolean(finished?.hidden),
+            appearance: finished?.appearance ?? null, faceAppearances: Array.from(brep.faceStarts, () => null),
+        }];
+    });
+    stateAt.states = at.states;
+    return stateAt;
+}
+
 function drawHiddenBodies(component, records, breps) {
     const still = [];
     for (const name of component.hidden) {
@@ -1280,6 +1306,7 @@ async function readDesign(bytes, zstd) {
     const packed = entryEnding(entries, 'OGS/DefaultScene/Fusion_mesh_000');
     const segment = entryEnding(entries, 'FusionDesignSegmentType1/BulkStream.dat');
     let exactFaces = null;
+    let brepHistory = null;
     let components = world && stream
         ? readScene(await unzipEntry(world, zstd), await unzipEntry(stream, zstd), packed ? await unzipEntry(packed, zstd) : null)
         : null;
@@ -1328,6 +1355,7 @@ async function readDesign(bytes, zstd) {
             };
         }
         nameSketches(components, timeline);
+        brepHistory = () => readHistoryOf(entries, zstd, root, records);
     }
     const hiddenBodies = components ? components.flatMap((component) => component.hidden || []) : [];
     // The density of the design's physical material, in g/cm\u00b3.
@@ -1361,7 +1389,7 @@ async function readDesign(bytes, zstd) {
     let pictureBytes = null;
     try { pictureBytes = picture ? await unzipEntry(picture, zstd) : null; } catch { /* a nicety too */ }
     return {
-        components, timeline, hiddenBodies, material, picture: pictureBytes, exactFaces,
+        components, timeline, hiddenBodies, material, picture: pictureBytes, exactFaces, brepHistory,
         rootName: bulk ? readRootName(bulk) : null,
         upAxis: bulk ? readUpAxis(bulk) : null,
     };
