@@ -177,6 +177,8 @@ function splinePoints(spline, start, end, mid) {
 
 // An edge as points from its start to its end, in centimetres.
 function edgePoints(edge) {
+    // Points worked out already, by a reader that knows the curve exactly.
+    if (edge.points) return edge.points.map(cm);
     const start = cm(edge.start);
     const end = cm(edge.end);
     const mid = cm(edge.mid);
@@ -443,7 +445,11 @@ export function meshPart(brep, finished = null) {
             if (ring.length >= 2) loops.push(ring);
         }
         let piece = null;
-        const surface = surfaceOf(face.surface, loops, face.box, face.spline);
+        // A reader can bring its own surface, already in centimetres.
+        const surface = face.make ? face.make(loops) : surfaceOf(face.surface, loops, face.box, face.spline);
+        // Which way the face looks against its surface's own normal, where
+        // the reader knows it.
+        if (surface && face.outside) surface.outside = face.outside;
         if (!surface) {
             const same = reuse.get(face.id);
             if (same && sameFace(face, same)) {

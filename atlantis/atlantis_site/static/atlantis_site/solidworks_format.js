@@ -382,6 +382,120 @@ export async function readSolidWorksFile(buffer, options = {}) {
         upAxis: 'z',
         // The picture SolidWorks saves with the file.
         picture: await previewBytes(sections),
+        ...(await partHistory(sections, readFeatures(xml), body)),
+    };
+}
+
+// ---------- the part's history ----------
+
+// SolidWorks keeps its modelling kernel's (Parasolid's) undo history in the
+// part's Contents/Config-0-Partition: the part as it is, and the changes
+// back to each earlier state. Each state's bodies are tagged with the
+// feature that last changed them, which places each state in the feature
+// tree; a step between two kept states shows the earlier one, as nothing
+// that changes bodies comes between. The states are read and meshed in a
+// worker (parasolid_history_worker.js).
+async function partHistory(sections, timeline, drawn) {
+    if (!timeline.length) return {};
+    const partition = await section(sections, 'Contents/Config-0-Partition');
+    if (!partition) return {};
+    let opening = null;
+    const open = () => (opening ||= openPartHistory(partition));
+    const colour = drawn.color || (drawn.colors ? Array.from(drawn.colors.subarray(0, 3)) : null);
+    const order = new Map(timeline.map((step, k) => [step.name, k]));
+    return {
+        rollbackLive: true,
+        rollback: async (count) => {
+            const history = await open();
+            if (!history) throw new Error('this file keeps no history to roll back with');
+            // Each state's step: the latest feature its bodies name.
+            const steps = history.names.map((names) => Math.max(-1, ...names.map((name) => order.get(name) ?? -1)));
+            let best = -1;
+            steps.forEach((step, k) => { if (step < count && (best < 0 || step >= steps[best])) best = k; });
+            if (best === steps.length - 1) return { bodies: null };
+            const bodies = best < 0 || steps[best] < 0 ? [] : await history.state(best);
+            return {
+                bodies: bodies.map((brep, k) => ({
+                    component: 0,
+                    body: { ...brep, name: `Body${k + 1}`, color: colour, edges: null, fromBrep: true },
+                })),
+                replaces: (body) => body === drawn,
+            };
+        },
+    };
+}
+
+let historyWorker = null;
+let historyAsks = 0;
+const historyWaiting = new Map();
+
+async function openPartHistory(partition) {
+    if (typeof Worker !== 'undefined') {
+        try {
+            if (!historyWorker) {
+                historyWorker = new Worker(new URL('./parasolid_history_worker.js', import.meta.url), { type: 'module' });
+                historyWorker.onmessage = ({ data }) => {
+                    const waiting = historyWaiting.get(data.id);
+                    historyWaiting.delete(data.id);
+                    if (!waiting) return;
+                    if (data.error) waiting.reject(new Error(data.error)); else waiting.resolve(data);
+                };
+                historyWorker.onerror = (event) => {
+                    event.preventDefault?.();
+                    for (const waiting of historyWaiting.values()) waiting.reject(new Error('the history reader stopped'));
+                    historyWaiting.clear();
+                    historyWorker = null;
+                };
+            }
+            const worker = historyWorker;
+            const ask = (message, transfer = []) => new Promise((resolve, reject) => {
+                const id = ++historyAsks;
+                historyWaiting.set(id, { resolve, reject });
+                worker.postMessage({ ...message, id }, transfer);
+            });
+            const copy = partition.slice();
+            const { names } = await ask({ kind: 'load', bytes: copy.buffer }, [copy.buffer]);
+            if (!names) return null;
+            // One state is meshed at a time; asked for others meanwhile (the
+            // timeline being dragged), only the newest waits its turn.
+            const cache = new Map();
+            let busy = false;
+            let next = null;
+            const run = (index, settle) => {
+                busy = true;
+                ask({ kind: 'state', index }).then(
+                    (reply) => { cache.set(index, reply.bodies); settle.resolve(reply.bodies); },
+                    (error) => settle.reject(error),
+                ).finally(() => {
+                    busy = false;
+                    if (next) {
+                        const [n, waiting] = next;
+                        next = null;
+                        if (cache.has(n)) waiting.resolve(cache.get(n)); else run(n, waiting);
+                    }
+                });
+            };
+            const state = (index) => {
+                if (cache.has(index)) return Promise.resolve(cache.get(index));
+                return new Promise((resolve, reject) => {
+                    if (!busy) { run(index, { resolve, reject }); return; }
+                    next?.[1].reject(new Error('superseded'));
+                    next = [index, { resolve, reject }];
+                });
+            };
+            return { names, state };
+        } catch {
+            // A browser that can't start one reads it here.
+        }
+    }
+    const { featureNames, partitionTransmits, readHistory } = await import('./parasolid_format.js');
+    const { meshBodies } = await import('./parasolid_brep.js');
+    const transmits = await partitionTransmits(partition);
+    if (!transmits.length) return null;
+    const states = readHistory(transmits[0], transmits[1]);
+    return {
+        names: states.map((state) => featureNames(state.nodes)),
+        state: async (index) => meshBodies(states[index].nodes),
     };
 }
 
