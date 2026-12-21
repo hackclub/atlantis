@@ -224,6 +224,15 @@ class PageBenchmark(TestCase):
 			("admin fraud project", f"/root/fraud_review/{ship_t3.pk}"),
 			("admin timelapse dash", "/root/timelapse_review/"),
 			("admin timelapse project", f"/root/timelapse_review/{tl_project}"),
+			# A session started from a desk carries the desk's tab on every
+			# URL, and the timelapse desk always names one. These are the pages
+			# reviewers actually load while working a queue.
+			("admin review project (session)", f"/root/review/{ship_t1.pk}?filter=unclaimed"),
+			("admin ysws project (session)", f"/root/ysws_review/{ship_t2.pk}?filter=unclaimed"),
+			("admin fraud project (session)", f"/root/fraud_review/{ship_t3.pk}?filter=unclaimed"),
+			("admin timelapse project (session)", f"/root/timelapse_review/{tl_project}?filter=shipped"),
+			("admin review next", "/root/review/next"),
+			("admin timelapse next (session)", "/root/timelapse_review/next?filter=shipped"),
 			("admin review audit", "/root/review/audit/"),
 			("admin audit log", "/root/audit_log/"),
 			("admin fulfillment", "/root/fulfillment/"),

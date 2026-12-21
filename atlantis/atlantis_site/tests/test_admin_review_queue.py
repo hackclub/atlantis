@@ -471,7 +471,7 @@ class LookoutQueueTests(BaseTestCase):
 		second = self._lapse(self.project, 4)
 		first = self._lapse(self.project, 8)
 		row = self.client.get(reverse("timelapse_review_dash") + "?filter=all").context["projects"][0]
-		self.assertEqual([lapse.id for lapse in row.lapses], [first.id, second.id])
+		self.assertEqual(row.lapse_ids, [first.id, second.id])
 
 	def test_an_unshipped_project_is_on_the_desk(self):
 		"""A journal has a project long before it has a ship."""
