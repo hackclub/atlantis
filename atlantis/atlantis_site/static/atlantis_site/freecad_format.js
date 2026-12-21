@@ -15,6 +15,7 @@
 // centimetres, so every coordinate is divided by ten on the way out.
 
 import { listZip, unzipEntry } from './fusion_format.js';
+import { FREECAD_MATERIALS } from './freecad_materials.js';
 
 const utf8 = new TextDecoder();
 const MM = 0.1;
@@ -437,7 +438,9 @@ function sample(curve, first, last) {
 // used once within it, matched by position; a seam (a cylinder's, say) is
 // used twice and drops out. Outline pieces are grouped by the faces on either
 // side and chained, so each edge measures as one curve.
-export function bodyFrom(meshes, matrix) {
+// `options.edges` false skips the edge lines (an assembly part doesn't
+// draw them), which is most of the work on a large mesh.
+export function bodyFrom(meshes, matrix, { edges: withEdges = true } = {}) {
     let triangleCount = 0;
     for (const mesh of meshes) triangleCount += mesh.index.length / 3;
     const triangles = new Float32Array(triangleCount * 9);
@@ -465,6 +468,9 @@ export function bodyFrom(meshes, matrix) {
     }
     applyAll(matrix, triangles);
     rotateAll(matrix, normals);
+    if (!withEdges) {
+        return { triangles, normals: meshes.every((mesh) => mesh.normal) ? normals : null, faceStarts, edges: null, edgeStarts: [] };
+    }
 
     let min = Infinity;
     let max = -Infinity;
@@ -667,7 +673,10 @@ class Sheet {
 }
 
 function quantity(value, unit) {
-    const rounded = Number(value.toFixed(6));
+    // At most six decimals and six significant figures past the point, as
+    // FreeCAD would show them rather than as stored; float noise is 0.
+    const fixed = Number(value.toFixed(6));
+    const rounded = Math.abs(fixed) >= 1 ? Number(fixed.toFixed(Math.max(0, 6 - String(Math.trunc(Math.abs(fixed))).length))) : fixed;
     if (unit === 'deg') return `${rounded} deg`;
     return unit ? `${rounded} ${unit}` : String(rounded);
 }
@@ -820,6 +829,23 @@ function expressionsOf(properties) {
 
 // ---------- the document ----------
 
+// A shape's material, as { name, density } (g/cm³; density may be null):
+// FreeCAD 1.0 names one from its library by UUID (ShapeMaterial); older
+// files keep the material's own card in a Material map. Null where the
+// shape has FreeCAD's Default material or none.
+function materialOf(properties) {
+    const uuid = childOf(properties.get('ShapeMaterial'), 'PropertyMaterial')?.attrs.uuid;
+    const known = uuid && FREECAD_MATERIALS[uuid];
+    if (known) return { name: known[0], density: known[1] };
+    const card = new Map(childrenOf(childOf(properties.get('Material'), 'Map'), 'Item').map((item) => [item.attrs.key, item.attrs.value]));
+    const name = card.get('Name') || card.get('CardName');
+    if (!name || name === 'Default') return null;
+    const match = /^([\d.eE+-]+)\s*(kg\/m\^3|g\/cm\^3|kg\/mm\^3)?/.exec(card.get('Density') || '');
+    const scale = { 'kg/m^3': 1e-3, 'g/cm^3': 1, 'kg/mm^3': 1e6 }[match?.[2] || 'kg/m^3'];
+    const density = match ? Number(match[1]) * scale : NaN;
+    return { name, density: Number.isFinite(density) && density > 0 ? density : null };
+}
+
 const ORIGIN_TYPES = /^App::(Origin|Line|Plane|Point)$|^PartDesign::(Plane|Line|Point|CoordinateSystem)$/;
 const isSketch = (type) => /^Sketcher::SketchObject/.test(type);
 // 2D objects that aren't sketches (Draft shapes, ShapeStrings) go with the
@@ -831,6 +857,36 @@ const isContainer = (type) => /^(App::Part|Assembly::AssemblyObject)/.test(type)
 function shapeFile(property) {
     const part = childOf(property, 'Part');
     return part?.attrs.file || '';
+}
+
+// A mesh object (an imported STL or OBJ, or one made in the Mesh
+// workbench) keeps its triangles in a file of its own: a magic number and
+// version, 256 bytes of filler, the point and triangle counts, the points as
+// three floats each and the triangles as three corners and three neighbours.
+// The object's placement moves it; the points don't include it.
+function meshFile(property) {
+    return childOf(property, 'Mesh')?.attrs.file || '';
+}
+export function readMeshKernel(bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (bytes.length < 272 || view.getUint32(0, true) !== 0xA0B0C0D0 || view.getUint32(4, true) !== 0x010000) {
+        throw new Error('a mesh is in a form this preview can\'t read');
+    }
+    const points = view.getUint32(264, true);
+    const facets = view.getUint32(268, true);
+    if (272 + points * 12 + facets * 24 > bytes.length) throw new Error('a mesh is cut short');
+    const position = new Float32Array(points * 3);
+    for (let k = 0; k < points * 3; k++) position[k] = view.getFloat32(272 + k * 4, true);
+    const index = new Uint32Array(facets * 3);
+    const from = 272 + points * 12;
+    for (let f = 0; f < facets; f++) {
+        for (let c = 0; c < 3; c++) {
+            const v = view.getUint32(from + f * 24 + c * 4, true);
+            if (v >= points) throw new Error('a mesh refers to a point it lacks');
+            index[f * 3 + c] = v;
+        }
+    }
+    return { position, normal: null, index, faces: [] };
 }
 
 // The design in a .FCStd file. `mesh(bytes)` triangulates a BREP file and
@@ -942,7 +998,10 @@ function readJoints(objects, order, { components, componentFor, partOf, partMatr
     return { joints, grounded };
 }
 
-export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenLimit = 8 * 1048576 } = {}) {
+// `sibling(name)`, where given, fetches another file beside this one (in the
+// same archive), so links into other documents (Assembly4's parts, say) can
+// be drawn; `depth` keeps that from going round in circles.
+export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenLimit = 8 * 1048576, sibling = null, depth = 0 } = {}) {
     const bytes = new Uint8Array(buffer);
     const entries = listZip(bytes);
     const documentEntry = entries.get('Document.xml');
@@ -1060,6 +1119,7 @@ export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenL
     const solids = [];
     const flats = [];
     const references = [];
+    const externals = [];
     for (const name of order) {
         const object = objects.get(name);
         if (!object) continue;
@@ -1068,7 +1128,10 @@ export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenL
             const linked = childOf(properties.get('LinkedObject'), 'XLink') || childOf(properties.get('LinkedObject'), 'Link');
             const targetName = linked?.attrs.name || linked?.attrs.value;
             if (linked?.attrs.file) {
-                references.push(`${linked.attrs.file.split(/[\\/]/).pop()} (${targetName || 'linked object'})`);
+                const file = linked.attrs.file.split(/[\\/]/).pop();
+                const transform = properties.get('LinkTransform') && flag(properties.get('LinkTransform'));
+                if (sibling && depth < 2) externals.push({ object, file, targetName, transform, placement: placementMatrix(properties.get('LinkPlacement')) || placementOf(name) });
+                else references.push(`${file} (${targetName || 'linked object'})`);
                 continue;
             }
             const target = objects.get(targetName);
@@ -1082,8 +1145,16 @@ export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenL
             continue;
         }
         if (ORIGIN_TYPES.test(type)) continue;
+        // A BIM level or building (BuildingPart) keeps the shapes of all it
+        // holds as its own, which FreeCAD doesn't draw: its contents are
+        // drawn themselves.
+        if (childOf(properties.get('Proxy'), 'Python')?.attrs.class === 'BuildingPart') continue;
         const file = hasShape(object);
-        if (!file) continue;
+        if (!file) {
+            const mesh = meshFile(properties.get('Mesh'));
+            if (mesh && entries.has(mesh) && entries.get(mesh).size > 0) solids.push({ object, file: mesh, source: object, matrix: placementOf(name) });
+            continue;
+        }
         if (isFlat(type)) { flats.push(object); continue; }
         if (bodyOf(name)) continue;
         solids.push({ object, file, source: object, matrix: IDENTITY });
@@ -1096,7 +1167,7 @@ export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenL
         const component = componentFor(solid.object.name);
         const visible = shown(solid.object);
         const size = counted.has(solid.file) ? 0 : entries.get(solid.file).size;
-        if (!solid.file.endsWith('.brp') || (!visible && hiddenBytes + size > hiddenLimit)) {
+        if (!/\.(brp|bms)$/.test(solid.file) || (!visible && hiddenBytes + size > hiddenLimit)) {
             component.hidden.push(solid.object.label);
             continue;
         }
@@ -1105,17 +1176,27 @@ export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenL
         meshed.push({ ...solid, component, visible });
     }
 
-    // Shapes several links share are meshed once.
+    // Shapes several links share are meshed once. The next few shapes are
+    // handed to the mesher ahead, so it never waits on one being unpacked,
+    // without unpacking a big document all at once.
     const cache = new Map();
     const failures = [];
+    let ahead = 0;
+    const startUpTo = (end) => {
+        for (; ahead < Math.min(end, meshed.length); ahead++) {
+            const { file } = meshed[ahead];
+            if (cache.has(file)) continue;
+            const job = file.endsWith('.bms') ? read(file).then((bytes) => [readMeshKernel(bytes)]) : read(file).then((bytes) => mesh(bytes));
+            job.catch(() => {});
+            cache.set(file, job);
+        }
+    };
     for (let k = 0; k < meshed.length; k++) {
         const { object, file, source, matrix, component, visible } = meshed[k];
         let meshes;
         try {
-            if (!cache.has(file)) {
-                status(`Meshing ${object.label} (${k + 1} of ${meshed.length})…`);
-                cache.set(file, mesh(await read(file)));
-            }
+            startUpTo(k + 3);
+            status(`Meshing ${object.label} (${k + 1} of ${meshed.length})…`);
             meshes = await cache.get(file);
         } catch (error) {
             // One shape that won't mesh is listed instead of drawn; none
@@ -1141,11 +1222,66 @@ export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenL
             body.color = colours[0];
         }
         body.name = object.label;
+        body.object = object.name;
         body.hidden = !visible;
+        const material = materialOf(object.properties) || (source !== object ? materialOf(source.properties) : null);
+        if (material) {
+            body.material = material.name;
+            if (material.density) body.density = material.density;
+        }
         component.bodies.push(body);
     }
 
     if (meshed.length && failures.length === meshed.length) throw failures[0];
+
+    // Links into other documents beside this one: the linked body, or the
+    // bodies of the linked part and the parts inside it, moved by the link
+    // as a link in the same document would be. A hidden link isn't read,
+    // and one whose document or object isn't there is listed as a reference.
+    const linkedDocs = new Map();
+    for (const { object, file, targetName, transform, placement } of externals) {
+        const component = componentFor(object.name);
+        if (!shown(object)) {
+            component.hidden.push(object.label);
+            continue;
+        }
+        if (!linkedDocs.has(file)) {
+            linkedDocs.set(file, (async () => {
+                const other = await sibling(file);
+                return other ? readFreeCADFile(other, mesh, { status, sibling, depth: depth + 1 }) : null;
+            })().catch(() => null));
+        }
+        const other = await linkedDocs.get(file);
+        const all = other ? other.components.flatMap((c) => c.bodies) : [];
+        const exact = all.filter((b) => b.object === targetName);
+        const inside = (part) => {
+            for (let p = part; p; p = other.parentOf(p)) if (p === targetName) return true;
+            return false;
+        };
+        const drawn = !other ? []
+            : !targetName ? all.filter((b) => !b.hidden)
+                : exact.length ? exact
+                    : other.components.filter((c) => c.part && inside(c.part)).flatMap((c) => c.bodies.filter((b) => !b.hidden));
+        if (!drawn.length) {
+            references.push(`${file} (${targetName || 'linked object'})`);
+            continue;
+        }
+        // A link puts its target at its own placement, unless it adds to
+        // the target's; the placement is in millimetres, the bodies in cm.
+        const moved = transform ? placement : multiply(placement, invert(other.placementOf(targetName)));
+        const m = multiply(partMatrix(component.part), moved).map((v, k) => (k % 4 === 3 ? v * MM : v));
+        for (const body of drawn) {
+            component.bodies.push({
+                ...body,
+                name: drawn.length === 1 ? object.label : `${object.label}: ${body.name}`,
+                hidden: false,
+                object: object.name,
+                triangles: applyAll(m, body.triangles.slice()),
+                normals: body.normals ? rotateAll(m, body.normals.slice()) : null,
+                edges: body.edges ? applyAll(m, body.edges.slice()) : body.edges,
+            });
+        }
+    }
 
     for (const object of flats) {
         const file = shapeFile(object.properties.get('Shape'));
@@ -1206,6 +1342,18 @@ export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenL
     for (const name of order) {
         const object = objects.get(name);
         if (!object || inBodies.has(name) || ORIGIN_TYPES.test(object.type)) continue;
+        // A spreadsheet's named cells are often the design's own parameters
+        // (FreeCAD designs are driven from them), so they are a step too.
+        if (object.type === 'Spreadsheet::Sheet') {
+            const cells = (childOf(object.properties.get('cells'), 'Cells')?.children || []).filter((c) => c.name === 'Cell' && c.attrs.alias);
+            if (cells.length) {
+                timeline.push({
+                    name: object.label, title: 'Spreadsheet', kind: 'other', sketch: false, profile: null, settings: [],
+                    parameters: cells.slice(0, 200).map((c) => ({ role: c.attrs.alias, name: '', expression: (c.attrs.content || '').replace(/^=/, '= ') })),
+                });
+            }
+            continue;
+        }
         // Containers, links and plain imported shapes have no history to show.
         if (/^(PartDesign::Body|App::Part|App::DocumentObjectGroup|App::Link|Assembly::|Spreadsheet::|App::FeaturePython$|App::MaterialObject|Part::Feature$)/.test(object.type)) continue;
         if (!shapeFile(object.properties.get('Shape'))) continue;
@@ -1221,6 +1369,23 @@ export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenL
     }
     const { joints, grounded } = readJoints(objects, order, { components, componentFor, partOf, partMatrix, placementOf, toCm });
 
+    // Who made the file and when, as FreeCAD keeps them on the document.
+    const detail = (label, value) => (value ? [[label, value]] : []);
+    const when = (value) => (value ? value.replace('T', ' ').replace(/([+-]\d\d:\d\d|Z)$/, ' ($1)') : '');
+    const details = [
+        ...detail('Created', when(text(docProperties.get('CreationDate')))),
+        ...detail('Created by', text(docProperties.get('CreatedBy'))),
+        ...detail('Last changed', when(text(docProperties.get('LastModifiedDate')))),
+        ...detail('Last changed by', text(docProperties.get('LastModifiedBy'))),
+        ...detail('Company', text(docProperties.get('Company'))),
+        ...detail('Comment', text(docProperties.get('Comment'))),
+        ...detail('License', text(docProperties.get('License'))),
+        ...detail('Saved with', doc?.attrs?.ProgramVersion ? `FreeCAD ${doc.attrs.ProgramVersion}` : ''),
+    ];
+
+    // The thumbnail FreeCAD saves with the document (when its setting is on).
+    let picture = null;
+    try { picture = entries.has('thumbnails/Thumbnail.png') ? await read('thumbnails/Thumbnail.png') : null; } catch { /* a nicety */ }
     return {
         name: text(docProperties.get('Label')) || null,
         rootName: null,
@@ -1228,8 +1393,14 @@ export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenL
         components,
         joints,
         grounded,
+        details,
         timeline,
         hiddenBodies: components.flatMap((c) => c.hidden),
         upAxis: 'z',
+        picture,
+        // For a document that links into this one: where an object sits,
+        // and which part holds a part.
+        placementOf,
+        parentOf: (name) => partOf(name),
     };
 }

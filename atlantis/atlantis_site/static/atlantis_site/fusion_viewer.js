@@ -3,6 +3,11 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { decompress } from 'fzstd';
 import { readFusionFile } from './fusion_format.js';
+import { createSolver } from './assembly_solver.js';
+
+// Past this many parts moving together, a drag follows the joint tree
+// instead of solving every joint on each pointer move.
+const SOLVE_LIMIT = 50;
 
 // The Fusion preview card on the review pages (root/_rv_fusion.html), laid
 // out like Fusion: a browser floating over the canvas with a light bulb on
@@ -109,12 +114,10 @@ export const FUSION = {
     // Fusion only saves display meshes for what was shown when the file was
     // saved; a hidden body exists only as exact geometry, which this preview
     // doesn't draw.
-    hiddenNote: (label) => `${label} was hidden when the design was saved, so the file has no preview of it. Open the file in Fusion to see it.`,
-    noTimeline: 'No timeline: this design has no recorded history, so it was most likely direct-modelled.',
+    hiddenNote: (label) => `${label}: hidden when saved, so not in the file's preview.`,
+    noTimeline: 'No timeline: this design has no history.',
     history: (count) => (count ? `${count} timeline steps` : 'no timeline'),
-    featureNote: (step) => (step.operation
-        ? 'Read-only, as saved. The operation is read from the file; the other settings follow from the saved parameters.'
-        : 'Read-only, as saved. Settings follow from the parameters the feature saved.'),
+    featureNote: () => 'Read-only, as saved.',
 };
 
 // Small icons in the spirit of Fusion's own. Fixed markup, never file data.
@@ -206,6 +209,46 @@ function el(tag, className, text) {
     return node;
 }
 
+// Toolbar and menu icons: thin strokes in the text colour, so they follow
+// the button's state and the light and dark themes.
+const LINE = (d, extra = '') => SVG(`<path d="${d}" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>${extra}`);
+const TOOL_ICONS = {
+    move: LINE('M8 2v12M2 8h12M6 4l2-2 2 2M6 12l2 2 2-2M4 6L2 8l2 2M12 6l2 2-2 2'),
+    rotate: LINE('M13 8a5 5 0 1 1-1.6-3.7M13.2 2.6v2.6h-2.6'),
+    isolate: LINE('M8 2.5v2M8 11.5v2M2.5 8h2M11.5 8h2', '<circle cx="8" cy="8" r="4.2" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="1.4" fill="currentColor"/>'),
+    reset: LINE('M3 3.5v3.5h3.5M3.4 7a5 5 0 1 1 .9 4.3'),
+    fit: LINE('M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10'),
+    projection: LINE('M8 2l5.5 3v6L8 14l-5.5-3V5zM2.5 5L8 8l5.5-3M8 8v6'),
+    up: LINE('M8 13.5V2.5M4.5 6L8 2.5 11.5 6'),
+    display: SVG('<circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 2.5a5.5 5.5 0 0 1 0 11z" fill="currentColor"/>'),
+    inspect: LINE('M10.2 10.2L14 14', '<circle cx="6.8" cy="6.8" r="4.3" fill="none" stroke="currentColor" stroke-width="1.3"/>'),
+    full: LINE('M2.5 6V2.5H6M2.5 2.5l3.5 3.5M10 2.5h3.5V6M13.5 2.5L10 6M13.5 10v3.5H10M13.5 13.5L10 10M6 13.5H2.5V10M2.5 13.5L6 10'),
+    exit: LINE('M6 2.5V6H2.5M6 6L2.5 2.5M10 2.5V6h3.5M10 6l3.5-3.5M10 13.5V10h3.5M10 10l3.5 3.5M6 13.5V10H2.5M6 10l-3.5 3.5'),
+    section: LINE('M2.5 4.5L8 2l5.5 2.5v7L8 14l-5.5-2.5zM2 10l12-4', ''),
+    overhang: LINE('M2.5 13.5h6L13.5 5.5M8.5 13.5a3 3 0 0 1 1.7-2.6'),
+    explode: LINE('M2.5 2.5h4v4h-4zM9.5 2.5h4v4h-4zM2.5 9.5h4v4h-4zM9.5 9.5h4v4h-4z'),
+    list: LINE('M5.5 4h8M5.5 8h8M5.5 12h8', '<circle cx="2.8" cy="4" r=".9" fill="currentColor"/><circle cx="2.8" cy="8" r=".9" fill="currentColor"/><circle cx="2.8" cy="12" r=".9" fill="currentColor"/>'),
+    capture: LINE('M2.5 5.5h2.2l1.2-1.8h4.2l1.2 1.8h2.2v7h-11z', '<circle cx="8" cy="9" r="2.2" fill="none" stroke="currentColor" stroke-width="1.3"/>'),
+};
+
+// Gives a toolbar button or menu item an icon before its words and, where
+// it has one, its keyboard shortcut as a keycap after them, as the review
+// page's own buttons show theirs.
+function decorate(node, icon, key = '') {
+    if (!node || node.querySelector('.rv-fusion-label')) return node;
+    const words = node.textContent.trim();
+    node.textContent = '';
+    if (icon) node.append(Object.assign(el('span', 'rv-fusion-icon'), { innerHTML: icon }));
+    node.append(el('span', 'rv-fusion-label', words));
+    if (key) {
+        node.append(Object.assign(el('kbd', '', key), { ariaHidden: 'true' }));
+        node.setAttribute('aria-keyshortcuts', key);
+    }
+    return node;
+}
+const relabel = (node, words) => { (node.querySelector('.rv-fusion-label') || node).textContent = words; };
+const reicon = (node, icon) => { const slot = node.querySelector('.rv-fusion-icon'); if (slot) slot.innerHTML = icon; };
+
 function button(className, html, title) {
     const node = el('button', className);
     node.type = 'button';
@@ -266,6 +309,10 @@ function bodyObject(body, label) {
         metalness: 0.1, roughness: 0.6, side: THREE.DoubleSide,
         // Pushed back a little so the edges drawn on its faces stay visible.
         polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+        // A see-through appearance (glass, clear plastic), where the file
+        // gives one.
+        ...(typeof body.opacity === 'number' && body.opacity < 0.99
+            ? { transparent: true, opacity: Math.max(0.15, body.opacity), depthWrite: false } : {}),
     }));
     mesh.userData = { body: true, source: body, faceStarts: body.faceStarts, surfaces: body.faceSurfaces || null, label: `Face of ${label}` };
     group.add(mesh);
@@ -283,7 +330,7 @@ function sketchObject(sketch, label) {
     if (!sketch.lines) return new THREE.Group();
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.BufferAttribute(sketch.lines, 3));
-    const line = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ color: SKETCH }));
+    const line = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ color: sketch.color ?? SKETCH }));
     line.userData = { starts: sketch.lineStarts, label: `Curve in ${label}` };
     return line;
 }
@@ -423,6 +470,8 @@ function designUnit(timeline, fallback = 'mm') {
             if (unit) counts[unit[1]]++;
         }
     }
+    // No parameter says: the unit the file itself gives, if any.
+    if (!counts.mm && !counts.cm && !counts.in) return fallback;
     return Object.keys(counts).reduce((a, b) => (counts[b] > counts[a] ? b : a), 'mm');
 }
 
@@ -567,23 +616,44 @@ export function init(card, app = FUSION) {
     const escapes = [];
 
     // The full-page switch works before the design has loaded.
-    const fullButton = card.querySelector('[data-fusion-full]');
+    const fullButton = decorate(card.querySelector('[data-fusion-full]'), TOOL_ICONS.full, 'F');
+    // The other toolbar buttons get theirs here too, once each.
+    const tools0 = card.querySelector('[data-fusion-tools]');
+    if (tools0 && !tools0.dataset.decorated) {
+        tools0.dataset.decorated = '1';
+        const pick = (selector) => tools0.querySelector(selector);
+        decorate(pick('[data-fusion-mode="translate"]'), TOOL_ICONS.move);
+        decorate(pick('[data-fusion-mode="rotate"]'), TOOL_ICONS.rotate);
+        decorate(pick('[data-fusion-isolate]'), TOOL_ICONS.isolate, 'I');
+        decorate(pick('[data-fusion-reset]'), TOOL_ICONS.reset);
+        decorate(pick('[data-fusion-fit]'), TOOL_ICONS.fit);
+        decorate(pick('[data-fusion-projection]'), TOOL_ICONS.projection);
+        decorate(pick('[data-fusion-up]'), TOOL_ICONS.up);
+        const [display, inspect] = tools0.querySelectorAll('[data-fusion-menu-button]');
+        if (display) decorate(display, TOOL_ICONS.display);
+        if (inspect) decorate(inspect, TOOL_ICONS.inspect);
+    }
     const setFull = (on) => {
         frame.classList.toggle('is-fullpage', on);
         document.documentElement.classList.toggle('rv-fusion-locked', on);
-        fullButton.textContent = on ? 'Exit full page' : 'Full page';
+        relabel(fullButton, on ? 'Exit full page' : 'Full page');
+        reicon(fullButton, on ? TOOL_ICONS.exit : TOOL_ICONS.full);
         fullButton.setAttribute('aria-pressed', String(on));
     };
     fullButton.addEventListener('click', () => setFull(!frame.classList.contains('is-fullpage')));
-    // F toggles full page while the pointer is over the viewer or focus is
-    // in it, so it never fires for a key typed elsewhere on the page.
-    let hovered = false;
-    frame.addEventListener('pointerenter', () => { hovered = true; });
-    frame.addEventListener('pointerleave', () => { hovered = false; });
+    // F toggles full page while the pointer is over the viewer, or while
+    // keyboard focus is in it, so it never fires for a key typed elsewhere
+    // on the page. Focus left behind by a click doesn't count (until Tab
+    // moves it): after clicking Fit and moving away, S should still skip.
+    let clicked = false;
+    frame.addEventListener('pointerdown', () => { clicked = true; }, { signal: stop.signal });
+    document.addEventListener('keydown', (event) => { if (event.key === 'Tab') clicked = false; }, { capture: true, signal: stop.signal });
+    const viewerKeys = () => frame.matches(':hover') || frame.classList.contains('is-fullpage')
+        || (!clicked && frame.contains(document.activeElement));
     document.addEventListener('keydown', (event) => {
         if (event.key.toLowerCase() !== 'f' || event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
         if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName) || event.target.isContentEditable) return;
-        if (!hovered && !frame.contains(document.activeElement) && !frame.classList.contains('is-fullpage')) return;
+        if (!viewerKeys()) return;
         event.preventDefault();
         event.stopPropagation();
         setFull(!frame.classList.contains('is-fullpage'));
@@ -602,11 +672,27 @@ export function init(card, app = FUSION) {
 
     status('Downloading…');
     (app.load ? app.load(status) : download(card.dataset.fusionUrl, status))
-        .then((buffer) => { status('Reading the design…'); return app.read(buffer, status); })
+        .then((buffer) => {
+            status('Reading the design…');
+            if (buffer instanceof ArrayBuffer && buffer.byteLength === 0) throw new Error('the file is empty');
+            // A reader tripping over the file's own data (not a message it
+            // chose) means the file is damaged or of a kind it doesn't know;
+            // the reader's own words go to the console for whoever debugs it.
+            return Promise.resolve().then(() => app.read(buffer, status)).catch((error) => {
+                const message = error?.message || '';
+                const tripped = error instanceof TypeError || error instanceof RangeError || error?.name === 'TypeError' || /zstd|incorrect header|invalid (block|distance|code)/i.test(message);
+                // A lost connection is a TypeError too, and says so plainly.
+                if (tripped && !/fetch|network|load failed/i.test(message)) {
+                    console.error(error);
+                    throw new Error("it may be damaged, or saved in a way this preview can't read");
+                }
+                throw error;
+            });
+        })
         .then((design) => { if (!destroyed) show(design); })
         .catch((error) => {
             if (destroyed) return;
-            status(`Couldn't preview this file: ${error.message}. Download it to open it in ${app.name}.`);
+            status(`Couldn't preview this file: ${error.message}.`);
             summary.textContent = 'Preview failed';
         });
 
@@ -619,20 +705,33 @@ export function init(card, app = FUSION) {
         const bodyCount = components.reduce((total, c) => total + c.bodies.length, 0) + design.hiddenBodies.length;
         // Hidden bodies the file has no preview of, and (FreeCAD) hidden ones
         // that are drawn but start switched off.
-        const hiddenCount = design.hiddenBodies.length + components.reduce((total, c) => total + c.bodies.filter((b) => b.hidden).length, 0);
-        const sketchCount = components.reduce((total, c) => total + c.sketches.length, 0);
+        // When every drawn body was saved hidden they are all shown (see
+        // scene), so none of them counts as hidden.
+        const allHidden = components.some((c) => c.bodies.length) && components.every((c) => c.bodies.every((b) => b.hidden));
+        const hiddenCount = design.hiddenBodies.length + (allHidden ? 0 : components.reduce((total, c) => total + c.bodies.filter((b) => b.hidden).length, 0));
+        let sketchCount = components.reduce((total, c) => total + c.sketches.length, 0);
+        // Sketches that come with a timeline loaded later (Onshape's) are
+        // counted once they arrive, even where the app's own aren't.
+        let lateSketches = 0;
         // A program can name its own parts and leave out sketches it doesn't draw.
         const [one, many] = app.bodyWords || ['body', 'bodies'];
-        const summarize = () => { summary.textContent = [
-            `${bodyCount} ${bodyCount === 1 ? one : many}`,
+        const summarize = (added = 0) => {
+            lateSketches += added;
+            sketchCount += added;
+            summary.textContent = [
+            bodyCount || !sketchCount ? `${bodyCount} ${bodyCount === 1 ? one : many}` : null,
             hiddenCount ? `${hiddenCount} hidden` : null,
-            app.noSketches ? null : `${sketchCount} sketch${sketchCount === 1 ? '' : 'es'}`,
+            // Zero sketches or an empty history is no news, so it isn't said.
+            ((app.noSketches || design.sketchFolder) && !lateSketches) || !sketchCount ? null : `${sketchCount} sketch${sketchCount === 1 ? '' : 'es'}`,
             // A timeline the app loads on request isn't counted until then.
-            design.timeline ? app.history(design.timeline.length) : null,
+            design.timeline?.length ? app.history(design.timeline.length) : null,
             // (Onshape's root holds no parts of its own, so it isn't counted.)
             components.length > 1 ? (app.componentWord ? `${components.length - 1} ${app.componentWord}` : `${components.length} components`) : null,
             design.references.length ? `${design.references.length} referenced designs` : null,
-        ].filter(Boolean).join(' · '); };
+            // What a reader sums up itself (G-code's layers, a sliced print's time).
+            design.summary || null,
+            ].filter(Boolean).join(' · ');
+        };
         summarize();
 
         const viewer = components.some((c) => c.bodies.length || c.sketches.some((s) => s.lines))
@@ -640,13 +739,13 @@ export function init(card, app = FUSION) {
             : null;
         if (!viewer) {
             status(design.components
-                ? 'Nothing to draw: the design holds no bodies or sketches.'
-                : 'No saved display data in this file, so there is nothing to draw. The timeline is still below.');
+                ? 'Nothing to draw: no bodies or sketches.'
+                : 'Nothing to draw: no display data saved.');
             // Fusion's own picture of it, when the file has one.
             if (pictureUrl) {
                 const image = el('img', 'rv-fusion-picture is-stage');
                 image.src = pictureUrl;
-                image.alt = 'The picture Fusion saved of the design';
+                image.alt = 'The picture saved with the design';
                 statusLine.prepend(image);
                 statusLine.classList.add('has-picture');
             }
@@ -733,10 +832,12 @@ export function init(card, app = FUSION) {
         // design.joints (from the Onshape reader, for one) lists joints
         // between components: a type, the two components' indexes (null for
         // the ground) and the joint's frame in the design's coordinates.
-        // Components fastened together move as one cluster; from the
-        // grounded ones out, each other cluster hangs off the joint that
-        // reaches it first, so it moves as that joint allows and carries
-        // what hangs off it.
+        // Components fastened together move as one cluster. Dragging one
+        // moves it as near the pointer as its joints allow, and every
+        // cluster joined to it, directly, through others or by a gear, rack
+        // or screw relation (design.relations), moves too so each joint
+        // still holds, as a CAD program does. The gizmo shows the motions of
+        // the joint that reaches the cluster first from the grounded ones.
         const componentGroups = [];
         let mechanism = null;
         const DOF = {
@@ -769,6 +870,9 @@ export function init(card, app = FUSION) {
                 clusters.get(c).groups.push(group);
             });
             const grounded = new Set((design.grounded || []).map((k) => find(k)));
+            // The root component's own bodies stay put, and so does what is
+            // fastened to them.
+            grounded.add(find(0));
             // A joint to the ground (null) grounds its other side when fastened.
             for (const joint of joints) {
                 if (joint.type !== 'fastened') continue;
@@ -783,7 +887,7 @@ export function init(card, app = FUSION) {
                 return new THREE.Matrix4().makeBasis(x, y, z).setPosition(...joint.origin);
             };
             const links = joints.filter((joint) => joint.type !== 'fastened' || joint.a === null || joint.b === null)
-                .map((joint) => ({ ...joint, ka: key(joint.a), kb: key(joint.b), frame: frameOf(joint) }))
+                .map((joint) => ({ ...joint, source: design.joints.indexOf(joint), ka: key(joint.a), kb: key(joint.b), frame: frameOf(joint) }))
                 .filter((joint) => joint.ka !== joint.kb);
             // Out from the ground: the first joint to reach a cluster is its
             // own; any more joints between placed clusters must agree with it
@@ -819,45 +923,6 @@ export function init(card, app = FUSION) {
             walk();
             // What is left floats free, carrying what hangs off it.
             for (const c of clusters.keys()) if (!placed.has(c)) { root(c); walk(); }
-            // A second joint on a cluster agrees with its own when it allows
-            // every motion the own one does: a hinge and a plane square to
-            // its axis, say, or two hinges on one line. Each joint's motions
-            // are twists (a turn about a line, or a slide), compared in the
-            // design's coordinates; a joint this can't follow doesn't count.
-            const twists = (link) => {
-                const dof = DOF[link.type];
-                if (!dof) return null;
-                const origin = new THREE.Vector3().setFromMatrixPosition(link.frame);
-                const out = [];
-                for (let k = 0; k < 3; k++) {
-                    const axis = new THREE.Vector3().setFromMatrixColumn(link.frame, k).normalize();
-                    if (dof.turn[k]) out.push([...axis.toArray(), ...new THREE.Vector3().crossVectors(origin, axis).toArray()]);
-                    if (dof.move[k]) out.push([0, 0, 0, ...axis.toArray()]);
-                }
-                return out;
-            };
-            const allows = (basis, twist) => {
-                // What is left of the twist once its parts along the basis
-                // (made orthogonal) are taken away.
-                const ortho = [];
-                for (const v of basis) {
-                    const w = v.slice();
-                    for (const u of ortho) { const d = w.reduce((s, x, i) => s + x * u[i], 0); for (let i = 0; i < 6; i++) w[i] -= d * u[i]; }
-                    const n = Math.hypot(...w);
-                    if (n > 1e-9) ortho.push(w.map((x) => x / n));
-                }
-                const r = twist.slice();
-                for (const u of ortho) { const d = r.reduce((s, x, i) => s + x * u[i], 0); for (let i = 0; i < 6; i++) r[i] -= d * u[i]; }
-                return Math.hypot(...r) <= 1e-4 * Math.max(1, Math.hypot(...twist));
-            };
-            for (const cluster of clusters.values()) {
-                const own = cluster.joint ? twists(cluster.joint) : null;
-                for (const link of cluster.extra) {
-                    const other = twists(link);
-                    if (!other) continue;
-                    if (!own || !own.every((twist) => allows(other, twist))) cluster.locked = true;
-                }
-            }
             const clusterOf = (object) => {
                 for (let o = object; o; o = o.parent) {
                     const k = componentGroups.indexOf(o);
@@ -866,8 +931,66 @@ export function init(card, app = FUSION) {
                 return null;
             };
             // Where a group is now, against where it started (design space).
-            const moved = (group) => toModel.clone().multiply(group.matrixWorld).multiply(start.get(group).clone().invert());
+            // The model's own turn now, which the up-axis switch changes
+            // after this was built.
+            const moved = (group) => model.matrixWorld.clone().invert().multiply(group.matrixWorld).multiply(start.get(group).clone().invert());
+
+            // The solver: each cluster a part, each joint between clusters
+            // (or to the ground) a joint, the relations between them.
+            const list = [...clusters.values()];
+            list.forEach((cluster, k) => { cluster.index = k; });
+            const partOf = (k) => (clusters.has(k) ? clusters.get(k).index : null);
+            const scale = toModel.getMaxScaleOnAxis();
+            const centres = list.map((cluster) => {
+                const box = new THREE.Box3();
+                cluster.groups.forEach((group) => box.expandByObject(group));
+                return box.isEmpty() ? [0, 0, 0] : box.getCenter(new THREE.Vector3()).applyMatrix4(toModel).toArray();
+            });
+            const whole = new THREE.Box3();
+            componentGroups.forEach((group) => whole.expandByObject(group));
+            const size = (whole.isEmpty() ? 1 : whole.getSize(new THREE.Vector3()).length() * scale) || 1;
+            const solverJoints = [];
+            const bySource = new Map();
+            for (const link of links) {
+                const a = partOf(link.ka);
+                const b = partOf(link.kb);
+                if (a === b) continue;
+                bySource.set(link.source, solverJoints.length);
+                solverJoints.push({ a, b, type: link.type, frame: link.frame.elements.slice() });
+            }
+            const relations = (design.relations || [])
+                .map((r) => ({ ...r, first: bySource.get(r.first), second: bySource.get(r.second) }))
+                .filter((r) => r.first !== undefined && r.second !== undefined);
+            const solver = list.length ? createSolver({
+                parts: list.length,
+                fixed: list.filter((cluster) => cluster.locked).map((cluster) => cluster.index),
+                joints: solverJoints,
+                relations,
+                centres,
+                size,
+            }) : null;
             return {
+                solver,
+                // Every cluster's pose now, against where it was drawn.
+                poses: () => list.map((cluster) => moved(cluster.groups[0]).elements.slice()),
+                // Puts every cluster where `poses` says.
+                place(poses) {
+                    model.updateMatrixWorld(true);
+                    const pose = new THREE.Matrix4();
+                    list.forEach((cluster, k) => {
+                        pose.fromArray(poses[k]);
+                        for (const group of cluster.groups) {
+                            const world = model.matrixWorld.clone().multiply(pose).multiply(start.get(group));
+                            world.premultiply(group.parent.matrixWorld.clone().invert());
+                            world.decompose(group.position, group.quaternion, group.scale);
+                            group.updateMatrixWorld(true);
+                        }
+                    });
+                },
+                index: (cluster) => cluster.index,
+                groupsOf: (cluster) => cluster.groups,
+                every: () => list.flatMap((cluster) => cluster.groups),
+                toDesign: () => model.matrixWorld.clone().invert(),
                 clusterOf,
                 // Everything that moves with the cluster: its groups and those
                 // of every cluster hanging off it.
@@ -879,15 +1002,25 @@ export function init(card, app = FUSION) {
                 },
                 // The cluster's joint frame where it is now, in world space,
                 // and the motion it allows; null for no joint.
+                // Whether a drag of this cluster goes through the solver: not
+                // in exploded view, and not when so many parts move with it
+                // that solving each pointer move would stall the page.
+                solves(cluster) {
+                    return Boolean(solver) && !explode.on && solver.reach(cluster.index).length <= SOLVE_LIMIT;
+                },
                 motion(cluster) {
                     if (cluster.locked) return { locked: true, label: cluster.joint ? DOF[cluster.joint.type]?.label : 'Grounded' };
+                    // Joined in a loop (more joints than its own): only the
+                    // solver can move it without pulling a joint apart.
+                    if (cluster.extra.length && !this.solves(cluster)) return { locked: true, label: 'Closed loop' };
                     const joint = cluster.joint;
                     if (!joint) return null;
                     const dof = DOF[joint.type];
                     if (!dof) return { free: true, label: joint.label || 'Not enforced' };
-                    const parentGroup = cluster.parent !== null && cluster.parent !== undefined ? clusters.get(cluster.parent)?.groups[0] : null;
+                    // The joint's frame goes with the cluster itself, so it is
+                    // right wherever the drag left the clusters around it.
                     model.updateMatrixWorld(true);
-                    const placedFrame = (parentGroup ? moved(parentGroup) : new THREE.Matrix4()).multiply(joint.frame);
+                    const placedFrame = moved(cluster.groups[0]).multiply(joint.frame);
                     return { ...dof, name: joint.name, frame: model.matrixWorld.clone().multiply(placedFrame) };
                 },
                 count: joints.length,
@@ -964,8 +1097,8 @@ export function init(card, app = FUSION) {
             const name = motion.name ? ` (${motion.name})` : '';
             motionNote.textContent = motion.locked
                 ? `${motion.label === 'Grounded' ? 'Grounded' : `Held by its joints${name}`}: it can't move here.`
-                : motion.free ? `Its joint${name} isn't one this preview can follow, so it moves freely.`
-                    : `${motion.label} joint${name}: it moves only as the joint allows, and what hangs off it follows.`;
+                : motion.free ? `Joint${name} not supported here, so it moves freely.`
+                    : `${motion.label} joint${name}: moves as its joints allow, and what's joined or geared to it follows.`;
             motionNote.hidden = false;
         }
         const changed = () => {
@@ -974,6 +1107,10 @@ export function init(card, app = FUSION) {
         };
         gizmo.addEventListener('change', render);
         gizmo.addEventListener('dragging-changed', (event) => { controls.enabled = !event.value; });
+        // A drag the solver follows: where the clusters were, the point
+        // grabbed (where the gizmo is) in the dragged cluster's own drawn
+        // coordinates, and the cluster's pose when the drag began.
+        let solving = null;
         gizmo.addEventListener('mouseDown', () => {
             onGizmo = true;
             if (picks.length) setPicks([]);
@@ -981,6 +1118,21 @@ export function init(card, app = FUSION) {
             pivot.updateMatrixWorld();
             pivotStart.copy(pivot.matrixWorld).invert();
             moverStarts.clear();
+            solving = null;
+            const cluster = selected && mechanism ? mechanism.clusterOf(selected) : null;
+            if (cluster && mechanism.solves(cluster)) {
+                const poses = mechanism.poses();
+                const k = mechanism.index(cluster);
+                const toDesign = mechanism.toDesign();
+                const grabbed = new THREE.Vector3().setFromMatrixPosition(pivot.matrixWorld).applyMatrix4(toDesign);
+                const pose = new THREE.Matrix4().fromArray(poses[k]);
+                solving = { k, poses, pose, local: grabbed.clone().applyMatrix4(pose.clone().invert()).toArray(), grabbed };
+                for (const object of mechanism.every()) {
+                    if (!home.has(object)) home.set(object, { position: object.position.clone(), quaternion: object.quaternion.clone() });
+                }
+                selectedStart.copy(selected.matrixWorld);
+                return;
+            }
             for (const object of movers) {
                 if (!home.has(object)) {
                     const position = object.position.clone();
@@ -996,6 +1148,17 @@ export function init(card, app = FUSION) {
         gizmo.addEventListener('objectChange', () => {
             pivot.updateMatrixWorld();
             const delta = pivot.matrixWorld.clone().multiply(pivotStart);
+            if (solving) {
+                // The drag in the design's coordinates, and where it asks the
+                // grabbed point (and, turning, the cluster) to go.
+                const toDesign = mechanism.toDesign();
+                const change = toDesign.clone().multiply(delta).multiply(model.matrixWorld);
+                const point = solving.grabbed.clone().applyMatrix4(change).toArray();
+                const turn = gizmo.getMode() === 'rotate' ? change.clone().multiply(solving.pose).setPosition(0, 0, 0).elements.slice() : null;
+                solving.poses = mechanism.solver.drag(solving.poses, solving.k, { local: solving.local, point, turn });
+                mechanism.place(solving.poses);
+                return;
+            }
             for (const object of movers) {
                 const matrix = delta.clone().multiply(moverStarts.get(object))
                     .premultiply(object.parent.matrixWorld.clone().invert());
@@ -1007,7 +1170,19 @@ export function init(card, app = FUSION) {
             modeButtons.forEach((other) => other.setAttribute('aria-pressed', String(other === b)));
             fitGizmo();
         }));
+        // After a drag the solver followed, the gizmo goes back onto the
+        // joint (or the part's middle), wherever the drag left it.
+        gizmo.addEventListener('mouseUp', () => {
+            if (!solving) return;
+            solving = null;
+            const cluster = selected && mechanism ? mechanism.clusterOf(selected) : null;
+            if (cluster) motion = mechanism.motion(cluster);
+            if (selected) placePivot();
+            fitGizmo();
+            render();
+        });
         resetButton.addEventListener('click', () => {
+            if (mechanism?.solver) mechanism.solver.reset();
             for (const [object, start] of home) {
                 object.position.copy(start.position);
                 const offset = explodedOffset(object);
@@ -1349,6 +1524,26 @@ export function init(card, app = FUSION) {
         // display mesh, with the mass the design's physical material gives.
         function showProperties(one) {
             const shown = one ? [one] : drawn.filter(({ object }) => isShown(object));
+            // Nothing solid shown (a G-code toolpath, a design of sketches):
+            // the size of what is drawn, and what the file says about itself.
+            if (!one && !shown.length) {
+                const box = new THREE.Box3();
+                // In the design's own axes, not the view's.
+                const toDesign = model.matrixWorld.clone().invert();
+                model.traverseVisible((o) => {
+                    if (!o.isLineSegments || !o.geometry || o.parent === marks || !within(o)) return;
+                    o.geometry.computeBoundingBox();
+                    box.union(o.geometry.boundingBox.clone().applyMatrix4(toDesign.clone().multiply(o.matrixWorld)));
+                });
+                const rows = [['Bodies', '0', 'Shown bodies (light bulb on)']];
+                if (!box.isEmpty()) {
+                    const size = box.getSize(new THREE.Vector3());
+                    rows.push(['Size', `${[size.x, size.y, size.z].map((v) => grouped(v * 10, 1)).join(' \u00d7 ')} mm`, 'Of the lines shown, along X, Y and Z']);
+                }
+                rows.push(...(design.details || []).map(([label, value]) => [label, value]));
+                showSheet({ icon: COMPONENT_ICON, title: 'Properties', name: design.name || design.rootName || 'Design', rows, note: 'Read-only.' });
+                return;
+            }
             // Each body's own material where the program gives one (Onshape),
             // else the design's (Fusion).
             const densityOf = (body) => body.density || design.material?.density || null;
@@ -1376,7 +1571,7 @@ export function init(card, app = FUSION) {
             if (closed && grams !== null) rows.push(['Mass', `${grouped(grams, 3)} g`, 'Volume times the physical material\'s density']);
             const exact = shown.every(({ body }) => body.volume != null);
             rows.push(['Volume', closed ? `${grouped(volume * 1000, 2)} mm\u00b3` : 'open mesh',
-                !closed ? 'A body here is not closed, so it has no volume to show' : exact ? `${app.name}'s own volume` : 'From the display mesh']);
+                !closed ? 'A body here isn\'t closed' : exact ? `${app.name}'s own volume` : 'From the display mesh']);
             rows.push(['Area', `${grouped(area * 100, 2)} mm\u00b2`, `${app.name}'s own surface area where the file names the body, else the display mesh's`]);
             const materials = [...new Set(shown.map(({ body }) => body.material).filter(Boolean))].join(', ');
             if (materials) rows.push(['Material', materials]);
@@ -1413,11 +1608,32 @@ export function init(card, app = FUSION) {
             icon: COMPONENT_ICON, object: model, onChange: changed,
         });
         tree.append(root.item);
-        const raw = new THREE.Box3().setFromObject(model);
-        const span = raw.isEmpty() ? 1 : raw.getSize(new THREE.Vector3()).length() / 4;
+        // The design's size, from its bodies' and sketches' own points: the
+        // model is still empty here (its parts are added below), and the
+        // origin's axes and the grid's steps are sized from this.
+        const raw = new THREE.Box3();
+        const spread = (values) => {
+            if (!values || values.length < 3) return;
+            const box = new THREE.Box3().setFromArray(values);
+            if (Number.isFinite(box.min.x) && Number.isFinite(box.max.x)) raw.union(box);
+        };
+        for (const component of components) {
+            for (const body of component.bodies) spread(body.triangles);
+            for (const sketch of component.sketches) spread(sketch.lines);
+        }
+        const span = raw.isEmpty() ? 1 : Math.max(raw.getSize(new THREE.Vector3()).length() / 4, 1e-3);
 
         const settings = entry({ label: 'Document Settings', icon: FOLDER_ICON, open: false });
         settings.children.append(setLeaf(entry({ label: `Units: ${unit}`, icon: SETTING_ICON })).item);
+        // Who made the file and when, as the file itself says (dates are
+        // as saved, in the saver's own time zone where none is given).
+        if (design.details?.length) {
+            settings.children.append(setLeaf(entry({ label: 'File details', icon: SETTING_ICON, note: String(design.details.length),
+                onSelect: () => showSheet({ icon: SETTING_ICON, title: 'File details', name: design.name || design.rootName || '',
+                    rows: design.details.map(([label, value]) => [label, value]),
+                    note: 'As the file records them, not proof of who made it.' }),
+                selectTitle: 'Who saved the file, and when' })).item);
+        }
         // Every parameter the design saved, as Fusion's Change Parameters
         // lists them (read-only).
         // A timeline loaded on request adds this once it arrives.
@@ -1427,8 +1643,15 @@ export function init(card, app = FUSION) {
             settings.children.append(setLeaf(entry({ label: 'Parameters', icon: SETTING_ICON, note: String(parameters.length),
                 onSelect: () => showSheet({ icon: SETTING_ICON, title: 'Parameters', name: `${parameters.length} saved`,
                     rows: parameters.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
-                        .map((parameter) => [`${parameter.name} \u00b7 ${parameter.step.name}`, parameter.expression, roleLabel(parameter.role)]),
-                    note: 'Read-only, as saved: each parameter, the feature it belongs to and its expression. Hover a row for what it sets.' }),
+                        .map((parameter) => {
+                            // FreeCAD's parameters are named by what they set
+                            // (their role) and carry any formula as "= ...".
+                            const formula = parameter.name?.startsWith('= ');
+                            const label = (formula ? '' : parameter.name) || parameter.role || '';
+                            return [label ? `${label} \u00b7 ${parameter.step.name}` : parameter.step.name,
+                                formula ? `${parameter.expression} ${parameter.name}` : parameter.expression, roleLabel(parameter.role)];
+                        }),
+                    note: 'Read-only, as saved. Hover a row for details.' }),
                 selectTitle: 'List every parameter in the design' })).item);
         };
         if (design.timeline) listParameters(design.timeline);
@@ -1441,7 +1664,7 @@ export function init(card, app = FUSION) {
         }
         if (pictureUrl) {
             views.children.append(setLeaf(entry({ label: 'Saved picture', icon: PICTURE_ICON,
-                onSelect: () => showPicture(), selectTitle: 'Show the picture Fusion saved with the design' })).item);
+                onSelect: () => showPicture(), selectTitle: 'The picture saved with the design' })).item);
         }
         root.children.append(views.item);
         if (fusion) {
@@ -1471,6 +1694,29 @@ export function init(card, app = FUSION) {
         }
 
         const copies = new Map();
+        // A component's Sketches folder, hidden to start, as a finished
+        // design usually has them: the bodies are what a reviewer looks at
+        // first. A design with no bodies at all shows its sketches, since
+        // they are all there is. Onshape's come later, with its feature list.
+        const noBodies = !components.some((c) => c.bodies.length);
+        function addSketches(list, group, parent) {
+            const sketches = new THREE.Group();
+            sketches.visible = noBodies;
+            group.add(sketches);
+            // A drawing's layers or a print's kinds of move are what it is
+            // made of, so their folder is named for them and starts open.
+            const folder = entry({ label: design.sketchFolder || 'Sketches', icon: FOLDER_ICON, object: sketches, onChange: changed,
+                open: Boolean(design.sketchFolder), note: String(list.length) });
+            parent.append(folder.item);
+            list.forEach((sketch, k) => {
+                const name = sketch.name || `Sketch (${k + 1})`;
+                const object = sketchObject(sketch, name);
+                sketches.add(object);
+                if (sketch.name && sketch.lines) sketchesByName.set(sketch.name, object);
+                folder.children.append(setLeaf(entry({ label: name, icon: ICONS.sketch, object, onChange: changed })).item);
+            });
+        }
+        const allHidden = components.some((c) => c.bodies.length) && components.every((c) => c.bodies.every((b) => b.hidden));
         components.forEach((component, index) => {
             const group = new THREE.Group();
             model.add(group);
@@ -1506,8 +1752,9 @@ export function init(card, app = FUSION) {
                     let object = null;
                     if (body) {
                         object = bodyObject(body, name);
-                        // Drawn, but hidden as it was when the file was saved.
-                        if (body.hidden) object.visible = false;
+                        // Drawn, but hidden as it was when the file was saved,
+                        // unless every body was: an empty view helps no one.
+                        if (body.hidden && !allHidden) object.visible = false;
                         bodies.add(object);
                         meshes.push(object.children[0]);
                     }
@@ -1521,23 +1768,7 @@ export function init(card, app = FUSION) {
                     folder.children.append(node.item);
                 }
             }
-            if (component.sketches.length) {
-                // Hidden to start, as a finished design usually has them: the
-                // bodies are what a reviewer looks at first.
-                const sketches = new THREE.Group();
-                sketches.visible = false;
-                group.add(sketches);
-                const folder = entry({ label: 'Sketches', icon: FOLDER_ICON, object: sketches, onChange: changed,
-                    open: false, note: String(component.sketches.length) });
-                parent.append(folder.item);
-                component.sketches.forEach((sketch, k) => {
-                    const name = sketch.name || `Sketch (${k + 1})`;
-                    const object = sketchObject(sketch, name);
-                    sketches.add(object);
-                    if (sketch.name && sketch.lines) sketchesByName.set(sketch.name, object);
-                    folder.children.append(setLeaf(entry({ label: name, icon: ICONS.sketch, object, onChange: changed })).item);
-                });
-            }
+            if (component.sketches.length) addSketches(component.sketches, group, parent);
             if (component.planes?.length) {
                 // The design's own construction planes, hidden to start like
                 // the sketches; the timeline lights one up as it does a sketch.
@@ -1574,7 +1805,9 @@ export function init(card, app = FUSION) {
         // From the given direction (the view's, with up as up), or the home view.
         function fit(direction) {
             tween++;
-            const from = (direction instanceof THREE.Vector3 ? direction : new THREE.Vector3(1, 0.8, 1)).clone().normalize();
+            // Home is from above for a flat drawing (a DXF), else at an angle.
+            const home = design.flat ? new THREE.Vector3(0, 1, 0.001) : new THREE.Vector3(1, 0.8, 1);
+            const from = (direction instanceof THREE.Vector3 ? direction : home).clone().normalize();
             model.rotation.x = zUp ? -Math.PI / 2 : 0;
             model.updateMatrixWorld(true);
             if (selected) placePivot();
@@ -1602,7 +1835,7 @@ export function init(card, app = FUSION) {
             camera.updateProjectionMatrix();
             controls.target.copy(sphere.center);
             controls.update();
-            upButton.textContent = zUp ? 'Z up' : 'Y up';
+            relabel(upButton, zUp ? 'Z up' : 'Y up');
             render();
         }
 
@@ -1649,7 +1882,9 @@ export function init(card, app = FUSION) {
                     vec2 p = vWorld.xz;
                     float pixel = max(fwidth(p.x), fwidth(p.y));
                     float a = lines(p, minor) * (1.0 - smoothstep(minor * 0.08, minor * 0.25, pixel)) * 0.55;
-                    float b = lines(p, major) * 0.8;
+                    // The ten-step lines fade too where they crowd, as on a
+                    // large design seen at a low angle, or they fill in grey.
+                    float b = lines(p, major) * (1.0 - smoothstep(major * 0.08, major * 0.25, pixel)) * 0.8;
                     vec2 d = abs(p - centre) / extent;
                     float edge = 1.0 - smoothstep(0.7, 1.0, max(d.x, d.y));
                     // The axes through the origin, a little wider: X along
@@ -1909,7 +2144,7 @@ export function init(card, app = FUSION) {
         function setProjection(ortho) {
             const from = camera;
             const to = ortho ? orthographic : perspective;
-            projectionButton.textContent = ortho ? 'Orthographic' : 'Perspective';
+            relabel(projectionButton, ortho ? 'Orthographic' : 'Perspective');
             if (from === to) return;
             tween++;
             const offset = from.position.clone().sub(controls.target);
@@ -2040,8 +2275,9 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
             open.set(false);
             return true;
         });
-        function menuItem(menu, label, role, onChoose, title = '') {
+        function menuItem(menu, label, role, onChoose, title = '', icon = '', key = '') {
             const item = el('button', 'rv-fusion-menu-item', label);
+            if (icon || key) decorate(item, icon, key);
             item.type = 'button';
             item.setAttribute('role', role);
             if (title) item.title = title;
@@ -2056,10 +2292,10 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         // Fusion's visual styles, the ones a reviewer uses.
         const displayMenu = tools.querySelector('[data-fusion-display-menu]');
         const STYLES = [
-            ['edges', 'Shaded with edges', 'Faces and the edges between them, as Fusion opens a design'],
-            ['shaded', 'Shaded', 'Faces only, without edge lines'],
-            ['wireframe', 'Wireframe', 'Edges only: see every edge, including ones behind faces'],
-            ['xray', 'X-ray', 'See-through faces, to look inside a body'],
+            ['edges', 'Shaded with edges', 'Faces and edges'],
+            ['shaded', 'Shaded', 'Faces only'],
+            ['wireframe', 'Wireframe', 'Edges only, hidden ones too'],
+            ['xray', 'X-ray', 'See-through faces'],
         ];
         const styleItems = STYLES.map(([value, label, title]) => {
             const item = menuItem(displayMenu, label, 'menuitemradio', () => setStyle(value), title);
@@ -2073,7 +2309,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         }
         styleItems.forEach((item) => item.setAttribute('aria-checked', String(item.dataset.value === style)));
         displayMenu.append(el('span', 'rv-fusion-menu-line'));
-        menuItem(displayMenu, 'Capture image', 'menuitem', capture, 'Save what the viewer shows as a PNG picture');
+        menuItem(displayMenu, 'Capture image', 'menuitem', capture, 'Save the view as a PNG', TOOL_ICONS.capture);
 
         // Saves the view as a PNG on a white background, named for the design.
         function capture() {
@@ -2129,7 +2365,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         }
         beforeRender.push(placeCut);
         const sectionItem = menuItem(inspectMenu, 'Section analysis', 'menuitemcheckbox', () => setSection(!cut.plane),
-            'Cut the model open along a plane (S)');
+            'Cut the model open along a plane', TOOL_ICONS.section, 'S');
         function setSection(on) {
             if (on && !cut.plane) {
                 section.box = designBox();
@@ -2204,7 +2440,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
             const list = el('dl', 'rv-fusion-params');
             list.append(row);
             body.append(axes, slider, list, el('p', 'rv-fusion-dialog-note',
-                'The cut faces are painted red. Measuring ignores what is cut away.'));
+                'Cut faces are red. Measuring skips what is cut away.'));
             sectionPanel.replaceChildren(head, body);
         }
         escapes.push(() => {
@@ -2220,7 +2456,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         const overhangPanel = card.querySelector('[data-fusion-overhang-panel]');
         const overhang = { on: false, angle: 45, key: '', stats: null };
         const overhangItem = menuItem(inspectMenu, 'Overhang analysis', 'menuitemcheckbox', () => setOverhang(!overhang.on),
-            'Colour the faces a 3D printer would need supports for (O)');
+            'Colour faces that need supports', TOOL_ICONS.overhang, 'O');
         overhangItem.setAttribute('aria-checked', 'false');
         function bedY() {
             let lowest = Infinity;
@@ -2309,13 +2545,13 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
                 list.append(item);
             };
             const share = (part) => (stats.total ? ` (${((part / stats.total) * 100).toFixed(1)}%)` : '');
-            row('Overhang angle', `${overhang.angle}\u00b0`, 'Faces leaning out further than this from upright need supports; most printers manage 45\u00b0');
+            row('Overhang angle', `${overhang.angle}\u00b0`, 'Steeper faces need supports. Most printers manage 45\u00b0');
             if (stats) {
                 row('Needs support', `${(stats.support * 100).toFixed(0)} mm\u00b2${share(stats.support)}`, 'Down-facing area steeper than the overhang angle', 'support');
                 row('On the build plate', `${(stats.contact * 100).toFixed(0)} mm\u00b2`, 'Flat area resting on the plate at the lowest point', 'contact');
             }
             body.append(slider, list, el('p', 'rv-fusion-dialog-note',
-                'Printed the way up it is shown. Turn it with the up button or move the bodies to try another way up.'));
+                'Printed as shown. Use the up button to try another way up.'));
             overhangPanel.replaceChildren(head, body);
         }
         afterRender.push(() => {
@@ -2341,7 +2577,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         const explodePanel = card.querySelector('[data-fusion-explode-panel]');
         const explode = { on: false, amount: 0, parts: [] };
         const explodeItem = menuItem(inspectMenu, 'Exploded view', 'menuitemcheckbox', () => setExplode(!explode.on),
-            'Pull the parts apart to see how they fit together (E)');
+            'Pull the parts apart', TOOL_ICONS.explode, 'E');
         explodeItem.setAttribute('aria-checked', 'false');
         function explodeParts() {
             const groups = componentGroups.slice(1).filter((g) => g && g.children.length);
@@ -2404,7 +2640,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
                     applyExplode();
                 });
                 body.append(slider, el('p', 'rv-fusion-dialog-note',
-                    `${explode.parts.length} parts, pulled out from the middle of the design. Closing this puts them back.`));
+                    `${explode.parts.length} parts pulled apart. Close to put them back.`));
                 explodePanel.replaceChildren(head, body);
                 if (!explode.amount) { explode.amount = 0.4; slider.value = '40'; }
             }
@@ -2436,7 +2672,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         function setIsolate(on) {
             isolated = on ? selected : null;
             isolateButton.setAttribute('aria-pressed', String(Boolean(isolated)));
-            isolateButton.textContent = isolated ? 'Show all' : 'Isolate';
+            relabel(isolateButton, isolated ? 'Show all' : 'Isolate');
             isolateButton.title = isolated ? 'Show everything again (I)' : 'Show only the selection (I)';
             if (overhang.on) overhang.key = '';
             // Frame what is left, from where the view is now.
@@ -2453,15 +2689,18 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         document.addEventListener('keydown', (event) => {
             if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
             if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName) || event.target.isContentEditable) return;
-            if (!hovered && !frame.contains(document.activeElement) && !frame.classList.contains('is-fullpage')) return;
+            if (!viewerKeys()) return;
             const key = event.key.toLowerCase();
             if (key === 's') setSection(!cut.plane);
             else if (key === 'o') setOverhang(!overhang.on);
             else if (key === 'i' && (selected || isolated)) setIsolate(!isolated);
             else if (key === 'e') setExplode(!explode.on);
             else return;
+            // Taken before the review page's own keys (S skips, E ends the
+            // session), as F is.
             event.preventDefault();
-        }, { signal: stop.signal });
+            event.stopPropagation();
+        }, { capture: true, signal: stop.signal });
 
         function resize() {
             const width = stage.clientWidth;
@@ -2492,6 +2731,13 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         }
 
         return {
+            // Sketches that arrive after the design (Onshape's), filed under
+            // the design itself.
+            addSketches(list) {
+                if (!list.length) return;
+                addSketches(list, componentGroups[0] || model, root.children);
+                changed();
+            },
             // Lights up the named sketch, or clears the light when there's none.
             pick(name) {
                 picked.clear();
@@ -2544,9 +2790,9 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
     function showPicture() {
         const image = el('img', 'rv-fusion-picture');
         image.src = pictureUrl;
-        image.alt = 'The picture Fusion saved of the design';
+        image.alt = 'The picture saved with the design';
         showSheet({ icon: PICTURE_ICON, title: 'Saved picture', name: 'from the file', nodes: [image],
-            note: 'Fusion renders this when the design is saved, so it shows the design as its owner last saw it.' });
+            note: app.name === 'Fusion' ? 'Saved by Fusion with the design.' : 'Saved with the file.' });
     }
 
     // A read-only take on Fusion's Edit Feature dialog.
@@ -2617,24 +2863,28 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         const load = button('rv-fusion-load-timeline', '', app.timelineButtonTitle || 'Load the timeline');
         load.removeAttribute('aria-label');
         load.textContent = app.timelineButton || 'Load the timeline';
+        decorate(load, TOOL_ICONS.list);
         label.replaceChildren(load);
         label.hidden = false;
         load.addEventListener('click', async () => {
             load.disabled = true;
-            load.textContent = 'Loading…';
+            relabel(load, 'Loading…');
             try {
-                const steps = await app.loadTimeline();
+                const answer = await app.loadTimeline();
                 if (destroyed) return;
+                const steps = Array.isArray(answer) ? answer : answer.steps;
+                const sketches = viewer && answer.sketches?.length ? answer.sketches : [];
+                if (sketches.length) viewer.addSketches(sketches);
                 design.timeline = steps;
                 label.replaceChildren();
                 label.hidden = true;
-                summarize();
+                summarize(sketches.length);
                 timelineArrived?.(steps);
                 timeline(steps, viewer);
             } catch (error) {
                 if (destroyed) return;
                 load.disabled = false;
-                load.textContent = app.timelineButton || 'Load the timeline';
+                relabel(load, app.timelineButton || 'Load the timeline');
                 label.append(` Couldn't load it: ${error.body?.message || error.message}`);
             }
         });

@@ -109,7 +109,7 @@ const LIBRARY = [
 // (color.p2m) and a tint otherwise.
 function appearances(bytes, from = 0, to = bytes.length) {
     const out = [];
-    for (let at = from; at + 8 <= to; at++) {
+    for (let at = bytes.indexOf(0x2e, from); at >= 0 && at + 8 <= to; at = bytes.indexOf(0x2e, at + 1)) {
         if (bytes[at] !== 0x2e || bytes[at + 2] !== 0x70 || bytes[at + 4] !== 0x32 || bytes[at + 6] !== 0x6d
             || bytes[at + 1] || bytes[at + 3] || bytes[at + 5] || bytes[at + 7]) continue;
         const end = at + 8;
@@ -292,30 +292,96 @@ export function readFeatures(xml) {
 
 // ---------- the part ----------
 
+// The material the part's configuration names, or null where it has none
+// ("Material <not specified>").
+function materialOf(xml) {
+    const value = xml.match(/Type="ConfigurationManager"[^>]*\bMaterial="([^"]*)"/)?.[1];
+    const material = value ? unescape(value).trim() : '';
+    return material && !/^Material <not specified>$/i.test(material) ? material : null;
+}
+
 // A part or, where the file is one, an assembly (see readSolidWorksAssembly
 // for `options`).
+// What SolidWorks keeps about the file itself: its length unit and who
+// saved it when, from docProps/ISolidWorksInformation.xml.
+// SolidWorks' length units (swLengthUnit_e) as the nearest the viewer has.
+const SW_LENGTH_UNITS = { 0: 'mm', 1: 'cm', 2: 'cm', 3: 'in', 4: 'in', 5: 'in', 8: 'mm', 9: 'in', 10: 'in' };
+async function fileDetails(sections) {
+    const bytes = await section(sections, 'docProps/ISolidWorksInformation.xml');
+    if (!bytes) return { unit: null, details: [] };
+    const xml = new TextDecoder().decode(bytes);
+    const values = new Map();
+    for (const [, name, value] of xml.matchAll(/<property name="([^"]*)" pid="\d+"[^>]*>\s*<vt:\w+>([^<]*)<\/vt:\w+>/g)) {
+        if (name) values.set(name, unescape(value).trim());
+    }
+    const detail = (label, key) => (values.get(key) ? [[label, values.get(key)]] : []);
+    // "Thursday, November 12, 2026 12:33:18 AM" as "2026-11-12 00:33",
+    // the saver's local time as written.
+    const when = (label, key) => {
+        const raw = values.get(key);
+        if (!raw) return [];
+        const t = new Date(raw.replace(/^[A-Za-z]+,\s*/, ''));
+        if (Number.isNaN(t.getTime())) return [[label, raw]];
+        const pad = (n) => String(n).padStart(2, '0');
+        return [[label, `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())} ${pad(t.getHours())}:${pad(t.getMinutes())}`]];
+    };
+    // The file's own custom properties (Description, Part number,
+    // Material, ...), where they hold text rather than a link to a value
+    // SolidWorks works out ("SW-Mass@...").
+    const custom = [];
+    const customXml = await section(sections, 'docProps/custom.xml').catch(() => null);
+    if (customXml) {
+        const xml = new TextDecoder().decode(customXml);
+        for (const [, name, value] of xml.matchAll(/<property name="([^"]+)" pid="\d+"[^>]*>\s*<vt:\w+>([^<]*)<\/vt:\w+>/g)) {
+            const text = unescape(value).trim();
+            if (text && !/^"?SW-[^"]*@/.test(text) && custom.length < 12) custom.push([unescape(name), text]);
+        }
+    }
+    return {
+        unit: SW_LENGTH_UNITS[values.get('SW_UnitsLinear')] || null,
+        details: [
+            ...detail('Title', 'SW-Title'),
+            ...detail('Author', 'SW-Author'),
+            ...when('Created', 'SW-Created Date'),
+            ...when('Last saved', 'SW-Last Saved Date'),
+            ...detail('Last saved by', 'SW-Last Saved By'),
+            ...detail('Configuration', 'SW-Configuration Name'),
+            ...detail('Comments', 'SW-Comments'),
+            ...detail('Keywords', 'SW-Keywords'),
+            ...custom,
+        ],
+    };
+}
+
 export async function readSolidWorksFile(buffer, options = {}) {
     const sections = listSections(new Uint8Array(buffer));
     if (sections.has('swXmlContents/COMPINSTANCETREE')) return readSolidWorksAssembly(buffer, options);
     const lists = await section(sections, 'Contents/DisplayLists');
     const faces = lists ? readFaces(lists) : [];
-    if (!faces.length) throw new Error('it was saved without display data, so there is nothing to draw. Open it in SolidWorks and save it again');
+    if (!faces.length) throw new Error('it has no display data. Saving it again in SolidWorks adds it');
     const mesh = meshOf(faces, faceColours(lists, faces));
     const body = paint(bodyFrom([mesh], TO_CM), mesh.colours);
     body.name = 'Body1';
     const keywords = await section(sections, 'swXmlContents/KeyWords');
     const xml = keywords ? new TextDecoder().decode(keywords) : '';
     const name = xml.match(/<Keywords\b[^>]*\bName="([^"]*)"/)?.[1];
+    const material = materialOf(xml);
+    if (material) body.material = material;
+    const { unit, details } = await fileDetails(sections);
     return {
         name: name ? unescape(name) : null,
         rootName: null,
         references: [],
+        unit,
+        details,
         components: [{ name: null, bodies: [body], sketches: [], hidden: [] }],
         timeline: readFeatures(xml),
         hiddenBodies: [],
         // Parts and assemblies start Z up. The up button switches to Y up,
         // which is how SolidWorks itself shows them.
         upAxis: 'z',
+        // The picture SolidWorks saves with the file.
+        picture: await previewBytes(sections),
     };
 }
 
@@ -340,9 +406,11 @@ function strings(bytes) {
 }
 
 function find(bytes, needle, from = 0) {
-    outer: for (let at = from; at + needle.length <= bytes.length; at++) {
-        for (let k = 0; k < needle.length; k++) if (bytes[at + k] !== needle[k]) continue outer;
-        return at;
+    // The typed array's own indexOf finds each candidate first byte.
+    for (let at = bytes.indexOf(needle[0], from); at >= 0 && at + needle.length <= bytes.length; at = bytes.indexOf(needle[0], at + 1)) {
+        let k = 1;
+        while (k < needle.length && bytes[at + k] === needle[k]) k++;
+        if (k === needle.length) return at;
     }
     return -1;
 }
@@ -510,7 +578,7 @@ export async function readSolidWorksAssembly(buffer, { part = null, status = () 
     const treeBytes = await section(sections, 'swXmlContents/COMPINSTANCETREE');
     const tree = treeBytes ? new TextDecoder().decode(treeBytes) : '';
     const directoryBytes = await section(sections, 'FaceTessellations/Directory');
-    if (!tree || !directoryBytes) throw new Error('it was saved without the display data of its parts, so there is nothing to draw. Open it in SolidWorks and save it again');
+    if (!tree || !directoryBytes) throw new Error('its parts have no display data. Saving it again in SolidWorks adds it');
 
     // Which part file each component is, by the model it refers to.
     const files = new Map([...tree.matchAll(/<swFile\b([^>]*)>/g)].map(([, text]) => attributes(text)).map((a) => [a.id, a.swPath || '']));
@@ -574,11 +642,15 @@ export async function readSolidWorksAssembly(buffer, { part = null, status = () 
         const after = label ? labels.find((s) => s.at > label.at) : null;
         const marks = label ? listMarks.filter((m) => m.rgb && m.at > label.at && (!after || m.at < after.at)) : [];
         let colours = null;
+        let material = null;
         const file = (models.get(reference.swModelRef) || '').split(/[\\/]/).pop();
         const partBuffer = part && file ? await part(file).catch(() => null) : null;
         if (partBuffer) {
             try {
-                const partLists = await section(listSections(new Uint8Array(partBuffer)), 'Contents/DisplayLists');
+                const partSections = listSections(new Uint8Array(partBuffer));
+                const partLists = await section(partSections, 'Contents/DisplayLists');
+                const partWords = await section(partSections, 'swXmlContents/KeyWords');
+                material = partWords ? materialOf(new TextDecoder().decode(partWords)) : null;
                 const partFaces = partLists ? readFaces(partLists) : [];
                 const own = new Set(partLists ? appearances(partLists).map((m) => m.name) : []);
                 const added = marks.find((m) => !own.has(m.name));
@@ -590,8 +662,9 @@ export async function readSolidWorksAssembly(buffer, { part = null, status = () 
         }
         if (!colours) colours = faces.map(() => (marks[0] ? marks[0].rgb : null));
         const mesh = meshOf(faces, colours);
-        const body = paint(bodyFrom([mesh], matrix), mesh.colours);
+        const body = paint(bodyFrom([mesh], matrix, { edges: false }), mesh.colours);
         body.name = reference.swName;
+        if (material) body.material = material;
         // No edge lines: in an assembly, the edges of parts just inside
         // another show through its surface as specks. Faces still measure.
         body.edges = null;
@@ -620,21 +693,35 @@ export async function readSolidWorksAssembly(buffer, { part = null, status = () 
     // fixes the first part put in an assembly unless told otherwise, so
     // that one holds still and the rest move about it.
     const grounded = joints.length && components.length > 1 ? [1] : [];
+    const { unit, details } = await fileDetails(sections);
     return {
         joints,
         grounded,
         name: name ? unescape(name) : null,
         rootName: null,
         references: [],
+        unit,
+        details,
         components,
         timeline: readFeatures(xml),
         hiddenBodies: [],
         // Z up, like parts.
         upAxis: 'z',
+        // The picture SolidWorks saves with the file.
+        picture: await previewBytes(sections),
     };
 }
 
 // The picture SolidWorks saved with the file, as a PNG, or null.
+async function previewBytes(sections) {
+    try {
+        const png = await section(sections, 'PreviewPNG');
+        return png && png[0] === 0x89 && png[1] === 0x50 ? png : null;
+    } catch {
+        return null;
+    }
+}
+
 export async function readPreviewImage(buffer) {
     const sections = listSections(new Uint8Array(buffer));
     const png = await section(sections, 'PreviewPNG');

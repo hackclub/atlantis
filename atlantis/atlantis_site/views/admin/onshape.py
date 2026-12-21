@@ -42,8 +42,9 @@ MESSAGES = {
 	"missing": "Onshape couldn't find this document or tab. The link may be out of date.",
 	"limited": "Onshape says the API allowance for your account is used up for now.",
 	"failed": "Couldn't read this document from Onshape. Try again in a moment.",
+	"slow": "Onshape is taking a while to prepare this tab. Open it again in a moment and it will pick up where it left off.",
 }
-STATUS = {"connect": 401, "reconnect": 401, "forbidden": 403, "missing": 404, "limited": 429, "failed": 502}
+STATUS = {"connect": 401, "reconnect": 401, "forbidden": 403, "missing": 404, "limited": 429, "failed": 502, "slow": 503}
 
 
 def _safe_next(request, raw):
@@ -199,5 +200,5 @@ def onshape_features(request, project_id, element_id):
 	def read(caller, ref, tab, tabs):
 		if tab["type"] != onshape.PART_STUDIO:
 			raise onshape.OnshapeError("missing", "Only a Part Studio has a feature list")
-		return {"features": onshape.part_studio_features(caller, ref, tab)}
+		return onshape.part_studio_history(caller, ref, tab)
 	return _tab_request(request, project_id, element_id, read)

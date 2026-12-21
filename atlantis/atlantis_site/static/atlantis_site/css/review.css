@@ -2748,6 +2748,17 @@ html.rv-fusion-locked { overflow: hidden; }
     background: var(--fu-backdrop);
 }
 
+/* In a narrow viewer the toolbar keeps to icons (names in the tooltips),
+   so it stays on one or two rows and clear of the ViewCube. */
+.root-page .rv-fusion-stage { container: rv-fusion-stage / inline-size; }
+@container rv-fusion-stage (max-width: 780px) {
+    .root-page .rv-fusion-tools > .rv-fusion-tool:has(.rv-fusion-icon) .rv-fusion-label,
+    .root-page .rv-fusion-tools > .rv-fusion-tool kbd,
+    .root-page .rv-fusion-tool-menu > .rv-fusion-tool .rv-fusion-label { display: none; }
+    .root-page .rv-fusion-tools > .rv-fusion-tool,
+    .root-page .rv-fusion-tool-menu > .rv-fusion-tool { padding: 4px 6px; }
+}
+
 .root-page .rv-fusion-stage canvas {
     display: block;
     cursor: grab;
@@ -2962,6 +2973,32 @@ html.rv-fusion-locked { overflow: hidden; }
 }
 
 .root-page .rv-fusion-tool:hover { background: var(--fu-panel-solid); border-color: var(--fu-pick-line); }
+
+/* Icon, words and keycap in a toolbar button or menu item. */
+.root-page .rv-fusion-tool,
+.root-page .rv-fusion-menu-item { display: inline-flex; align-items: center; gap: 5px; }
+.root-page .rv-fusion-icon { display: inline-flex; flex: none; opacity: .8; }
+.root-page .rv-fusion-icon svg { width: 13px; height: 13px; }
+.root-page .rv-fusion-menu-item .rv-fusion-label { flex: 1; }
+.root-page .rv-fusion-tool kbd,
+.root-page .rv-fusion-menu-item kbd {
+    display: inline-block;
+    min-width: 15px;
+    padding: 0 3px;
+    border: 1px solid var(--fu-line);
+    border-bottom-width: 2px;
+    border-radius: 3px;
+    color: var(--fu-ink);
+    opacity: .7;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 9.5px;
+    line-height: 1.4;
+    text-align: center;
+}
+@media (hover: none) {
+    .root-page .rv-fusion-tool kbd,
+    .root-page .rv-fusion-menu-item kbd { display: none; }
+}
 .root-page .rv-fusion-tool[aria-pressed="true"] { background: var(--fu-pick); border-color: var(--fu-pick-line); }
 
 /* The Display and Inspect menus in the toolbar. */
@@ -3207,6 +3244,9 @@ html.rv-fusion-locked { overflow: hidden; }
 
 /* A timeline loaded on request (Onshape's feature list). */
 .root-page .rv-fusion-load-timeline {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     margin-right: 8px;
     padding: 4px 10px;
     border: 1px solid var(--fu-line);
@@ -3322,6 +3362,18 @@ html.rv-fusion-locked { overflow: hidden; }
 }
 .root-page .rv-zip-viewer-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .root-page .rv-zip-viewer-summary { color: var(--fu-ink-3); white-space: nowrap; }
+.root-page button.rv-zip-save {
+    margin-left: auto;
+    align-self: center;
+    display: inline-flex;
+    padding: 3px;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: var(--fu-ink-3);
+    cursor: pointer;
+}
+.root-page button.rv-zip-save:hover:not(:disabled) { color: var(--oc-tide); background: none; }
 
 /* A text file from the archive, as it is. */
 .root-page .rv-zip-image {
@@ -3661,6 +3713,7 @@ html.rv-fusion-locked { overflow: hidden; }
     cursor: pointer;
 }
 .root-page .rv-onshape-hint { font-size: 11.5px; color: var(--fu-ink-3); }
+.root-page .rv-onshape-icon { flex: none; margin-right: 5px; vertical-align: -2px; }
 .root-page .rv-onshape-tabs {
     display: flex;
     gap: 2px;
