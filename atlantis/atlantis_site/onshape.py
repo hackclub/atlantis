@@ -8,8 +8,9 @@ compact copy of that.
 
 Whose identity: a pool's. Anyone signed in to the site can add their Onshape
 account by pasting in an API key pair that may only read documents, and the
-preview takes the accounts in turn, so its calls are spread over everyone's
-plan allowance rather than one shared key's. The site counts the calls each account makes
+preview takes the
+accounts in turn, so its calls are spread over everyone's plan allowance
+rather than one shared key's. The site counts the calls each account makes
 against its allowance, without asking Onshape. A site-wide API key pair, if
 one is configured, stands in when the pool has nothing left.
 
@@ -23,9 +24,10 @@ minutes for a workspace; a version or microversion link never changes, so its
 list is kept as long as anything else.
 
 Everything here is read-only: nothing in this module sends the API anything
-but GETs. Keys are stored the way the Lapse and HCA tokens are —
-Fernet-encrypted at rest, never rendered, never sent anywhere: they only sign
-requests. Accounts connected earlier with an
+but GETs and the read-only FeatureScript evaluation (a POST that runs a
+script against the model and changes nothing). Keys are stored the way the
+Lapse and HCA tokens are — Fernet-encrypted at rest, never rendered, never
+sent anywhere: they only sign requests. Accounts connected earlier with an
 OAuth token keep it, renewed as before.
 """
 
@@ -212,7 +214,7 @@ def check_keys(access, secret):
 	caller = Caller(None)
 	path = f"/api/{API_VERSION}/documents"
 	query = urlencode({"limit": "1"})
-	headers = {"Accept": _ACCEPT, **caller._signed(path, query, (access, secret))}
+	headers = {"Accept": _ACCEPT, **caller._signed(path, query, "get", (access, secret))}
 	response = Caller._fetch(f"{_api_base()}{path}?{query}", headers)
 	if not isinstance(response, Exception) and response.status_code == 401:
 		raise OnshapeError("reconnect", "Onshape doesn't know these keys")
@@ -269,14 +271,14 @@ class Caller:
 			account.save(update_fields=["encrypted_token", "expires_at", "updated_at"])
 		return f"Bearer {account.token().get('access_token', '')}"
 
-	def _signed(self, path, query, keys=None):
+	def _signed(self, path, query, method="get", keys=None):
 		"""Onshape's HMAC request signature, with `keys` (access, secret) or
 		the site's own."""
 		access, secret = keys or (settings.ONSHAPE_ACCESS_KEY, settings.ONSHAPE_SECRET_KEY)
 		nonce = secrets.token_hex(13)
 		date = formatdate(usegmt=True)
 		content_type = "application/json"
-		text = "\n".join(["get", nonce, date, content_type, path, query, ""]).lower()
+		text = "\n".join([method, nonce, date, content_type, path, query, ""]).lower()
 		digest = hmac.new(secret.encode(), text.encode(), hashlib.sha256).digest()
 		signature = base64.b64encode(digest).decode()
 		return {
@@ -286,20 +288,24 @@ class Caller:
 			"Authorization": f"On {access}:HmacSHA256:{signature}",
 		}
 
-	def _headers(self, full_path, query, bearer):
+	def _headers(self, full_path, query, bearer, method="get"):
 		headers = {"Accept": _ACCEPT}
 		keys = self._account_keys()
 		if keys:
-			headers.update(self._signed(full_path, query, keys))
+			headers.update(self._signed(full_path, query, method, keys))
 		elif bearer:
 			headers["Authorization"] = bearer
+			if method != "get":
+				headers["Content-Type"] = "application/json"
 		else:
-			headers.update(self._signed(full_path, query))
+			headers.update(self._signed(full_path, query, method))
 		return headers
 
 	@staticmethod
-	def _fetch(url, headers, timeout=_TIMEOUT):
+	def _fetch(url, headers, timeout=_TIMEOUT, body=None):
 		try:
+			if body is not None:
+				return requests.post(url, headers=headers, json=body, timeout=timeout, allow_redirects=False)
 			return requests.get(url, headers=headers, timeout=timeout, allow_redirects=False)
 		except requests.RequestException as exc:
 			return exc
@@ -329,12 +335,17 @@ class Caller:
 
 	def many(self, requests_):
 		"""GET each (path, params) at the same time and return, in order, each
-		one's JSON or the OnshapeError it stands for. Only the HTTP runs in
-		threads; the token, the counting and any database writes stay here."""
+		one's JSON or the OnshapeError it stands for; a (path, params, body)
+		POSTs the body instead (Onshape's read-only FeatureScript evaluation
+		is a POST). Only the HTTP runs in threads; the token, the counting and
+		any database writes stay here."""
 		if not requests_:
 			return []
 		prepared = []
-		for path, params in requests_:
+		bodies = []
+		for request in requests_:
+			path, params = request[0], request[1]
+			bodies.append(request[2] if len(request) > 2 else None)
 			full_path = f"/api/{API_VERSION}{path}"
 			query = urlencode(params or {})
 			prepared.append((full_path, query, f"{_api_base()}{full_path}" + (f"?{query}" if query else "")))
@@ -348,16 +359,16 @@ class Caller:
 					answers[k] = OnshapeError("slow", f"No time left to ask Onshape for {prepared[k][0]}")
 				break
 			timeout = min(_TIMEOUT, left)
-			jobs = [(k, self._headers(prepared[k][0], prepared[k][1], bearer)) for k in pending]
+			jobs = [(k, self._headers(prepared[k][0], prepared[k][1], bearer, "get" if bodies[k] is None else "post")) for k in pending]
 			if len(jobs) == 1:
 				self.calls += 1
 				k, headers = jobs[0]
-				answers[k] = self._fetch(prepared[k][2], headers, timeout)
+				answers[k] = self._fetch(prepared[k][2], headers, timeout, bodies[k])
 			else:
 				# Waits no longer than the time left: what is still running
 				# then is reported as slow, and its thread finishes on its own.
 				pool = ThreadPoolExecutor(max_workers=min(_PARALLEL, len(jobs)))
-				futures = {k: pool.submit(self._fetch, prepared[k][2], headers, timeout) for k, headers in jobs}
+				futures = {k: pool.submit(self._fetch, prepared[k][2], headers, timeout, bodies[k]) for k, headers in jobs}
 				wait(list(futures.values()), timeout=left)
 				pool.shutdown(wait=False, cancel_futures=True)
 				# Only the requests that were sent count against the allowance.
@@ -887,22 +898,35 @@ ROLLBACK_LIMIT = 2000
 
 def part_studio_rollback(caller, ref, tab, index):
 	"""A Part Studio's parts as they were with the rollback bar after its
-	first `index` features, as Onshape's own rollback bar shows them: one
-	call, the first time anyone rolls to that place at this version; none
-	after. Names, materials and hidden parts come from the parts as they are
-	now, where the part is the same."""
+	first `index` features, as Onshape's own rollback bar shows them.
+
+	Onshape's meshes ignore the rollback bar, so this reads the parts' exact
+	shapes there instead (their faces' surfaces, the edges round each face
+	and the loops they make) and the page meshes them, reusing the meshes of
+	faces that are still the same at the end. One call, the first time
+	anyone rolls to that place at this version; none after. Names,
+	materials and hidden parts come from the parts as they are now, where
+	the part is the same."""
 	index = max(0, min(int(index), ROLLBACK_LIMIT))
 	version = tab["microversion"] or ref["wvmid"]
 	key = f"onshape:rollback:{ref['did']}:{tab['id']}:{version}:{index}"
 	cached = _remembered(key)
 	if cached is not None:
 		return {"bodies": cached["bodies"], "index": index}
-	path, params = _mesh_requests(ref["did"], ref["wvm"], ref["wvmid"], tab["id"])[0]
-	faces = caller.many([(path, {**params, "rollbackBarIndex": str(index)})])[0]
-	if isinstance(faces, OnshapeError):
-		_remember_failure(key, faces)
-		raise faces
-	bodies = _bodies_from_faces(faces)
+	base = f"{_wvm_path(ref['did'], ref['wvm'], ref['wvmid'])}/e/{tab['id']}"
+	at = {"rollbackBarIndex": str(index)}
+	details, splines = caller.many([
+		(f"/partstudios{base}/bodydetails", {**at, "includeGeometricData": "true", "includeSurfaces": "true"}),
+		(f"/partstudios{base}/featurescript", at, {"script": _SPLINES_SCRIPT, "queries": {}}),
+	])
+	if isinstance(details, OnshapeError):
+		_remember_failure(key, details)
+		raise details
+	bodies = _shapes_from_details(details)
+	# The free-form faces' and curves' splines are a nicety: without them
+	# those faces are filled from their edges.
+	if not isinstance(splines, OnshapeError):
+		_add_splines(bodies, splines)
 	now = cache.get(_mesh_key(ref["did"], tab["id"], "", version)) or {}
 	known = {body.get("id"): body for body in now.get("bodies") or [] if isinstance(body, dict)}
 	for body in bodies:
@@ -913,6 +937,229 @@ def part_studio_rollback(caller, ref, tab, index):
 					body[field] = same[field]
 	_remember(key, {"bodies": bodies})
 	return {"bodies": bodies, "index": index}
+
+
+# FeatureScript, run read-only at the rollback bar, that gives the splines
+# Onshape's body details leave out: each face whose surface isn't a plane,
+# cylinder, cone, sphere or torus, as its B-spline surface, and each edge on
+# a spline or a curve of no named kind, as its B-spline curve. One line per
+# face or edge, numbers in metres:
+#   F id uDegree vDegree rational uPeriodic vPeriodic uCount vCount; uKnots; vKnots; x y z [w] ...
+#   E id degree rational periodic count; knots; x y z [w] ...
+_SPLINES_SCRIPT = """function(context is Context, queries) {
+	var out = [];
+	var named = [SurfaceType.PLANE, SurfaceType.CYLINDER, SurfaceType.CONE, SurfaceType.SPHERE, SurfaceType.TORUS];
+	for (var f in evaluateQuery(context, qOwnedByBody(qAllModifiableSolidBodies(), EntityType.FACE))) {
+		var d;
+		try silent { d = evSurfaceDefinition(context, { "face" : f }); }
+		if (d != undefined && isIn(d.surfaceType, named)) continue;
+		var a;
+		try silent { a = evApproximateBSplineSurface(context, { "face" : f }).bSplineSurface; }
+		if (a == undefined) continue;
+		var line = "F " ~ transientQueriesToStrings(f) ~ " " ~ toString(a.uDegree) ~ " " ~ toString(a.vDegree) ~ " " ~ (a.isRational ? "1" : "0") ~ " " ~ (a.isUPeriodic ? "1" : "0") ~ " " ~ (a.isVPeriodic ? "1" : "0") ~ " " ~ toString(size(a.controlPoints)) ~ " " ~ toString(size(a.controlPoints[0])) ~ ";";
+		for (var k in a.uKnots) line ~= " " ~ toString(k);
+		line ~= ";";
+		for (var k in a.vKnots) line ~= " " ~ toString(k);
+		line ~= ";";
+		for (var i = 0; i < size(a.controlPoints); i += 1) {
+			for (var j = 0; j < size(a.controlPoints[i]); j += 1) {
+				var p = a.controlPoints[i][j];
+				line ~= " " ~ toString(p[0] / meter) ~ " " ~ toString(p[1] / meter) ~ " " ~ toString(p[2] / meter);
+				if (a.isRational) line ~= " " ~ toString(a.weights[i][j]);
+			}
+		}
+		out = append(out, line);
+	}
+	for (var e in evaluateQuery(context, qOwnedByBody(qAllModifiableSolidBodies(), EntityType.EDGE))) {
+		var c;
+		try silent { c = evCurveDefinition(context, { "edge" : e }); }
+		if (c != undefined && c.curveType != CurveType.SPLINE && c.curveType != CurveType.OTHER) continue;
+		var b;
+		try silent { b = evApproximateBSplineCurve(context, { "edge" : e }); }
+		if (b == undefined) continue;
+		var line = "E " ~ transientQueriesToStrings(e) ~ " " ~ toString(b.degree) ~ " " ~ (b.isRational ? "1" : "0") ~ " " ~ (b.isPeriodic ? "1" : "0") ~ " " ~ toString(size(b.controlPoints)) ~ ";";
+		for (var k in b.knots) line ~= " " ~ toString(k);
+		line ~= ";";
+		for (var i = 0; i < size(b.controlPoints); i += 1) {
+			var p = b.controlPoints[i];
+			line ~= " " ~ toString(p[0] / meter) ~ " " ~ toString(p[1] / meter) ~ " " ~ toString(p[2] / meter);
+			if (b.isRational) line ~= " " ~ toString(b.weights[i]);
+		}
+		out = append(out, line);
+	}
+	return out;
+}"""
+
+
+def _spline_lines(answer):
+	"""The lines _SPLINES_SCRIPT returned, from Onshape's FeatureScript answer."""
+	result = answer.get("result") if isinstance(answer, dict) else None
+	values = result.get("value") if isinstance(result, dict) else None
+	return [str(item.get("value")) for item in values or [] if isinstance(item, dict) and isinstance(item.get("value"), str)]
+
+
+def _read_spline(line):
+	"""One line of _SPLINES_SCRIPT's answer as (kind, id, spline), or None."""
+	try:
+		head, *parts = line.split(";")
+		words = head.split()
+		kind, entity = words[0], words[1]
+		numbers = [[float(v) for v in part.split()] for part in parts]
+		if kind == "F" and len(numbers) == 3:
+			du, dv, rational, up, vp, nu, nv = (int(v) for v in words[2:9])
+			stride = 4 if rational else 3
+			if len(numbers[2]) != nu * nv * stride:
+				return None
+			return kind, entity, {"du": du, "dv": dv, "rational": bool(rational), "periodic": [bool(up), bool(vp)], "nu": nu, "nv": nv, "uKnots": numbers[0], "vKnots": numbers[1], "points": numbers[2]}
+		if kind == "E" and len(numbers) == 2:
+			degree, rational, periodic, count = (int(v) for v in words[2:6])
+			if len(numbers[1]) != count * (4 if rational else 3):
+				return None
+			return kind, entity, {"type": "BCURVE", "degree": degree, "rational": bool(rational), "periodic": bool(periodic), "knots": numbers[0], "controlPoints": numbers[1]}
+	except (ValueError, IndexError):
+		return None
+	return None
+
+
+def _add_splines(bodies, answer):
+	"""Puts the splines _SPLINES_SCRIPT found on the faces and edges they
+	belong to: a face gets "spline", an edge's curve becomes the spline."""
+	faces = {}
+	edges = {}
+	for line in _spline_lines(answer):
+		read = _read_spline(line)
+		if read:
+			(faces if read[0] == "F" else edges)[read[1]] = read[2]
+	for body in bodies:
+		brep = body["brep"]
+		for face in brep["faces"]:
+			if face["id"] in faces:
+				face["spline"] = faces[face["id"]]
+		for edge in brep["edges"]:
+			if edge.get("id") in edges:
+				edge["curve"] = edges[edge["id"]]
+
+
+def _vector(value):
+	"""A BTVector3d as [x, y, z] in metres, or None."""
+	if not isinstance(value, dict):
+		return None
+	try:
+		return [float(value.get("x", 0)), float(value.get("y", 0)), float(value.get("z", 0))]
+	except (TypeError, ValueError):
+		return None
+
+
+def _numbers(values, limit=60000):
+	"""A list of plain numbers, at most `limit` of them."""
+	out = []
+	for value in (values or [])[:limit] if isinstance(values, list) else []:
+		try:
+			out.append(float(value))
+		except (TypeError, ValueError):
+			return []
+	return out
+
+
+_GEOMETRY_NUMBERS = ("radius", "halfAngle", "majorRadius", "minorRadius")
+_GEOMETRY_VECTORS = ("origin", "normal", "axis", "direction", "majorAxis")
+
+
+def _geometry(value):
+	"""A surface's or curve's description, kept to what meshing it needs:
+	its type, points, directions and sizes, and a spline's control points
+	and knots (a swept surface's profile is such a spline)."""
+	if not isinstance(value, dict):
+		return None
+	out = {"type": str(value.get("type") or "")[:20]}
+	for field in _GEOMETRY_VECTORS:
+		vector = _vector(value.get(field))
+		if vector:
+			out[field] = vector
+	for field in _GEOMETRY_NUMBERS:
+		try:
+			if value.get(field) is not None:
+				out[field] = float(value[field])
+		except (TypeError, ValueError):
+			pass
+	if value.get("controlPoints"):
+		out["controlPoints"] = _numbers(value.get("controlPoints"))
+		out["knots"] = _numbers(value.get("knots"), 5000)
+		try:
+			out["degree"] = int(value.get("degree") or 0)
+		except (TypeError, ValueError):
+			out["degree"] = 0
+		out["rational"] = bool(value.get("isRational"))
+		out["periodic"] = bool(value.get("isPeriodic"))
+	if isinstance(value.get("profile"), dict):
+		out["profile"] = _geometry(value["profile"])
+	return out
+
+
+def _shapes_from_details(details):
+	"""Each part's exact shape from a bodydetails answer: per face its
+	surface, area, box and loops (edges by their place in the part's list,
+	and whether each runs the edge's way); per edge its curve and where it
+	starts, passes half and a quarter way, and ends. All in metres."""
+	bodies = []
+	for body in (details.get("bodies") if isinstance(details, dict) else None) or []:
+		if not isinstance(body, dict) or not body.get("id") or str(body.get("type") or "SOLID").upper() != "SOLID":
+			continue
+		edges = []
+		edge_at = {}
+		for edge in body.get("edges") or []:
+			if not isinstance(edge, dict) or not edge.get("id"):
+				continue
+			geometry = edge.get("geometry") or {}
+			entry = {"id": str(edge["id"])[:40], "curve": _geometry(edge.get("curve"))}
+			for field, name in (("startPoint", "start"), ("endPoint", "end"), ("midPoint", "mid"), ("quarterPoint", "quarter")):
+				vector = _vector(geometry.get(field))
+				if vector:
+					entry[name] = vector
+			if geometry.get("arcSweep") is not None:
+				try:
+					entry["sweep"] = float(geometry["arcSweep"])
+				except (TypeError, ValueError):
+					pass
+			edge_at[str(edge["id"])] = len(edges)
+			edges.append(entry)
+		faces = []
+		for face in body.get("faces") or []:
+			if not isinstance(face, dict):
+				continue
+			loops = []
+			for loop in face.get("loops") or []:
+				ring = []
+				for coedge in (loop or {}).get("coedges") or []:
+					at = edge_at.get(str((coedge or {}).get("edgeId")))
+					if at is not None:
+						ring.append([at, 1 if coedge.get("orientation", True) else 0])
+				if ring:
+					loops.append(ring)
+			box = face.get("box") or {}
+			low, high = _vector(box.get("minCorner")), _vector(box.get("maxCorner"))
+			try:
+				area = float(face.get("area") or 0)
+			except (TypeError, ValueError):
+				area = 0.0
+			faces.append({
+				"id": str(face.get("id") or "")[:40],
+				"area": area,
+				"box": low + high if low and high else None,
+				"surface": _geometry(face.get("surface")),
+				"loops": loops,
+			})
+		properties = body.get("properties") or {}
+		colour, opacity = _appearance(properties.get("appearance"))
+		bodies.append({
+			"id": str(body["id"])[:40],
+			"name": str(properties.get("name") or "")[:200],
+			"color": colour,
+			"opacity": opacity,
+			"hidden": str(properties.get("visibility") or "").upper() == "HIDDEN",
+			"brep": {"faces": faces, "edges": edges},
+		})
+	return bodies
 
 
 def part_studio_features(caller, ref, tab):

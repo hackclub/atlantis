@@ -17,6 +17,8 @@
 //
 // Pure, with no imports, like fusion_format.js. Lengths are centimetres.
 
+import { readHistory, modelAt } from './fusion_history.js';
+
 // ---------- reading the records ----------
 
 const text = new TextDecoder('latin1');
@@ -325,7 +327,7 @@ function angleStep(radius) {
 }
 
 // A sphere: longitude round the pole from `rawA`, latitude from the equator.
-function sphereSurface(centre, radius, rawA, rawPole) {
+export function sphereSurface(centre, radius, rawA, rawPole) {
     const pole = unit3(rawPole);
     const a = unit3(sub3(rawA, scale3(pole, dot3(rawA, pole))));
     const b = cross3(pole, a);
@@ -442,75 +444,234 @@ function roundFill(points, origin, u, v, normal) {
 // outward normal at a point, and `periodic` says which parameters wrap
 // (by 2pi). `step` is how far apart grid lines are, in each parameter,
 // for a curved surface; a plane needs none.
+// A plane through `origin`, its u direction `rawU` (any, if not given).
+export function planeSurface(origin, rawNormal, rawU = null) {
+    if (!rawU) rawU = across(unit3(rawNormal));
+    const n = unit3(rawNormal);
+    const u = unit3(rawU);
+    const v = cross3(n, u);
+    return {
+        kind: 'plane',
+        describe: () => ({ kind: 'plane', point: origin, normal: n }),
+        toUv: (p) => { const q = sub3(p, origin); return [dot3(q, u), dot3(q, v)]; },
+        fromUv: ([a, b]) => add3(origin, add3(scale3(u, a), scale3(v, b))),
+        normal: () => n,
+        periodic: [false, false],
+    };
+}
+
+// A cone about `rawAxis` through `centre`, `major` its radius there as a
+// vector; a cylinder when `sine` is 0.
+export function coneSurface(centre, rawAxis, major, sine = 0, cosine = 1) {
+    const axis = unit3(rawAxis);
+    const a = unit3(major);
+    const b = cross3(axis, a);
+    const radius = length3(major);
+    // The radius grows along the axis by the half angle; fitted again
+    // from the face's own boundary, since the sign convention varies.
+    const surface = {
+        kind: 'cone',
+        slope: cosine ? sine / cosine : 0,
+        radius,
+        describe: () => (Math.abs(surface.slope) < 1e-9
+            ? { kind: 'cylinder', point: centre, axis, radius: Math.abs(surface.radius) }
+            : { kind: 'cone', point: add3(centre, scale3(axis, -surface.radius / surface.slope)), axis,
+                angle: Math.atan(Math.abs(surface.slope)) * 180 / Math.PI }),
+        toUv: (p) => { const q = sub3(p, centre); return [Math.atan2(dot3(q, b), dot3(q, a)), dot3(q, axis)]; },
+        fromUv: ([angle, h]) => {
+            const r = surface.radius + surface.slope * h;
+            return add3(centre, add3(scale3(axis, h), add3(scale3(a, r * Math.cos(angle)), scale3(b, r * Math.sin(angle)))));
+        },
+        normal: (p) => {
+            const q = sub3(p, centre);
+            const h = dot3(q, axis);
+            const radial = unit3(sub3(q, scale3(axis, h)));
+            return unit3(sub3(radial, scale3(axis, surface.slope)));
+        },
+        periodic: [true, false],
+        get step() { return [angleStep(Math.max(Math.abs(surface.radius), 1e-6)), Infinity]; },
+        fit(points) {
+            // r = radius + slope * h, by least squares over the boundary.
+            let sh = 0; let sr = 0; let shh = 0; let shr = 0;
+            for (const p of points) {
+                const q = sub3(p, centre);
+                const h = dot3(q, axis);
+                const r = length3(sub3(q, scale3(axis, h)));
+                sh += h; sr += r; shh += h * h; shr += h * r;
+            }
+            const n = points.length;
+            const spread = n * shh - sh * sh;
+            if (n > 2 && Math.abs(spread) > 1e-12) {
+                surface.slope = (n * shr - sh * sr) / spread;
+                surface.radius = (sr - surface.slope * sh) / n;
+            } else if (n) {
+                surface.slope = 0;
+                surface.radius = sr / n;
+            }
+        },
+    };
+    return surface;
+}
+
+// A torus about `rawNormal`, `rawA` where its angle starts.
+export function torusSurface(centre, rawNormal, rawA, major, minor) {
+    const n = unit3(rawNormal);
+    const a = rawA ? unit3(sub3(rawA, scale3(n, dot3(rawA, n)))) : across(n);
+    const b = cross3(n, a);
+    return {
+        kind: 'torus',
+        describe: () => ({ kind: 'torus', point: centre, axis: n, major, minor: Math.abs(minor) }),
+        toUv: (p) => {
+            const q = sub3(p, centre);
+            const h = dot3(q, n);
+            const x = dot3(q, a);
+            const y = dot3(q, b);
+            return [Math.atan2(y, x), Math.atan2(h, Math.hypot(x, y) - major)];
+        },
+        fromUv: ([u, v]) => {
+            const r = major + Math.abs(minor) * Math.cos(v);
+            return add3(centre, add3(scale3(n, Math.abs(minor) * Math.sin(v)), add3(scale3(a, r * Math.cos(u)), scale3(b, r * Math.sin(u)))));
+        },
+        normal: (p) => {
+            const q = sub3(p, centre);
+            const h = dot3(q, n);
+            const ring = scale3(unit3(sub3(q, scale3(n, h))), major);
+            return unit3(sub3(q, ring));
+        },
+        periodic: [true, true],
+        step: [angleStep(Math.abs(major) + Math.abs(minor)), Math.min(Math.PI / 12, angleStep(minor))],
+    };
+}
+
+// A B-spline surface: {du, dv, ku, kv, points[i][j] = {p, w}}.
+export function splineSurface(spline) {
+    const u0 = spline.ku[spline.du];
+    const u1 = spline.ku[spline.ku.length - spline.du - 1];
+    const v0 = spline.kv[spline.dv];
+    const v1 = spline.kv[spline.kv.length - spline.dv - 1];
+    const raw = (u, v) => evalSplineSurface(spline, u, v);
+    // A surface that closes on itself in u or v (a revolved or extruded
+    // closed curve) wraps there like a cylinder; it is then given in turns
+    // of 2pi so the wrapping faces' boundaries can run across its seam. A
+    // side of the domain that shrinks to one point is a pole.
+    const size = (() => {
+        let lo = [Infinity, Infinity, Infinity]; let hi = [-Infinity, -Infinity, -Infinity];
+        for (let i = 0; i <= 4; i++) for (let j = 0; j <= 4; j++) {
+            const p = raw(u0 + ((u1 - u0) * i) / 4, v0 + ((v1 - v0) * j) / 4);
+            lo = lo.map((x, k) => Math.min(x, p[k])); hi = hi.map((x, k) => Math.max(x, p[k]));
+        }
+        return Math.max(1e-9, distance3(lo, hi));
+    })();
+    const same = (a, b) => distance3(a, b) < size * 1e-6;
+    const samples = [0, 0.13, 0.37, 0.5, 0.71, 1];
+    const closedU = samples.every((t) => same(raw(u0, v0 + (v1 - v0) * t), raw(u1, v0 + (v1 - v0) * t)));
+    const closedV = samples.every((t) => same(raw(u0 + (u1 - u0) * t, v0), raw(u0 + (u1 - u0) * t, v1)));
+    const pinched = (point) => samples.every((t) => same(point(t), point(0)));
+    const poles = {
+        u: closedV ? [pinched((t) => raw(u0, v0 + (v1 - v0) * t)), pinched((t) => raw(u1, v0 + (v1 - v0) * t))] : [false, false],
+        v: closedU ? [pinched((t) => raw(u0 + (u1 - u0) * t, v0)), pinched((t) => raw(u0 + (u1 - u0) * t, v1))] : [false, false],
+    };
+    // Parameters as the mesher sees them: a wrapping one in radians.
+    const toU = (u) => (closedU ? ((u - u0) / (u1 - u0)) * TWO_PI : u);
+    const toV = (v) => (closedV ? ((v - v0) / (v1 - v0)) * TWO_PI : v);
+    const fromU = (U) => {
+        if (!closedU) return U;
+        const t = (((U / TWO_PI) % 1) + 1) % 1;
+        return u0 + (u1 - u0) * t;
+    };
+    const fromV = (V) => {
+        if (!closedV) return V;
+        const t = (((V / TWO_PI) % 1) + 1) % 1;
+        return v0 + (v1 - v0) * t;
+    };
+    const at = (U, V) => raw(fromU(U), fromV(V));
+    // A coarse grid to start the search for a point's parameters from.
+    const grid = [];
+    const steps = 16;
+    for (let i = 0; i <= steps; i++) {
+        for (let j = 0; j <= steps; j++) {
+            const u = u0 + ((u1 - u0) * i) / steps;
+            const v = v0 + ((v1 - v0) * j) / steps;
+            grid.push([u, v, raw(u, v)]);
+        }
+    }
+    const hu = (u1 - u0) * 1e-5 || 1e-6;
+    const hv = (v1 - v0) * 1e-5 || 1e-6;
+    const rawDerivatives = (u, v) => {
+        const p = raw(u, v);
+        // One-sided at the far ends of the domain.
+        const su = u + hu <= u1 ? scale3(sub3(raw(u + hu, v), p), 1 / hu) : scale3(sub3(p, raw(u - hu, v)), 1 / hu);
+        const sv = v + hv <= v1 ? scale3(sub3(raw(u, v + hv), p), 1 / hv) : scale3(sub3(p, raw(u, v - hv)), 1 / hv);
+        return [p, su, sv];
+    };
+    const rawNormal = (u, v) => {
+        let [, su, sv] = rawDerivatives(u, v);
+        let n = cross3(su, sv);
+        if (length3(n) < 1e-12) {
+            // At a pole: the normal of a point just off it.
+            const du = Math.min(u1, Math.max(u0, u + (u1 - u0) * (u < (u0 + u1) / 2 ? 1e-3 : -1e-3)));
+            const dv = Math.min(v1, Math.max(v0, v + (v1 - v0) * (v < (v0 + v1) / 2 ? 1e-3 : -1e-3)));
+            [, su, sv] = rawDerivatives(du, dv);
+            n = cross3(su, sv);
+        }
+        return unit3(n);
+    };
+    const surface = {
+        kind: 'spline',
+        describe: () => ({ kind: 'spline' }),
+        toUv: (point) => {
+            let best = grid[0];
+            let bestDistance = Infinity;
+            for (const g of grid) {
+                const d = distance3(g[2], point);
+                if (d < bestDistance) { bestDistance = d; best = g; }
+            }
+            let [u, v] = best;
+            // Newton's method on the distance, kept inside the domain.
+            for (let n = 0; n < 16; n++) {
+                const [p, su, sv] = rawDerivatives(u, v);
+                const r = sub3(point, p);
+                const a = dot3(su, su); const b = dot3(su, sv); const c = dot3(sv, sv);
+                const det = a * c - b * b;
+                if (Math.abs(det) < 1e-18) break;
+                const ru = dot3(r, su); const rv = dot3(r, sv);
+                const du = (c * ru - b * rv) / det;
+                const dv = (a * rv - b * ru) / det;
+                u = Math.min(u1, Math.max(u0, u + du));
+                v = Math.min(v1, Math.max(v0, v + dv));
+                if (Math.abs(du) < (u1 - u0) * 1e-9 && Math.abs(dv) < (v1 - v0) * 1e-9) break;
+            }
+            return [toU(u), toV(v)];
+        },
+        fromUv: ([U, V]) => at(U, V),
+        normalUv: ([U, V]) => rawNormal(fromU(U), fromV(V)),
+        normal: (point) => surface.normalUv(surface.toUv(point)),
+        periodic: [closedU, closedV],
+        // The pole a face round it reaches, on the high or low side of the
+        // other parameter, if there is one.
+        poleAt: (axis, high) => {
+            const list = axis === 0 ? poles.v : poles.u;
+            const [lo, hi] = axis === 0 ? [toV(v0), toV(v1)] : [toU(u0), toU(u1)];
+            if (high) return list[1] ? hi : null;
+            return list[0] ? lo : null;
+        },
+        step: [closedU ? TWO_PI / 48 : (u1 - u0) / 16, closedV ? TWO_PI / 48 : (v1 - v0) / 16],
+    };
+    return surface;
+}
+
 function surfaceOf(record) {
     const type = typeOf(record);
     const vectors = values(record, '3');
     const numbers = values(record, 'd');
     if (type === 'plane-surface') {
         const [origin, rawNormal, rawU] = vectors;
-        const n = unit3(rawNormal);
-        const u = unit3(rawU);
-        const v = cross3(n, u);
-        return {
-            kind: 'plane',
-            describe: () => ({ kind: 'plane', point: origin, normal: n }),
-            toUv: (p) => { const q = sub3(p, origin); return [dot3(q, u), dot3(q, v)]; },
-            fromUv: ([a, b]) => add3(origin, add3(scale3(u, a), scale3(v, b))),
-            normal: () => n,
-            periodic: [false, false],
-        };
+        return planeSurface(origin, rawNormal, rawU);
     }
     if (type === 'cone-surface') {
         const [centre, rawAxis, major] = vectors;
-        const axis = unit3(rawAxis);
-        const a = unit3(major);
-        const b = cross3(axis, a);
-        const radius = length3(major);
         const [, sine = 0, cosine = 1] = numbers;
-        // The radius grows along the axis by the half angle; fitted again
-        // from the face's own boundary, since the sign convention varies.
-        const surface = {
-            kind: 'cone',
-            slope: cosine ? sine / cosine : 0,
-            radius,
-            describe: () => (Math.abs(surface.slope) < 1e-9
-                ? { kind: 'cylinder', point: centre, axis, radius: Math.abs(surface.radius) }
-                : { kind: 'cone', point: add3(centre, scale3(axis, -surface.radius / surface.slope)), axis,
-                    angle: Math.atan(Math.abs(surface.slope)) * 180 / Math.PI }),
-            toUv: (p) => { const q = sub3(p, centre); return [Math.atan2(dot3(q, b), dot3(q, a)), dot3(q, axis)]; },
-            fromUv: ([angle, h]) => {
-                const r = surface.radius + surface.slope * h;
-                return add3(centre, add3(scale3(axis, h), add3(scale3(a, r * Math.cos(angle)), scale3(b, r * Math.sin(angle)))));
-            },
-            normal: (p) => {
-                const q = sub3(p, centre);
-                const h = dot3(q, axis);
-                const radial = unit3(sub3(q, scale3(axis, h)));
-                return unit3(sub3(radial, scale3(axis, surface.slope)));
-            },
-            periodic: [true, false],
-            get step() { return [angleStep(Math.max(Math.abs(surface.radius), 1e-6)), Infinity]; },
-            fit(points) {
-                // r = radius + slope * h, by least squares over the boundary.
-                let sh = 0; let sr = 0; let shh = 0; let shr = 0;
-                for (const p of points) {
-                    const q = sub3(p, centre);
-                    const h = dot3(q, axis);
-                    const r = length3(sub3(q, scale3(axis, h)));
-                    sh += h; sr += r; shh += h * h; shr += h * r;
-                }
-                const n = points.length;
-                const spread = n * shh - sh * sh;
-                if (n > 2 && Math.abs(spread) > 1e-12) {
-                    surface.slope = (n * shr - sh * sr) / spread;
-                    surface.radius = (sr - surface.slope * sh) / n;
-                } else if (n) {
-                    surface.slope = 0;
-                    surface.radius = sr / n;
-                }
-            },
-        };
-        return surface;
+        return coneSurface(centre, rawAxis, major, sine, cosine);
     }
     if (type === 'sphere-surface') {
         const [centre, rawA, rawPole] = vectors;
@@ -519,94 +680,11 @@ function surfaceOf(record) {
     if (type === 'torus-surface') {
         const [centre, rawNormal, rawA] = vectors;
         const [major, minor] = numbers;
-        const n = unit3(rawNormal);
-        const a = rawA ? unit3(sub3(rawA, scale3(n, dot3(rawA, n)))) : across(n);
-        const b = cross3(n, a);
-        return {
-            kind: 'torus',
-            describe: () => ({ kind: 'torus', point: centre, axis: n, major, minor: Math.abs(minor) }),
-            toUv: (p) => {
-                const q = sub3(p, centre);
-                const h = dot3(q, n);
-                const x = dot3(q, a);
-                const y = dot3(q, b);
-                return [Math.atan2(y, x), Math.atan2(h, Math.hypot(x, y) - major)];
-            },
-            fromUv: ([u, v]) => {
-                const r = major + Math.abs(minor) * Math.cos(v);
-                return add3(centre, add3(scale3(n, Math.abs(minor) * Math.sin(v)), add3(scale3(a, r * Math.cos(u)), scale3(b, r * Math.sin(u)))));
-            },
-            normal: (p) => {
-                const q = sub3(p, centre);
-                const h = dot3(q, n);
-                const ring = scale3(unit3(sub3(q, scale3(n, h))), major);
-                return unit3(sub3(q, ring));
-            },
-            periodic: [true, true],
-            step: [angleStep(Math.abs(major) + Math.abs(minor)), Math.min(Math.PI / 12, angleStep(minor))],
-        };
+        return torusSurface(centre, rawNormal, rawA, major, minor);
     }
     if (type === 'spline-surface') {
         const spline = splineSurfaceOf(record);
-        if (!spline) return null;
-        const u0 = spline.ku[spline.du];
-        const u1 = spline.ku[spline.ku.length - spline.du - 1];
-        const v0 = spline.kv[spline.dv];
-        const v1 = spline.kv[spline.kv.length - spline.dv - 1];
-        const at = (u, v) => evalSplineSurface(spline, u, v);
-        // A coarse grid to start the search for a point's parameters from.
-        const grid = [];
-        const steps = 16;
-        for (let i = 0; i <= steps; i++) {
-            for (let j = 0; j <= steps; j++) {
-                const u = u0 + ((u1 - u0) * i) / steps;
-                const v = v0 + ((v1 - v0) * j) / steps;
-                grid.push([u, v, at(u, v)]);
-            }
-        }
-        const hu = (u1 - u0) * 1e-5 || 1e-6;
-        const hv = (v1 - v0) * 1e-5 || 1e-6;
-        const derivatives = (u, v) => {
-            const p = at(u, v);
-            return [p, scale3(sub3(at(u + hu, v), p), 1 / hu), scale3(sub3(at(u, v + hv), p), 1 / hv)];
-        };
-        const surface = {
-            kind: 'spline',
-            describe: () => ({ kind: 'spline' }),
-            toUv: (point) => {
-                let best = grid[0];
-                let bestDistance = Infinity;
-                for (const g of grid) {
-                    const d = distance3(g[2], point);
-                    if (d < bestDistance) { bestDistance = d; best = g; }
-                }
-                let [u, v] = best;
-                // Newton's method on the distance, kept inside the domain.
-                for (let n = 0; n < 12; n++) {
-                    const [p, su, sv] = derivatives(u, v);
-                    const r = sub3(point, p);
-                    const a = dot3(su, su); const b = dot3(su, sv); const c = dot3(sv, sv);
-                    const det = a * c - b * b;
-                    if (Math.abs(det) < 1e-18) break;
-                    const ru = dot3(r, su); const rv = dot3(r, sv);
-                    const du = (c * ru - b * rv) / det;
-                    const dv = (a * rv - b * ru) / det;
-                    u = Math.min(u1, Math.max(u0, u + du));
-                    v = Math.min(v1, Math.max(v0, v + dv));
-                    if (Math.abs(du) < (u1 - u0) * 1e-9 && Math.abs(dv) < (v1 - v0) * 1e-9) break;
-                }
-                return [u, v];
-            },
-            fromUv: ([u, v]) => at(u, v),
-            normalUv: ([u, v]) => {
-                const [, su, sv] = derivatives(u, v);
-                return unit3(cross3(su, sv));
-            },
-            normal: (point) => surface.normalUv(surface.toUv(point)),
-            periodic: [false, false],
-            step: [(u1 - u0) / 12, (v1 - v0) / 12],
-        };
-        return surface;
+        return spline ? splineSurface(spline) : null;
     }
     return null;
 }
@@ -1142,6 +1220,14 @@ function tessellateFace(records, face, edgeCache) {
     return piece;
 }
 
+// One face from its surface (null if unknown) and its loops as rings of
+// points in space (centimetres), each run with the face on its left seen
+// from outside: its triangles' positions and normals, three points each.
+export function tessellateLoops(surface, loops) {
+    if (!loops.length) return null;
+    return (surface && onSurface(surface, loops)) || fromBoundary(loops);
+}
+
 // A face on a surface this can't evaluate: its boundary, triangulated in
 // the plane that fits it best. Fine for the thin strips blends usually are.
 function fromBoundary(loops) {
@@ -1312,7 +1398,8 @@ function onSurface(surface, loops) {
             // One loop round a pole (a sphere's cap or a cone's tip): the
             // far side is the pole on the side the face lies.
             const chain = chains[0];
-            const pole = surface.kind === 'sphere' ? (chain.direction * handed > 0 ? Math.PI / 2 : -Math.PI / 2) : null;
+            const high = chain.direction * handed > 0;
+            const pole = surface.kind === 'sphere' ? (high ? Math.PI / 2 : -Math.PI / 2) : surface.poleAt ? surface.poleAt(axis, high) : null;
             if (pole === null) return null;
             const left = chain[0][axis];
             const right = chain[chain.length - 1][axis];
@@ -1355,8 +1442,16 @@ function onSurface(surface, loops) {
     const sample = outer[Math.floor(outer.length / 2)];
     const h = 1e-4;
     const at = surface.fromUv(sample);
-    const du = sub3(surface.fromUv([sample[0] + h, sample[1]]), at);
-    const dv = sub3(surface.fromUv([sample[0], sample[1] + h]), at);
+    // One-sided the other way where a step runs off the surface's edge.
+    const step = (axis) => {
+        const ahead = sample.slice(); ahead[axis] += h;
+        const d = sub3(surface.fromUv(ahead), at);
+        if (length3(d) > 1e-12) return d;
+        const behind = sample.slice(); behind[axis] -= h;
+        return sub3(at, surface.fromUv(behind));
+    };
+    const du = step(0);
+    const dv = step(1);
     const across = scale3(cross3(du, dv), facing);
     const turn = dot3(across, surface.normal(at)) < 0 ? -1 : 1;
     const normalAt = (p) => scale3(surface.normal(p), turn);
@@ -1381,44 +1476,38 @@ function onSurface(surface, loops) {
         const count = Math.min(200, Math.max(1, Math.ceil((hi - lo) / steps[axis])));
         return Array.from({ length: count + 1 }, (_, k) => lo + ((hi - lo) * k) / count);
     });
-    // The domain triangulated whole, then each triangle cut to the grid's
-    // cells (a triangle is convex, so the cut is exact) and fanned out.
-    const domain = [outer, ...holes].flat();
-    let next = 0;
-    const rings = [outer, ...holes].map((ring) => ring.map(() => next++));
-    const flat = triangulate(domain, rings[0], rings.slice(1));
+    // The domain cut into the grid's cells (each ring clipped to the cell,
+    // which keeps an even-odd region exact) and each cell's piece
+    // triangulated on its own: its triangles then stay inside the cell, so
+    // no long triangle is mapped onto the curved surface.
     const corner = (uv) => {
         const p = surface.fromUv(uv);
         return [p, surface.normalUv ? scale3(surface.normalUv(uv), turn) : normalAt(p)];
     };
-    const cellOf = (axis, value) => {
-        const list = cuts[axis];
-        let k = 0;
-        while (k + 2 < list.length && value > list[k + 1]) k++;
-        return k;
-    };
+    const rings = [outer, ...holes];
+    const boxes = rings.map((ring) => [0, 1].map((axis) => [Math.min(...ring.map((p) => p[axis])), Math.max(...ring.map((p) => p[axis]))]));
     const triangles = [];
-    for (const t of flat) {
-        const triangle = t.map((k) => domain[k]);
-        const lo = [0, 1].map((axis) => cellOf(axis, Math.min(...triangle.map((p) => p[axis]))));
-        const hi = [0, 1].map((axis) => cellOf(axis, Math.max(...triangle.map((p) => p[axis]))));
-        for (let i = lo[0]; i <= hi[0]; i++) {
-            const column = lo[0] === hi[0] ? triangle : clipBand(triangle, 0, cuts[0][i], cuts[0][i + 1]);
-            if (column.length < 3) continue;
-            for (let j = lo[1]; j <= hi[1]; j++) {
-                const piece = lo[1] === hi[1] ? column : clipBand(column, 1, cuts[1][j], cuts[1][j + 1]);
-                if (piece.length < 3) continue;
-                // Ear-clipped, not fanned: a fan from a corner on a run of
-                // the boundary's points (an arc along a grid line) makes
-                // slivers with no area in the parameters but some in space,
-                // which counts the strip between the arc and its chord twice.
-                const ears = piece.length === 3 ? [[0, 1, 2]] : triangulate(piece, piece.map((_, n) => n));
-                for (const [x, y, z] of ears) {
-                    const flatArea = Math.abs(signedArea([piece[x], piece[y], piece[z]]));
-                    const reach = Math.max(...[[x, y], [y, z], [z, x]].map(([m, n]) => Math.hypot(piece[m][0] - piece[n][0], piece[m][1] - piece[n][1])));
-                    if (flatArea < 1e-14 || flatArea < reach * reach * 1e-9) continue;
-                    triangles.push([corner(piece[x]), corner(piece[y]), corner(piece[z])]);
-                }
+    for (let i = 0; i + 1 < cuts[0].length; i++) {
+        const [u0, u1] = [cuts[0][i], cuts[0][i + 1]];
+        const column = rings.map((ring, k) => (boxes[k][0][1] < u0 || boxes[k][0][0] > u1 ? null : clipBand(ring, 0, u0, u1)));
+        if (!column[0] || column[0].length < 3) continue;
+        for (let j = 0; j + 1 < cuts[1].length; j++) {
+            const [v0, v1] = [cuts[1][j], cuts[1][j + 1]];
+            const piece = column.map((ring, k) => (!ring || boxes[k][1][1] < v0 || boxes[k][1][0] > v1 ? null : clipBand(ring, 1, v0, v1)))
+                .map((ring) => (ring && ring.length >= 3 && Math.abs(signedArea(ring)) > 1e-14 ? ring : null));
+            if (!piece[0]) continue;
+            const kept = piece.filter(Boolean);
+            const net = Math.abs(signedArea(piece[0])) - piece.slice(1).filter(Boolean).reduce((sum, ring) => sum + Math.abs(signedArea(ring)), 0);
+            if (net <= Math.abs(signedArea(piece[0])) * 1e-9) continue;
+            const points = kept.flat();
+            let at = 0;
+            const indexRings = kept.map((ring) => ring.map(() => at++));
+            const ears = kept.length === 1 && kept[0].length === 3 ? [[0, 1, 2]] : triangulate(points, indexRings[0], indexRings.slice(1));
+            for (const [x, y, z] of ears) {
+                const flatArea = Math.abs(signedArea([points[x], points[y], points[z]]));
+                const reach = Math.max(...[[x, y], [y, z], [z, x]].map(([m, n]) => Math.hypot(points[m][0] - points[n][0], points[m][1] - points[n][1])));
+                if (flatArea < 1e-14 || flatArea < reach * reach * 1e-9) continue;
+                triangles.push([corner(points[x]), corner(points[y]), corner(points[z])]);
             }
         }
     }
@@ -1501,9 +1590,39 @@ function bodyTransform(records, index) {
 export function readBrepBodies(bytes) {
     const records = readSab(bytes);
     const end = designEnd(records);
+    const indices = [];
+    for (let index = 0; index < end; index++) if (typeOf(records[index]) === 'body') indices.push(index);
+    return bodiesOf(records, indices);
+}
+
+// The design's bodies as they stood at each step of its timeline, from the
+// kernel's own history in the file: a function of a state number that gives
+// that state's bodies (as readBrepBodies does), or null without a history.
+export function readBrepHistory(bytes) {
+    const records = readSab(bytes);
+    const history = readHistory(records, typeOf);
+    if (!history || !history.states.length) return null;
+    // Each body says which of the finished model's bodies it is, by place
+    // in the model's body list (-1 for one the model no longer has).
+    const finished = [];
+    for (let index = 0; index < history.start; index++) if (typeOf(records[index]) === 'body') finished.push(index);
+    const cache = new Map();
+    const at = (number) => {
+        if (!cache.has(number)) {
+            const model = modelAt(history, number);
+            const bodies = bodiesOf(model.records, model.bodies);
+            bodies.forEach((body, k) => { if (body) body.finished = finished.indexOf(model.bodies[k]); });
+            cache.set(number, bodies);
+        }
+        return cache.get(number);
+    };
+    at.states = history.states.map((state) => state.number);
+    return at;
+}
+
+function bodiesOf(records, indices) {
     const bodies = [];
-    for (let index = 0; index < end; index++) {
-        if (typeOf(records[index]) !== 'body') continue;
+    for (const index of indices) {
         const faces = bodyFaces(records, index);
         if (!faces.length) { bodies.push(null); continue; }
         const move = bodyTransform(records, index);

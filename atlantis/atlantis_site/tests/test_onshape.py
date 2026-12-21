@@ -457,3 +457,106 @@ class OnshapePoolTests(BaseTestCase):
 		self.assertEqual((account.allowance, account.used, account.paused), (4000, 120, False))
 		self.client.post(reverse("onshape_pool_delete", args=[account.pk]))
 		self.assertFalse(OnshapeAccount.objects.filter(pk=account.pk).exists())
+
+
+def _vec(x, y, z):
+	return {"btType": "BTVector3d-389", "x": x, "y": y, "z": z}
+
+
+# A disc with a hole, as Onshape's bodydetails describes it: two circular
+# edges per rim, planes top and bottom, cylinders round the outside and the
+# hole; and a part whose side is a free-form surface.
+DETAILS = {"bodies": [
+	{
+		"id": "B1", "type": "SOLID",
+		"properties": {"name": "Disc", "visibility": "VISIBLE", "appearance": {"color": "oKCm", "opacity": 255}},
+		"faces": [
+			{"id": "F1", "area": 0.0098, "surface": {"type": "PLANE", "origin": _vec(0, 0, 0), "normal": _vec(0, 0, 1)},
+			 "box": {"minCorner": _vec(-0.05, -0.05, 0), "maxCorner": _vec(0.05, 0.05, 0)},
+			 "loops": [{"coedges": [{"edgeId": "E1", "orientation": True}]}, {"coedges": [{"edgeId": "E2", "orientation": False}]}]},
+			{"id": "F2", "area": 0.0035, "surface": {"type": "CYLINDER", "origin": _vec(0, 0, -0.01), "axis": _vec(0, 0, 1), "radius": 0.05},
+			 "loops": [{"coedges": [{"edgeId": "E1", "orientation": False}]}]},
+			{"id": "F3", "area": 0.0001, "surface": {"type": "BSURFACE"}, "loops": []},
+		],
+		"edges": [
+			{"id": "E1", "curve": {"type": "CIRCLE", "origin": _vec(0, 0, 0), "normal": _vec(0, 0, 1), "radius": 0.05},
+			 "geometry": {"startPoint": _vec(0.05, 0, 0), "endPoint": _vec(0.05, 0, 0), "midPoint": _vec(-0.05, 0, 0), "arcSweep": 6.283185307179586}},
+			{"id": "E2", "curve": {"type": "OTHER"}, "geometry": {"startPoint": _vec(0.01, 0, 0), "endPoint": _vec(0.01, 0, 0)}},
+		],
+	},
+	{"id": "W1", "type": "WIRE", "faces": [], "edges": []},
+]}
+
+SPLINES = {"result": {"btType": "com.belmonttech.serialize.fsvalue.BTFSValueArray", "value": [
+	{"value": "F F3 1 1 0 0 0 2 2; 0 0 1 1; 0 0 1 1; 0 0 0 0 1 0 1 0 0 1 1 0"},
+	{"value": "E E2 1 0 0 2; 0 0 1 1; 0.01 0 0 0 0.01 0"},
+	{"value": "F broken 1 1 0 0 0 2 2; 0 0 1 1; 0 0 1 1; 0 0"},
+]}}
+
+
+class OnshapeRollbackTests(BaseTestCase):
+	def test_a_part_is_read_with_its_faces_edges_and_loops(self):
+		(body,) = onshape._shapes_from_details(DETAILS)
+		self.assertEqual(body["name"], "Disc")
+		self.assertFalse(body["hidden"])
+		faces = {face["id"]: face for face in body["brep"]["faces"]}
+		edges = body["brep"]["edges"]
+		self.assertEqual(faces["F1"]["surface"], {"type": "PLANE", "origin": [0, 0, 0], "normal": [0, 0, 1]})
+		self.assertEqual(faces["F1"]["box"], [-0.05, -0.05, 0, 0.05, 0.05, 0])
+		# Loops name edges by their place in the part's list, and whether
+		# each runs the edge's own way.
+		self.assertEqual(faces["F1"]["loops"], [[[0, 1]], [[1, 0]]])
+		self.assertEqual(faces["F2"]["surface"]["radius"], 0.05)
+		self.assertEqual(edges[0]["curve"]["type"], "CIRCLE")
+		self.assertEqual(edges[0]["sweep"], 6.283185307179586)
+		self.assertEqual(edges[0]["mid"], [-0.05, 0, 0])
+
+	def test_free_form_faces_and_curves_take_the_splines_featurescript_gives(self):
+		bodies = onshape._shapes_from_details(DETAILS)
+		onshape._add_splines(bodies, SPLINES)
+		faces = {face["id"]: face for face in bodies[0]["brep"]["faces"]}
+		self.assertEqual(faces["F3"]["spline"]["nu"], 2)
+		self.assertEqual(len(faces["F3"]["spline"]["points"]), 12)
+		self.assertNotIn("spline", faces["F1"])
+		curve = bodies[0]["brep"]["edges"][1]["curve"]
+		self.assertEqual(curve["type"], "BCURVE")
+		self.assertEqual(curve["controlPoints"], [0.01, 0, 0, 0, 0.01, 0])
+		# A line whose numbers don't add up is left out.
+		self.assertIsNone(onshape._read_spline("F broken 1 1 0 0 0 2 2; 0 0 1 1; 0 0 1 1; 0 0"))
+
+	def test_rolling_back_asks_for_the_shapes_and_their_splines_at_once(self):
+		asked = []
+
+		def many(requests_):
+			asked.extend(requests_)
+			return [DETAILS, SPLINES]
+
+		caller = type("Caller", (), {"many": staticmethod(many)})()
+		tab = {"id": "e" * 24, "microversion": "m1"}
+		ref = {"did": "d" * 24, "wvm": "w", "wvmid": "w" * 24}
+		result = onshape.part_studio_rollback(caller, ref, tab, 3)
+		self.assertEqual(result["index"], 3)
+		self.assertEqual([body["name"] for body in result["bodies"]], ["Disc"])
+		self.assertEqual(len(asked), 2)
+		self.assertTrue(asked[0][0].endswith("/bodydetails"))
+		self.assertEqual(asked[0][1]["rollbackBarIndex"], "3")
+		self.assertTrue(asked[1][0].endswith("/featurescript"))
+		self.assertEqual(asked[1][1], {"rollbackBarIndex": "3"})
+		self.assertIn("evApproximateBSplineSurface", asked[1][2]["script"])
+		# Asked once: the second look comes from the cache.
+		onshape.part_studio_rollback(caller, ref, tab, 3)
+		self.assertEqual(len(asked), 2)
+
+	def test_a_post_is_signed_as_a_post(self):
+		signed = []
+		real = onshape.hmac.new
+
+		def record(key, message, digest):
+			signed.append(message.decode().split("\n")[0])
+			return real(key, message, digest)
+
+		with override_settings(ONSHAPE_ACCESS_KEY="key", ONSHAPE_SECRET_KEY="secret"), patch.object(onshape.hmac, "new", record):
+			caller = onshape.Caller(None)
+			caller._headers("/api/v9/x", "", None)
+			caller._headers("/api/v9/x", "", None, "post")
+		self.assertEqual(signed, ["get", "post"])

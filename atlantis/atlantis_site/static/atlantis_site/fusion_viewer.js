@@ -110,7 +110,7 @@ const mounted = new WeakSet();
 // returns the same shape of design.
 export const FUSION = {
     name: 'Fusion',
-    read: (buffer) => readFusionFile(buffer, decompress),
+    read: async (buffer) => withHistory(await readFusionFile(buffer, decompress)),
     // Fusion only saves display meshes for what was shown when the file was
     // saved; a hidden body exists only as exact geometry, which this preview
     // doesn't draw.
@@ -119,6 +119,39 @@ export const FUSION = {
     history: (count) => (count ? `${count} timeline steps` : 'no timeline'),
     featureNote: () => 'Read-only, as saved.',
 };
+// A Fusion file keeps its modelling kernel's undo history with the B-rep,
+// and each timeline feature the state it ended on, so the shapes at any
+// step are read straight from it (fusion_history.js), as Fusion's own
+// rollback shows them. Only a design whose bodies all sit in one component
+// rolls back its bodies; the others roll back their sketches only.
+function withHistory(design) {
+    const holding = design.components.filter((component) => component.bodies.length);
+    if (holding.length !== 1 || !design.timeline.length || !design.brepHistory) return design;
+    const component = holding[0];
+    const at = design.components.indexOf(component);
+    const own = new Set(component.bodies);
+    let history = null;
+    design.rollback = async (count) => {
+        history ||= design.brepHistory().catch((error) => { history = null; throw error; });
+        const states = await history;
+        if (!states) throw new Error('this file keeps no history to roll back with');
+        // The state the last feature before the marker ended on; before
+        // the first, none.
+        const done = design.timeline.slice(0, count).map((step) => step.id).filter((id) => Number.isFinite(id) && id >= 0);
+        const number = done.length ? Math.max(...done) : -Infinity;
+        // A file can keep fewer states than features (the kernel merges
+        // older ones); a step between two kept ones can't be shown as it was.
+        if (number !== -Infinity && !states.states.includes(number)) {
+            return { bodies: null, note: "The file doesn't keep the bodies as they were here, so they're shown finished." };
+        }
+        return {
+            bodies: states(number).map((body) => ({ component: at, body })),
+            replaces: (body) => own.has(body),
+        };
+    };
+    design.rollbackLive = true;
+    return design;
+}
 
 // Small icons in the spirit of Fusion's own. Fixed markup, never file data.
 const SVG = (inner) => `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">${inner}</svg>`;
@@ -2930,8 +2963,9 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
     }
     escapes.push(hideFeature);
 
-    // A timeline that costs a request (Onshape's feature list) waits for a
-    // click; then it is drawn as any other.
+    // A timeline that costs a request (Onshape's feature list) is asked for
+    // as the design opens, or waits for a click where the app says so; then
+    // it is drawn as any other.
     function timelineOnRequest(design, viewer, summarize) {
         const bar = card.querySelector('[data-fusion-timeline]');
         const label = bar.querySelector('[data-fusion-step]');
@@ -2963,6 +2997,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
                 label.append(` Couldn't load it: ${error.body?.message || error.message}`);
             }
         });
+        if (!app.timelineOnClick) load.click();
     }
 
     function timeline(steps, viewer, design) {
@@ -3093,7 +3128,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
                     const state = await design.rollback(at);
                     if (destroyed || mine !== token) return;
                     viewer.rollBodies(state.bodies, state.replaces);
-                    say(where);
+                    say(state.note ? `${where} ${state.note}` : where);
                 } catch (error) {
                     if (destroyed || mine !== token) return;
                     say(`${where} Couldn't load the model as it was: ${error.body?.message || error.message}.`);
