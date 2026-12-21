@@ -9,7 +9,7 @@
         <span class="ta-entry-name">Entry {{ index }}</span>
         <span class="ta-entry-date">{{ lapse.created_at|date:"M j, Y" }}</span>
         <span class="ta-entry-clock">
-            <span class="ta-ico" aria-hidden="true">&#9201;</span>
+            <svg class="ta-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2 2M10 2h4"/></svg>
             <span data-entry-time>{{ lapse.tracked_label }}</span>
         </span>
         <span class="ta-entry-meta">&middot; {{ lapse.recording_count }} recording{{ lapse.recording_count|pluralize }}</span>
