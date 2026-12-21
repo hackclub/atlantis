@@ -301,8 +301,8 @@ def pooled(username, **fields):
 	return account
 
 
-ACCESS = "AbCdEfGhIjKlMnOpQrStUvWx"
-SECRET = "sEcReT0123456789sEcReT0123456789sEcReT0123456789"
+ACCESS = "on_AbCdEfGhIjKlMnOpQrStU"
+SECRET = "on_sEcReT0123456789-sEcReT0123456789_sEcReT01"
 
 
 def keyed(username):
@@ -384,7 +384,7 @@ class OnshapePoolTests(BaseTestCase):
 	def test_keys_that_dont_look_right_are_refused_without_a_call(self):
 		self.client.force_login(make_user("maker"))
 		with patch.object(onshape, "check_keys") as check:
-			for pair in [("", SECRET), ("short", SECRET), (ACCESS, ACCESS), (ACCESS, "has spaces in it really")]:
+			for pair in [("", SECRET), ("short", SECRET), ("on_key/with/slashes", SECRET), (ACCESS, ACCESS), (ACCESS, "has spaces in it really")]:
 				self.client.post(reverse("onshape_connect"), {"access_key": pair[0], "secret_key": pair[1]})
 		check.assert_not_called()
 		self.assertFalse(OnshapeAccount.objects.exists())
