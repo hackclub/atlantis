@@ -1,14 +1,8 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
-import { decompress } from 'fzstd';
-import { readFusionFile } from './fusion_format.js';
-import { createSolver } from './assembly_solver.js';
-import kernels from './cad_kernels.js';
-
-// Past this many parts moving together, a drag follows the joint tree
-// instead of solving every joint on each pointer move.
-const SOLVE_LIMIT = 50;
+import { measure } from '@arcaege/unc';
+import { progressText, uncFor } from './cad.js';
 
 // The Fusion preview card on the review pages (root/_rv_fusion.html), laid
 // out like Fusion: a browser floating over the canvas with a light bulb on
@@ -16,9 +10,10 @@ const SOLVE_LIMIT = 50;
 // timeline of feature icons along the bottom. Clicking a feature opens its
 // parameters and settings in a dialog like Fusion's Edit Feature, and a
 // sketch also lights up in the canvas. A measure tool reads lengths, radii,
-// distances and angles off edges, sketch curves and their end points. The
-// file holds only what Fusion last drew, so the timeline can't roll the
-// design back, and it has no controls that would.
+// distances and angles off edges, sketch curves and their end points.
+//
+// Reading files, joints and measurements is unc's work (cad.js); this draws
+// what it gives and looks after the page.
 
 // Fusion's default Steel appearance.
 const BODY = 0xa0a0a0;
@@ -28,53 +23,11 @@ const WIRE = 0xdce9f7;
 const SKETCH = 0x2a7fd4;
 const PICKED = 0xff8a00;
 const MEASURED = 0x18b4ff;
-// A body mesh's volume and centroid in its own coordinates, treating it as
-// solid and evenly dense: the volume-weighted centroid of the tetrahedra its
-// triangles make with the origin. That only holds for a closed mesh, so it
-// also says whether any edge is used by just one triangle. Fusion tessellates
-// each face on its own, so corners are matched by position to find edges.
-function massOf(geometry) {
-    if (geometry.userData.mass) return geometry.userData.mass;
-    const position = geometry.attributes.position;
-    geometry.computeBoundingSphere();
-    const step = (geometry.boundingSphere.radius || 1) * 1e-5;
-    const key = (k) => `${Math.round(position.getX(k) / step)},${Math.round(position.getY(k) / step)},${Math.round(position.getZ(k) / step)}`;
-    const [a, b, c, cross] = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
-    const centroid = new THREE.Vector3();
-    const edges = new Map();
-    let volume = 0;
-    for (let k = 0; k + 2 < position.count; k += 3) {
-        a.fromBufferAttribute(position, k);
-        b.fromBufferAttribute(position, k + 1);
-        c.fromBufferAttribute(position, k + 2);
-        const v = a.dot(cross.crossVectors(b, c)) / 6;
-        volume += v;
-        centroid.addScaledVector(a.add(b).add(c), v / 4);
-        const keys = [key(k), key(k + 1), key(k + 2)];
-        for (let e = 0; e < 3; e++) {
-            const [p, q] = [keys[e], keys[(e + 1) % 3]];
-            if (p === q) continue;
-            const edge = p < q ? `${p}|${q}` : `${q}|${p}`;
-            edges.set(edge, (edges.get(edge) || 0) + 1);
-        }
-    }
-    let closed = Math.abs(volume) > 1e-12;
-    for (const uses of edges.values()) if (uses % 2) { closed = false; break; }
-    if (closed) centroid.divideScalar(volume);
-    geometry.userData.mass = { volume: Math.abs(volume), centroid, closed };
-    return geometry.userData.mass;
-}
 
-// A mesh's surface area, in its own units squared.
-function surfaceArea(geometry) {
-    const position = geometry.attributes.position;
-    const triangle = new THREE.Triangle();
-    let area = 0;
-    for (let k = 0; k + 2 < position.count; k += 3) {
-        triangle.setFromAttributeAndIndices(position, k, k + 1, k + 2);
-        area += triangle.getArea();
-    }
-    return area;
+// A body mesh's volume and centroid in its own coordinates, and whether it is
+// closed, worked out once and kept on its geometry.
+function massOf(geometry) {
+    return (geometry.userData.mass ||= measure.massOf(geometry.attributes.position.array));
 }
 
 // The centre of mass of the shown bodies in `object`, in world space, or the
@@ -90,7 +43,7 @@ function centreOfMass(object) {
         box.expandByObject(mesh);
         const mass = massOf(mesh.geometry);
         if (!mass.closed) { closed = false; return; }
-        sum.addScaledVector(mass.centroid.clone().applyMatrix4(mesh.matrixWorld), mass.volume);
+        sum.addScaledVector(vector(mass.centroid).applyMatrix4(mesh.matrixWorld), mass.volume);
         volume += mass.volume;
     });
     if (box.isEmpty()) box.setFromObject(object);
@@ -108,12 +61,12 @@ const CAP = 0xd9534f;
 
 const mounted = new WeakSet();
 
-// What the viewer says about the program a file comes from, and how it reads
-// one. Fusion's by default; freecad_viewer.js passes FreeCAD's, whose reader
-// returns the same shape of design.
+// What the viewer says about the program a file comes from, and which of unc's
+// formats reads the card's file. Fusion's by default; freecad_viewer.js passes
+// FreeCAD's.
 export const FUSION = {
     name: 'Fusion',
-    read: async (buffer) => withHistory(await readFusionFile(buffer, decompress)),
+    format: 'fusion',
     // Fusion only saves display meshes for what was shown when the file was
     // saved; a hidden body exists only as exact geometry, which this preview
     // doesn't draw.
@@ -122,127 +75,6 @@ export const FUSION = {
     history: (count) => (count ? `${count} timeline steps` : 'no timeline'),
     featureNote: () => 'Read-only, as saved.',
 };
-// A Fusion file keeps its modelling kernel's undo history with the B-rep,
-// and each timeline feature the state it ended on, so the shapes at any
-// step are read straight from it (cad_kernels/src/brep.rs), as Fusion's own
-// rollback shows them. Only a design whose bodies all sit in one component
-// rolls back its bodies; the others roll back their sketches only.
-function withHistory(design) {
-    if (design.links?.length) return withLinks(design);
-    if (design.componentHistories && design.timeline.length) return withComponentHistories(design);
-    const holding = design.components.filter((component) => component.bodies.length);
-    if (holding.length !== 1 || !design.timeline.length || !design.brepHistory) return design;
-    const component = holding[0];
-    const at = design.components.indexOf(component);
-    const own = new Set(component.bodies);
-    let history = null;
-    design.rollback = async (count) => {
-        history ||= design.brepHistory().catch((error) => { history = null; throw error; });
-        const states = await history;
-        if (!states) throw new Error('this file keeps no history to roll back with');
-        // The state the last feature before the marker ended on; before
-        // the first, none.
-        const done = design.timeline.slice(0, count).map((step) => step.id).filter((id) => Number.isFinite(id) && id >= 0);
-        const number = done.length ? Math.max(...done) : -Infinity;
-        // A file can keep fewer states than features (the kernel merges
-        // older ones); a step between two kept ones can't be shown as it was.
-        if (number !== -Infinity && !states.states.includes(number)) {
-            return { bodies: null, note: 'Bodies shown finished: the file skips this step.' };
-        }
-        return {
-            bodies: (await states(number)).map((body) => ({ component: at, body })),
-            replaces: (body) => own.has(body),
-        };
-    };
-    design.rollbackLive = true;
-    return design;
-}
-
-// An assembly keeps each component's history in that component's own B-rep
-// file, and each timeline feature is a state of the one it changed. A
-// feature's id can turn up in more than one component's history (each
-// counts its own); it belongs to the one whose record comes last before
-// the feature in the design.
-function withComponentHistories(design) {
-    let loading = null;
-    design.rollback = async (count) => {
-        loading ||= design.componentHistories().catch((error) => { loading = null; throw error; });
-        const histories = await loading;
-        if (!histories.some(Boolean)) throw new Error('this file keeps no history to roll back with');
-        const sections = design.componentSections || [];
-        const owner = (step) => {
-            const candidates = histories.map((h, k) => (h && h.states.includes(step.id) ? k : -1)).filter((k) => k >= 0);
-            if (candidates.length < 2) return candidates[0] ?? -1;
-            const before = candidates.filter((k) => sections[k] >= 0 && sections[k] <= step.at);
-            const pick = (list) => list.reduce((best, k) => (sections[k] > sections[best] ? k : best), list[0]);
-            return before.length ? pick(before) : candidates[0];
-        };
-        const done = design.timeline.slice(0, count).filter((step) => Number.isFinite(step.id) && step.id >= 0);
-        const bodies = [];
-        const replaced = new Set();
-        let kept = false;
-        for (let k = 0; k < histories.length; k++) {
-            const states = histories[k];
-            if (!states) continue;
-            const own = done.filter((step) => owner(step) === k).map((step) => step.id);
-            // Before its first feature the component has no bodies yet.
-            const number = own.length ? Math.max(...own) : -Infinity;
-            if (number !== -Infinity && !states.states.includes(number)) {
-                kept = true;
-                continue;
-            }
-            for (const body of await states(number)) bodies.push({ component: k, body });
-            for (const body of design.components[k].bodies) replaced.add(body);
-        }
-        return {
-            bodies,
-            replaces: (body) => replaced.has(body),
-            note: kept ? 'Some bodies shown finished: their files skip this step.' : null,
-        };
-    };
-    design.rollbackLive = true;
-    return design;
-}
-
-// An assembly of linked designs: each rolls back along its own steps, which
-// follow its insert step in the timeline, and before that step it isn't
-// there at all.
-function withLinks(design) {
-    const parts = design.links.map((link) => {
-        const own = withHistory({
-            components: design.components.slice(link.first, link.first + link.count),
-            timeline: link.design.timeline || [],
-            brepHistory: link.design.brepHistory,
-            componentHistories: link.design.componentHistories,
-            componentSections: link.design.componentSections,
-        });
-        return { link, own, components: new Set(design.components.slice(link.first, link.first + link.count)) };
-    });
-    design.rollback = async (count) => {
-        const done = design.timeline.slice(0, count);
-        const bodies = [];
-        const replaced = new Set();
-        const notes = [];
-        for (const [k, { link, own, components }] of parts.entries()) {
-            const inserted = done.some((step) => step.link === k && !step.linked);
-            const steps = done.filter((step) => step.link === k && step.linked).length;
-            const mine = (body) => [...components].some((component) => component.bodies.includes(body));
-            if (!inserted) {
-                for (const component of components) for (const body of component.bodies) replaced.add(body);
-                continue;
-            }
-            if (steps >= (link.design.timeline || []).length || !own.rollback) continue;
-            const state = await own.rollback(steps);
-            if (!state.bodies) { if (state.note) notes.push(state.note); continue; }
-            for (const { component, body } of state.bodies) bodies.push({ component: component + link.first, body });
-            for (const component of components) for (const body of component.bodies) if (state.replaces(body) || mine(body)) replaced.add(body);
-            if (state.note) notes.push(state.note);
-        }
-        return { bodies, replaces: (body) => replaced.has(body), note: notes[0] || null };
-    };
-    design.rollbackLive = true;
-    return design;
-}
 
 // Small icons in the spirit of Fusion's own timeline: solids in a pale
 // steel blue, the part a feature works on in orange, directions in a deep
@@ -298,74 +130,6 @@ const INFO_ICON = SVG('<circle cx="8" cy="8" r="6.2" fill="none" stroke="current
 const PICTURE_ICON = SVG('<rect x="1.5" y="2.5" width="13" height="11" rx="1" fill="#e3effb" stroke="#2f7fd1"/><path d="M2.5 12l4-4.5 3 3 2-2 2.5 3.5z" fill="#9cc3ea" stroke="#2f7fd1" stroke-width=".6"/><circle cx="11" cy="5.5" r="1.2" fill="#f2a93b"/>');
 const PLANE = 0xf2a93b;
 const CARET = SVG('<path d="M5.5 4l4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.5"/>');
-
-// Fusion names a feature after its type in the user's language, so the type
-// is read from the name. The common languages are covered; the rest get the
-// generic icon.
-const KINDS = [
-    ['sketch', /sketch|schizzo|skizze|esquisse|croquis|boceto|esbo|szkic/],
-    ['extrude', /extru|estrus|wyci/],
-    ['revolve', /revol|rivolu|rotation|drehen/],
-    ['hole', /hole|forat|bohr|per[cç]age|trou|agujero|furo|otw/],
-    ['fillet', /fillet|raccord|verrund|cong[ée]|empalme|arredond|zaokr/],
-    ['chamfer', /chamfer|smuss|fase|chanfr|chafl/],
-    ['combine', /combin|kombin|po[lł][aą]cz/],
-    ['moveFace', /^moveface/],
-    ['offsetFaces', /offsetface|pressp|press pull/],
-    ['deleteFace', /deleteface|^delete/],
-    ['jointOrigin', /jointorigin/],
-    ['joint', /joint|as-built|assemble|rigid/],
-    ['motion', /motionlink|motion/],
-    ['move', /move|sposta|verschieb|d[ée]plac|mover|przesu/],
-    ['split', /split|divid|teil|scinder|divis|podzi/],
-    ['mirror', /mirror|specchi|spiegel|sym[ée]tr|simetr|lustr/],
-    ['pattern', /pattern|serie|muster|r[ée]seau|patr[oó]n|padr[aã]o|szyk/],
-    ['shell', /shell|gusci|wandung|coque|vaciado|casca|skorup/],
-    ['sweep', /sweep|ausf[uü]hr|balay|barrido|varred/],
-    ['loft', /loft|erhebung|lissage|solevaci|transi/],
-    ['draft', /draft|formschr|d[ée]pouille|desmold|sformo/],
-    ['scale', /scale|skalier|[ée]chelle|escala|scala/],
-    ['emboss', /emboss|pr[aä]g|bossel|relieve/],
-    ['primitive', /primitive|^sphere|^box$|^cylinder|^torus|^coil/],
-    ['base', /base ?feature|basisel|fonction de base/],
-    ['component', /createcomponent|^component/],
-    ['canvas', /canvas|decal|leinwand|toile|lienzo/],
-    // A construction plane ("WorkPlane1" in the file).
-    ['plane', /^(work|construction)?plane$|^ebene$|^piano$|^plan$|^plano$/],
-];
-
-const TITLES = {
-    sketch: 'Sketch', extrude: 'Extrude', revolve: 'Revolve', hole: 'Hole', fillet: 'Fillet', chamfer: 'Chamfer',
-    combine: 'Combine', move: 'Move/Copy', moveFace: 'Move Face', offsetFaces: 'Offset Faces', deleteFace: 'Delete Face',
-    split: 'Split', mirror: 'Mirror', pattern: 'Pattern', shell: 'Shell', sweep: 'Sweep', loft: 'Loft', draft: 'Draft',
-    scale: 'Scale', emboss: 'Emboss', primitive: 'Primitive', base: 'Base Feature', component: 'New Component',
-    joint: 'Joint', jointOrigin: 'Joint Origin', motion: 'Motion Link', canvas: 'Canvas', plane: 'Construction Plane',
-    other: 'Feature',
-};
-
-const ROLES = {
-    AlongDistance: 'Distance', TaperAngle: 'Taper Angle', HoleDiameter: 'Diameter', HoleDepth: 'Depth', TipAngle: 'Tip Angle',
-    countU: 'Quantity', CountV: 'Quantity (direction 2)', uSpaceDistance: 'Distance', vSpaceDistance: 'Distance (direction 2)',
-    ProfileOffset: 'Offset',
-};
-
-// A parameter's role as Fusion's dialogs label it.
-function roleLabel(role) {
-    if (ROLES[role]) return ROLES[role];
-    const pattern = role.match(/^([RC])-Pattern(\d+)-([uv])(Count|Distance)$/);
-    if (pattern) {
-        const what = pattern[4] === 'Count' ? 'Quantity' : 'Distance';
-        return `${pattern[1] === 'R' ? 'Rectangular' : 'Circular'} Pattern ${pattern[2]}: ${what}${pattern[3] === 'v' ? ' (direction 2)' : ''}`;
-    }
-    const text = role.match(/^Text(\d+)-(\w+)$/);
-    if (text) return `Text ${text[1]}: ${text[2]}`;
-    return role.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/-(\d+)$/, ' $1');
-}
-
-function kindOf(name) {
-    const lower = name.toLowerCase().replace(/\d+$/, '');
-    return (KINDS.find(([, pattern]) => pattern.test(lower)) || ['other'])[0];
-}
 
 function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -435,33 +199,6 @@ function button(className, html, title) {
     node.title = title;
     node.setAttribute('aria-label', title);
     return node;
-}
-
-function megabytes(bytes) {
-    return `${(bytes / 1048576).toFixed(1)} MB`;
-}
-
-export async function download(url, status) {
-    const response = await fetch(url, { credentials: 'same-origin' });
-    if (!response.ok) throw new Error(`the file couldn't be fetched (${response.status})`);
-    const total = Number(response.headers.get('Content-Length')) || 0;
-    if (!response.body) return response.arrayBuffer();
-    const reader = response.body.getReader();
-    const chunks = [];
-    let received = 0;
-    // The size shows as soon as it is known, then how much has come.
-    status(`Downloading ${megabytes(received)}${total ? ` of ${megabytes(total)}` : ''}…`);
-    for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        received += value.length;
-        status(`Downloading ${megabytes(received)}${total ? ` of ${megabytes(total)}` : ''}…`);
-    }
-    const bytes = new Uint8Array(received);
-    let at = 0;
-    for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.length; }
-    return bytes.buffer;
 }
 
 function bodyObject(body, label) {
@@ -537,38 +274,6 @@ function planeQuad(plane, box) {
     };
 }
 
-// The plane a list of points (x, y, z, x, y, z, ...) lies in, as a point and
-// a normal, or null when they don't share one or all line up.
-function planeThrough(values) {
-    const at = (k, out) => out.fromArray(values, k);
-    if (!values || values.length < 9) return null;
-    const first = at(0, new THREE.Vector3());
-    const p = new THREE.Vector3();
-    const far = new THREE.Vector3();
-    let reach = 0;
-    let size = first.length();
-    for (let k = 3; k < values.length; k += 3) {
-        const d = at(k, p).distanceTo(first);
-        size = Math.max(size, p.length());
-        if (d > reach) { reach = d; far.copy(p); }
-    }
-    if (!reach) return null;
-    const along = far.sub(first).divideScalar(reach);
-    const normal = new THREE.Vector3();
-    const cross = new THREE.Vector3();
-    let wide = 0;
-    for (let k = 3; k < values.length; k += 3) {
-        const d = cross.crossVectors(along, at(k, p).sub(first)).length();
-        if (d > wide) { wide = d; normal.copy(cross); }
-    }
-    // Within what the coordinates' own rounding allows.
-    const near = Math.max(reach * 1e-4, size * 1e-6);
-    if (wide <= near * 10) return null;
-    normal.divideScalar(wide);
-    for (let k = 3; k < values.length; k += 3) if (Math.abs(at(k, p).sub(first).dot(normal)) > near) return null;
-    return { point: first, normal };
-}
-
 // A construction plane as Fusion draws it: a see-through orange quad and its
 // outline, which can be measured like an edge.
 function planeObject(plane) {
@@ -595,122 +300,33 @@ function grouped(value, digits) {
 
 // ---- measuring: geometry helpers, all in the design's own coordinates ----
 
-// The centre of the circle through three points, or null when they line up.
-function circumcenter(a, b, c) {
-    const ab = b.clone().sub(a);
-    const ac = c.clone().sub(a);
-    const n = ab.clone().cross(ac);
-    if (n.lengthSq() < 1e-10 * ab.lengthSq() * ac.lengthSq()) return null;
-    const sum = n.clone().cross(ab).multiplyScalar(ac.lengthSq()).add(ac.clone().cross(n).multiplyScalar(ab.lengthSq()));
-    return a.clone().add(sum.divideScalar(2 * n.lengthSq()));
-}
+const vector = (values) => new THREE.Vector3(...values);
 
 // What one picked curve is: a line, a circle, an arc or a free curve, with
-// the sizes Fusion's Measure shows for each. Fusion draws curves as short
-// straight pieces, so circles and arcs are recognised by fitting a circle.
+// the sizes Fusion's Measure shows for each.
 function describeCurve(segments) {
-    const points = [segments[0][0], ...segments.map((segment) => segment[1])];
-    const length = segments.reduce((total, [a, b]) => total + a.distanceTo(b), 0);
-    const first = points[0];
-    const last = points[points.length - 1];
-    const span = first.distanceTo(last);
-    const line = new THREE.Line3(first, last);
-    const near = Math.max(length * 2e-3, 1e-6);
-    if (span > near && points.every((p) => line.closestPointToPoint(p, false, new THREE.Vector3()).distanceTo(p) < near)) {
-        return { type: 'Line', length: span, direction: last.clone().sub(first).normalize() };
-    }
-    if (points.length >= 4) {
-        const n = points.length - 1;
-        const closed = span < near;
-        const center = closed
-            ? circumcenter(points[0], points[Math.floor(n / 3)], points[Math.floor((2 * n) / 3)])
-            : circumcenter(first, points[Math.floor(n / 2)], last);
-        const radius = center && center.distanceTo(first);
-        if (center && points.every((p) => Math.abs(p.distanceTo(center) - radius) < radius * 0.01)) {
-            if (closed) return { type: 'Circle', radius, center, length: 2 * Math.PI * radius };
-            let angle = 0;
-            for (let k = 0; k < n; k++) angle += points[k].clone().sub(center).angleTo(points[k + 1].clone().sub(center));
-            return { type: 'Arc', radius, center, angle, length: angle * radius };
-        }
-    }
-    return { type: 'Curve', length };
+    const curve = measure.describeCurve(segments.map(([a, b]) => [a.toArray(), b.toArray()]));
+    for (const key of ['direction', 'center']) if (curve[key]) curve[key] = vector(curve[key]);
+    return curve;
 }
 
-// The closest points of two picks, worked out in the WebAssembly module
-// (cad_kernels.js).
-function closestBetween(one, two) {
-    const xyz = (v) => [v.x, v.y, v.z];
-    const flat = (pick) => ({
-        triangles: (pick.triangles || []).map((t) => [xyz(t.a), xyz(t.b), xyz(t.c)]),
-        segments: pick.segments.map(([a, b]) => [xyz(a), xyz(b)]),
-    });
-    const found = kernels.closestBetween(flat(one), flat(two));
-    if (!found) return { gap: 0, pair: [new THREE.Vector3(), new THREE.Vector3()] };
-    return { gap: found.gap, pair: found.pair.map((p) => new THREE.Vector3(...p)) };
-}
-
-// The unit most of the design's parameters use, for showing measurements.
-// Fusion stores lengths in centimetres.
-function designUnit(timeline, fallback = 'mm') {
-    const counts = { mm: 0, cm: 0, in: 0 };
-    if (!timeline) return fallback;
-    for (const step of timeline) {
-        for (const parameter of step.parameters) {
-            const unit = parameter.expression.trim().match(/(mm|cm|in)$/);
-            if (unit) counts[unit[1]]++;
-        }
+// A pick in plain numbers, as unc measures them.
+function plain(pick) {
+    const list = (v) => (v?.isVector3 ? v.toArray() : v);
+    const out = { type: pick.type, segments: pick.segments.map((segment) => segment.map(list)) };
+    for (const key of ['point', 'center', 'direction', 'normal', 'centre']) if (pick[key]) out[key] = list(pick[key]);
+    if (pick.triangles) out.triangles = pick.triangles.map((t) => [t.a, t.b, t.c].map(list));
+    if (pick.surface) {
+        out.surface = { ...pick.surface };
+        for (const key of ['point', 'axis', 'normal']) if (out.surface[key]) out.surface[key] = list(out.surface[key]);
     }
-    // No parameter says: the unit the file itself gives, if any.
-    if (!counts.mm && !counts.cm && !counts.in) return fallback;
-    return Object.keys(counts).reduce((a, b) => (counts[b] > counts[a] ? b : a), 'mm');
+    return out;
 }
 
 // Measurements are always shown in millimetres, whatever the design's unit.
 // Fusion stores geometry in centimetres, so an inch design converts as well.
 function lengthText(centimetres) {
     return `${(centimetres * 10).toFixed(2)} mm`;
-}
-
-// ---- feature settings ----
-
-// The settings a feature's dialog shows besides its numbers. The extrude
-// operation is read from the file; the rest follow from which parameters the
-// feature saved, the way Fusion only saves a parameter a setting needs.
-function settingsOf(step, kind) {
-    const roles = step.parameters.map((parameter) => parameter.role);
-    const has = (pattern) => roles.some((role) => pattern.test(role));
-    const distances = step.parameters.filter((parameter) => parameter.role === 'AlongDistance');
-    const out = [];
-    if (kind === 'extrude' || distances.length) {
-        out.push(['Type', has(/WallThickness/) ? 'Thin' : 'Solid']);
-        out.push(['Start', has(/^ProfileOffset$/) ? 'Offset' : 'Profile Plane']);
-        if (distances.length > 1) {
-            out.push(['Direction', 'Two Sides']);
-        } else if (distances.length) {
-            out.push(['Direction', distances[0].expression.trim().startsWith('-') ? 'One Side (flipped)' : 'One Side']);
-        }
-        out.push(['Extent', distances.length ? 'Distance' : 'To Object or All']);
-        if (step.operation) out.push(['Operation', step.operation]);
-    } else if (kind === 'hole' || has(/^HoleDiameter$/)) {
-        out.push(['Hole Type', 'Simple']);
-        out.push(['Extent', has(/^HoleDepth$/) ? 'Distance' : 'All or To Object']);
-        out.push(['Drill Point', has(/^TipAngle$/) ? 'Angle' : 'Flat']);
-    } else if (kind === 'fillet' || has(/^Radius$/)) {
-        const sets = roles.filter((role) => role === 'Radius').length;
-        out.push(['Type', 'Fillet']);
-        out.push(['Radius Type', 'Constant']);
-        if (sets > 1) out.push(['Edge Sets', String(sets)]);
-    } else if (kind === 'chamfer') {
-        out.push(['Chamfer Type', has(/^Distance 2$/) ? 'Two Distances' : has(/Angle/) ? 'Distance and Angle' : 'Equal Distance']);
-    } else if (kind === 'pattern' || has(/^countU$/i)) {
-        if (has(/^CountV$/)) {
-            out.push(['Pattern Type', 'Rectangular']);
-            out.push(['Directions', 'Two']);
-        } else if (has(/mirror/i) || kind === 'mirror') {
-            out.push(['Pattern Type', 'Mirror']);
-        }
-    }
-    return out;
 }
 
 function byNumber(a, b) {
@@ -775,9 +391,10 @@ function setLeaf(node) {
     return node;
 }
 
-// Starts the viewer in `card`. `app` says what program the file is from and
-// how to read it (Fusion's by default); `app.load` fetches the file, the
-// card's data-fusion-url unless it says otherwise. Returns a handle whose
+// Starts the viewer in `card`. `app` says what program the file is from
+// (Fusion's by default); `app.open(options)` gives the design, which is the
+// card's data-fusion-url opened as `app.format` unless it says otherwise.
+// Returns a handle whose
 // destroy() takes the viewer down again, for a card that shows one file
 // after another (the zip pane).
 export function init(card, app = FUSION) {
@@ -863,24 +480,8 @@ export function init(card, app = FUSION) {
     }, { capture: true, signal: stop.signal });
 
     status('Downloading…');
-    (app.load ? app.load(status) : download(card.dataset.fusionUrl, status))
-        .then((buffer) => {
-            status('Reading the design…');
-            if (buffer instanceof ArrayBuffer && buffer.byteLength === 0) throw new Error('the file is empty');
-            // A reader tripping over the file's own data (not a message it
-            // chose) means the file is damaged or of a kind it doesn't know;
-            // the reader's own words go to the console for whoever debugs it.
-            return Promise.resolve().then(() => app.read(buffer, status)).catch((error) => {
-                const message = error?.message || '';
-                const tripped = error instanceof TypeError || error instanceof RangeError || error?.name === 'TypeError' || /zstd|incorrect header|invalid (block|distance|code)/i.test(message);
-                // A lost connection is a TypeError too, and says so plainly.
-                if (tripped && !/fetch|network|load failed/i.test(message)) {
-                    console.error(error);
-                    throw new Error("it may be damaged, or saved in a way this preview can't read");
-                }
-                throw error;
-            });
-        })
+    const options = { signal: stop.signal, onProgress: (event) => { if (!destroyed) status(progressText(event)); } };
+    (app.open ? app.open(options) : uncFor(card).open(card.dataset.fusionUrl, { ...options, format: app.format }))
         .then((design) => { if (!destroyed) show(design); })
         .catch((error) => {
             if (destroyed) return;
@@ -930,7 +531,7 @@ export function init(card, app = FUSION) {
         summarize();
 
         const viewer = components.some((c) => c.bodies.length || c.sketches.some((s) => s.lines))
-            ? scene(design, components, designUnit(design.timeline, design.unit))
+            ? scene(design, components, design.unit)
             : null;
         if (!viewer) {
             status(design.components
@@ -1034,154 +635,46 @@ export function init(card, app = FUSION) {
         // design.joints (from the Onshape reader, for one) lists joints
         // between components: a type, the two components' indexes (null for
         // the ground) and the joint's frame in the design's coordinates.
-        // Components fastened together move as one cluster. Dragging one
-        // moves it as near the pointer as its joints allow, and every
-        // cluster joined to it, directly, through others or by a gear, rack
-        // or screw relation (design.relations), moves too so each joint
-        // still holds, as a CAD program does. The gizmo shows the motions of
-        // the joint that reaches the cluster first from the grounded ones.
+        // design.mechanism() works out which components move as one cluster
+        // and what each cluster's joints allow, and solves a drag so every
+        // joint still holds. What is here ties its clusters to the groups in
+        // the scene. The gizmo shows the motions of the joint that reaches
+        // the cluster first from the grounded ones.
         const componentGroups = [];
         let mechanism = null;
-        const DOF = {
-            fastened: { move: [0, 0, 0], turn: [0, 0, 0], label: 'Fastened' },
-            revolute: { move: [0, 0, 0], turn: [0, 0, 1], label: 'Revolute' },
-            slider: { move: [0, 0, 1], turn: [0, 0, 0], label: 'Slider' },
-            cylindrical: { move: [0, 0, 1], turn: [0, 0, 1], label: 'Cylindrical' },
-            pinSlot: { move: [1, 0, 0], turn: [0, 0, 1], label: 'Pin slot' },
-            planar: { move: [1, 1, 0], turn: [0, 0, 1], label: 'Planar' },
-            ball: { move: [0, 0, 0], turn: [1, 1, 1], label: 'Ball' },
-        };
         function buildMechanism() {
-            const joints = (design.joints || []).filter((joint) => joint && (joint.a !== joint.b));
-            if (!joints.length || !componentGroups.length) return null;
+            if (!componentGroups.length) return null;
             model.updateMatrixWorld(true);
             const toModel = model.matrixWorld.clone().invert();
             const start = new Map(componentGroups.map((g) => [g, toModel.clone().multiply(g.matrixWorld)]));
-            // Clusters: components joined by fastened joints, by union-find.
-            const parent = componentGroups.map((_, k) => k);
-            const find = (k) => (parent[k] === k ? k : (parent[k] = find(parent[k])));
-            const key = (index) => (index === null || index === undefined ? -1 : find(index));
-            for (const joint of joints) {
-                if (joint.type === 'fastened' && joint.a !== null && joint.b !== null) parent[find(joint.a)] = find(joint.b);
-            }
-            const clusters = new Map();
-            componentGroups.forEach((group, k) => {
-                if (!k) return; // the root component's own bodies stay put
-                const c = find(k);
-                if (!clusters.has(c)) clusters.set(c, { id: c, groups: [], joint: null, parent: null, children: [], locked: false, extra: [] });
-                clusters.get(c).groups.push(group);
+            const boxOf = (groups) => groups.reduce((box, group) => box.expandByObject(group), new THREE.Box3());
+            const whole = boxOf(componentGroups);
+            const joints = design.mechanism({
+                centre(indexes) {
+                    const box = boxOf(indexes.map((k) => componentGroups[k]));
+                    return box.isEmpty() ? [0, 0, 0] : box.getCenter(new THREE.Vector3()).applyMatrix4(toModel).toArray();
+                },
+                size: (whole.isEmpty() ? 1 : whole.getSize(new THREE.Vector3()).length() * toModel.getMaxScaleOnAxis()) || 1,
             });
-            const grounded = new Set((design.grounded || []).map((k) => find(k)));
-            // The root component's own bodies stay put, and so does what is
-            // fastened to them.
-            grounded.add(find(0));
-            // A joint to the ground (null) grounds its other side when fastened.
-            for (const joint of joints) {
-                if (joint.type !== 'fastened') continue;
-                if (joint.a === null && joint.b !== null) grounded.add(find(joint.b));
-                if (joint.b === null && joint.a !== null) grounded.add(find(joint.a));
-            }
-            const frameOf = (joint) => {
-                const z = new THREE.Vector3(...joint.z).normalize();
-                const x = new THREE.Vector3(...joint.x);
-                x.addScaledVector(z, -x.dot(z)).normalize();
-                const y = new THREE.Vector3().crossVectors(z, x);
-                return new THREE.Matrix4().makeBasis(x, y, z).setPosition(...joint.origin);
-            };
-            const links = joints.filter((joint) => joint.type !== 'fastened' || joint.a === null || joint.b === null)
-                .map((joint) => ({ ...joint, source: design.joints.indexOf(joint), ka: key(joint.a), kb: key(joint.b), frame: frameOf(joint) }))
-                .filter((joint) => joint.ka !== joint.kb);
-            // Out from the ground: the first joint to reach a cluster is its
-            // own; any more joints between placed clusters must agree with it
-            // (two hinges on one axis do), or the cluster is locked.
-            const placed = new Set();
-            const queue = [];
-            const root = (c) => { placed.add(c); queue.push(c); };
-            for (const c of grounded) if (clusters.has(c)) { clusters.get(c).locked = true; root(c); }
-            for (const link of links) {
-                if (link.ka === -1 && clusters.has(link.kb) && !placed.has(link.kb)) { clusters.get(link.kb).joint = link; root(link.kb); }
-                if (link.kb === -1 && clusters.has(link.ka) && !placed.has(link.ka)) { clusters.get(link.ka).joint = link; root(link.ka); }
-            }
-            const walk = () => {
-                while (queue.length) {
-                    const c = queue.shift();
-                    for (const link of links) {
-                        const other = link.ka === c ? link.kb : link.kb === c ? link.ka : null;
-                        if (other === null || other === -1 || !clusters.has(other)) continue;
-                        const cluster = clusters.get(other);
-                        if (!placed.has(other)) {
-                            cluster.joint = link;
-                            cluster.parent = c;
-                            clusters.get(c)?.children.push(other);
-                            placed.add(other);
-                            queue.push(other);
-                        } else if (cluster.joint !== link && clusters.get(c)?.joint !== link && cluster.parent !== null
-                            && cluster.parent !== c && clusters.get(c)?.parent !== other) {
-                            cluster.extra.push(link);
-                        }
-                    }
-                }
-            };
-            walk();
-            // What is left floats free, carrying what hangs off it.
-            for (const c of clusters.keys()) if (!placed.has(c)) { root(c); walk(); }
-            const clusterOf = (object) => {
-                for (let o = object; o; o = o.parent) {
-                    const k = componentGroups.indexOf(o);
-                    if (k > 0) return clusters.get(find(k));
-                }
-                return null;
-            };
+            if (!joints) return null;
+            const groupsOf = (cluster) => cluster.components.map((k) => componentGroups[k]);
             // Where a group is now, against where it started (design space).
             // The model's own turn now, which the up-axis switch changes
             // after this was built.
             const moved = (group) => model.matrixWorld.clone().invert().multiply(group.matrixWorld).multiply(start.get(group).clone().invert());
-
-            // The solver: each cluster a part, each joint between clusters
-            // (or to the ground) a joint, the relations between them.
-            const list = [...clusters.values()];
-            list.forEach((cluster, k) => { cluster.index = k; });
-            const partOf = (k) => (clusters.has(k) ? clusters.get(k).index : null);
-            const scale = toModel.getMaxScaleOnAxis();
-            const centres = list.map((cluster) => {
-                const box = new THREE.Box3();
-                cluster.groups.forEach((group) => box.expandByObject(group));
-                return box.isEmpty() ? [0, 0, 0] : box.getCenter(new THREE.Vector3()).applyMatrix4(toModel).toArray();
-            });
-            const whole = new THREE.Box3();
-            componentGroups.forEach((group) => whole.expandByObject(group));
-            const size = (whole.isEmpty() ? 1 : whole.getSize(new THREE.Vector3()).length() * scale) || 1;
-            const solverJoints = [];
-            const bySource = new Map();
-            for (const link of links) {
-                const a = partOf(link.ka);
-                const b = partOf(link.kb);
-                if (a === b) continue;
-                bySource.set(link.source, solverJoints.length);
-                solverJoints.push({ a, b, type: link.type, frame: link.frame.elements.slice() });
-            }
-            const relations = (design.relations || [])
-                .map((r) => ({ ...r, first: bySource.get(r.first), second: bySource.get(r.second) }))
-                .filter((r) => r.first !== undefined && r.second !== undefined);
-            const solver = list.length ? createSolver({
-                parts: list.length,
-                fixed: list.filter((cluster) => cluster.locked).map((cluster) => cluster.index),
-                joints: solverJoints,
-                relations,
-                centres,
-                size,
-            }) : null;
+            // Not in exploded view, where the parts aren't where their joints
+            // have them.
+            const solves = (cluster) => !explode.on && joints.solves(cluster);
             return {
-                solver,
                 // Every cluster's pose now, against where it was drawn.
-                poses: () => list.map((cluster) => moved(cluster.groups[0]).elements.slice()),
+                poses: () => joints.clusters.map((cluster) => moved(groupsOf(cluster)[0]).elements.slice()),
                 // Puts every cluster where `poses` says.
                 place(poses) {
                     model.updateMatrixWorld(true);
                     const pose = new THREE.Matrix4();
-                    list.forEach((cluster, k) => {
+                    joints.clusters.forEach((cluster, k) => {
                         pose.fromArray(poses[k]);
-                        for (const group of cluster.groups) {
+                        for (const group of groupsOf(cluster)) {
                             const world = model.matrixWorld.clone().multiply(pose).multiply(start.get(group));
                             world.premultiply(group.parent.matrixWorld.clone().invert());
                             world.decompose(group.position, group.quaternion, group.scale);
@@ -1189,43 +682,33 @@ export function init(card, app = FUSION) {
                         }
                     });
                 },
+                drag: joints.drag,
+                reset: joints.reset,
                 index: (cluster) => cluster.index,
-                groupsOf: (cluster) => cluster.groups,
-                every: () => list.flatMap((cluster) => cluster.groups),
+                every: () => joints.clusters.flatMap(groupsOf),
                 toDesign: () => model.matrixWorld.clone().invert(),
-                clusterOf,
+                clusterOf(object) {
+                    for (let o = object; o; o = o.parent) {
+                        const k = componentGroups.indexOf(o);
+                        if (k > 0) return joints.clusterOf(k);
+                    }
+                    return null;
+                },
                 // Everything that moves with the cluster: its groups and those
                 // of every cluster hanging off it.
-                movers(cluster) {
-                    const out = [];
-                    const visit = (c) => { out.push(...c.groups); c.children.forEach((k) => visit(clusters.get(k))); };
-                    visit(cluster);
-                    return out;
-                },
-                // The cluster's joint frame where it is now, in world space,
-                // and the motion it allows; null for no joint.
-                // Whether a drag of this cluster goes through the solver: not
-                // in exploded view, and not when so many parts move with it
-                // that solving each pointer move would stall the page.
-                solves(cluster) {
-                    return Boolean(solver) && !explode.on && solver.reach(cluster.index).length <= SOLVE_LIMIT;
-                },
+                movers: (cluster) => joints.movers(cluster).map((k) => componentGroups[k]),
+                solves,
+                // The motion the cluster's joint allows, with the joint's
+                // frame where it is now, in world space; null for no joint.
                 motion(cluster) {
-                    if (cluster.locked) return { locked: true, label: cluster.joint ? DOF[cluster.joint.type]?.label : 'Grounded' };
-                    // Joined in a loop (more joints than its own): only the
-                    // solver can move it without pulling a joint apart.
-                    if (cluster.extra.length && !this.solves(cluster)) return { locked: true, label: 'Closed loop' };
-                    const joint = cluster.joint;
-                    if (!joint) return null;
-                    const dof = DOF[joint.type];
-                    if (!dof) return { free: true, label: joint.label || 'Not enforced' };
+                    const motion = joints.motion(cluster, { solved: solves(cluster) });
+                    if (!motion?.frame) return motion;
                     // The joint's frame goes with the cluster itself, so it is
                     // right wherever the drag left the clusters around it.
                     model.updateMatrixWorld(true);
-                    const placedFrame = moved(cluster.groups[0]).multiply(joint.frame);
-                    return { ...dof, name: joint.name, frame: model.matrixWorld.clone().multiply(placedFrame) };
+                    const placedFrame = moved(groupsOf(cluster)[0]).multiply(new THREE.Matrix4().fromArray(motion.frame));
+                    return { ...motion, frame: model.matrixWorld.clone().multiply(placedFrame) };
                 },
-                count: joints.length,
             };
         }
         let movers = [];
@@ -1357,7 +840,7 @@ export function init(card, app = FUSION) {
                 const change = toDesign.clone().multiply(delta).multiply(model.matrixWorld);
                 const point = solving.grabbed.clone().applyMatrix4(change).toArray();
                 const turn = gizmo.getMode() === 'rotate' ? change.clone().multiply(solving.pose).setPosition(0, 0, 0).elements.slice() : null;
-                solving.poses = mechanism.solver.drag(solving.poses, solving.k, { local: solving.local, point, turn });
+                solving.poses = mechanism.drag(solving.poses, solving.k, { local: solving.local, point, turn });
                 mechanism.place(solving.poses);
                 return;
             }
@@ -1384,7 +867,7 @@ export function init(card, app = FUSION) {
             render();
         });
         resetButton.addEventListener('click', () => {
-            if (mechanism?.solver) mechanism.solver.reset();
+            if (mechanism) mechanism.reset();
             for (const [object, start] of home) {
                 object.position.copy(start.position);
                 const offset = explodedOffset(object);
@@ -1546,20 +1029,11 @@ export function init(card, app = FUSION) {
             const corner = (v) => new THREE.Vector3().fromBufferAttribute(position, v).applyMatrix4(matrix);
             const triangles = [];
             for (let t = starts[face]; t < end; t++) triangles.push(new THREE.Triangle(corner(t * 3), corner(t * 3 + 1), corner(t * 3 + 2)));
-            let area = 0;
-            const sum = new THREE.Vector3();
-            const centre = new THREE.Vector3();
-            for (const triangle of triangles) {
-                const a = triangle.getArea();
-                area += a;
-                sum.add(triangle.getNormal(new THREE.Vector3()).multiplyScalar(a));
-                centre.add(triangle.getMidpoint(new THREE.Vector3()).multiplyScalar(a));
-            }
-            if (!area) return null;
-            centre.divideScalar(area);
-            const normal = sum.clone().normalize();
-            // Flat when every piece faces the same way, within half a degree.
-            const flat = triangles.every((t) => t.getArea() < area * 1e-9 || t.getNormal(new THREE.Vector3()).dot(normal) > 0.99996);
+            const found = measure.describeFace(triangles.map((t) => [t.a.toArray(), t.b.toArray(), t.c.toArray()]));
+            if (!found) return null;
+            const { area } = found;
+            const centre = vector(found.centre);
+            const normal = found.normal && vector(found.normal);
             const segments = triangles.flatMap((t) => [[t.a, t.b], [t.b, t.c], [t.c, t.a]]);
             // The face's exact surface, where the reader found it, placed
             // as the body is now.
@@ -1571,8 +1045,8 @@ export function init(card, app = FUSION) {
                 if (exact.point) surface.point = new THREE.Vector3(...exact.point).applyMatrix4(matrix);
                 for (const key of ['axis', 'normal']) if (exact[key]) surface[key] = new THREE.Vector3(...exact[key]).applyMatrix3(turn).normalize();
             }
-            const type = surface ? surface.kind[0].toUpperCase() + surface.kind.slice(1) : flat ? 'Plane' : 'Face';
-            return { type, area, normal: flat ? normal : null, centre, triangles, segments, surface, label: hit.object.userData.label, key: `${hit.object.uuid} face ${face}` };
+            const type = surface ? surface.kind[0].toUpperCase() + surface.kind.slice(1) : normal ? 'Plane' : 'Face';
+            return { type, area, normal, centre, triangles, segments, surface, label: hit.object.userData.label, key: `${hit.object.uuid} face ${face}` };
         }
 
         function mark(pick) {
@@ -1642,38 +1116,17 @@ export function init(card, app = FUSION) {
                 }
                 return rows;
             }
-            const { gap, pair } = closestBetween(one, two);
-            const delta = pair[1].clone().sub(pair[0]);
+            const { gap, pair, delta, axisToAxis, axisToPlane, planeToPlane, angle, centreToCentre } = measure.between(plain(one), plain(two));
             rows.push(['Distance', lengthText(gap)]);
             // Exact surfaces: the distance between two parallel axes, or
             // from an axis to a plane along it.
-            const [a, b] = [one.surface, two.surface];
-            const lineGap = (p, d, q) => q.clone().sub(p).cross(d).length();
-            if (a?.axis && b?.axis && Math.abs(a.axis.dot(b.axis)) > 0.99996) {
-                rows.push(['Axis to axis', lengthText(lineGap(a.point, a.axis, b.point))]);
-            }
-            const axisPlane = (axis, plane) => (axis?.axis && plane?.kind === 'plane' && Math.abs(axis.axis.dot(plane.normal)) < 1e-4
-                ? Math.abs(axis.point.clone().sub(plane.point).dot(plane.normal)) : null);
-            const toPlane = axisPlane(a, b) ?? axisPlane(b, a);
-            if (toPlane !== null) rows.push(['Axis to plane', lengthText(toPlane)]);
-            // Two parallel flat faces: how far apart their planes are.
-            if (one.normal && two.normal && Math.abs(one.normal.dot(two.normal)) > 0.99996) {
-                rows.push(['Plane to Plane', lengthText(Math.abs(one.normal.dot(two.centre.clone().sub(one.centre))))]);
-            }
-            rows.push(['\u0394X', lengthText(Math.abs(delta.x))], ['\u0394Y', lengthText(Math.abs(delta.y))], ['\u0394Z', lengthText(Math.abs(delta.z))]);
-            const axis = (pick) => pick.direction || pick.normal;
-            if (axis(one) && axis(two)) {
-                let angle = axis(one).angleTo(axis(two));
-                angle = Math.min(angle, Math.PI - angle);
-                // A line against a face: the angle to the face, not its normal.
-                if (Boolean(one.normal) !== Boolean(two.normal)) angle = Math.PI / 2 - angle;
-                rows.push(['Angle', degrees(angle)]);
-            }
-            const centre = (pick) => pick.center || (pick.type === 'Point' ? pick.point : null);
-            if ((one.center || two.center) && centre(one) && centre(two)) {
-                rows.push(['Centre to Centre', lengthText(centre(one).distanceTo(centre(two)))]);
-            }
-            if (gap > 0) marks.add(lineBetween(pair), dots(pair, BETWEEN));
+            if (axisToAxis !== null) rows.push(['Axis to axis', lengthText(axisToAxis)]);
+            if (axisToPlane !== null) rows.push(['Axis to plane', lengthText(axisToPlane)]);
+            if (planeToPlane !== null) rows.push(['Plane to Plane', lengthText(planeToPlane)]);
+            rows.push(...['\u0394X', '\u0394Y', '\u0394Z'].map((label, k) => [label, lengthText(Math.abs(delta[k]))]));
+            if (angle !== null) rows.push(['Angle', degrees(angle)]);
+            if (centreToCentre !== null) rows.push(['Centre to Centre', lengthText(centreToCentre)]);
+            if (gap > 0) marks.add(lineBetween(pair.map(vector)), dots(pair.map(vector), BETWEEN));
             return rows;
         }
 
@@ -1758,32 +1211,11 @@ export function init(card, app = FUSION) {
                 showSheet({ icon: COMPONENT_ICON, title: 'Properties', name: design.name || design.rootName || 'Design', rows, note: 'Read-only.' });
                 return;
             }
-            // Each body's own material where the program gives one (Onshape),
-            // else the design's (Fusion).
-            const densityOf = (body) => body.density || design.material?.density || null;
-            const densities = [...new Set(shown.map(({ body }) => densityOf(body)))];
-            const density = densities.length === 1 ? densities[0] : null;
-            let grams = shown.every(({ body }) => densityOf(body)) ? 0 : null;
-            let volume = 0;
-            let area = 0;
-            let closed = true;
-            const box = new THREE.Box3();
-            for (const { body, object } of shown) {
-                const geometry = object.children[0].geometry;
-                const solid = massOf(geometry);
-                // The program's own volume where the file gives one.
-                const own = body.volume ?? null;
-                closed = closed && (solid.closed || own !== null);
-                volume += own ?? solid.volume;
-                if (grams !== null) grams += (own ?? solid.volume) * densityOf(body);
-                area += body.area ?? surfaceArea(geometry);
-                geometry.computeBoundingBox();
-                box.union(geometry.boundingBox);
-            }
+            const meshOf = new Map(shown.map(({ body, object }) => [body, object.children[0].geometry]));
+            const { volume, area, grams, density, closed, exact, size } = design.properties(shown.map(({ body }) => body), (body) => massOf(meshOf.get(body)));
             const rows = [];
             if (!one) rows.push(['Bodies', String(shown.length), 'Shown bodies (light bulb on)']);
             if (closed && grams !== null) rows.push(['Mass', `${grouped(grams, 3)} g`, 'Volume times the physical material\'s density']);
-            const exact = shown.every(({ body }) => body.volume != null);
             rows.push(['Volume', closed ? `${grouped(volume * 1000, 2)} mm\u00b3` : 'open mesh',
                 !closed ? 'A body here isn\'t closed' : exact ? `${app.name}'s own volume` : 'From the display mesh']);
             rows.push(['Area', `${grouped(area * 100, 2)} mm\u00b2`, `${app.name}'s own surface area where the file names the body, else the display mesh's`]);
@@ -1793,10 +1225,7 @@ export function init(card, app = FUSION) {
             if (density) rows.push(['Density', `${density.toFixed(3)} g/cm\u00b3`, 'The physical material\'s']);
             const look = one ? one.body.appearanceName : [...new Set(shown.map(({ body }) => body.appearanceName).filter(Boolean))].join(', ');
             if (look) rows.push(['Appearance', look]);
-            if (!box.isEmpty()) {
-                const size = box.getSize(new THREE.Vector3());
-                rows.push(['Size', `${[size.x, size.y, size.z].map((v) => grouped(v * 10, 1)).join(' \u00d7 ')} mm`, 'Along the design\'s X, Y and Z']);
-            }
+            if (size) rows.push(['Size', `${size.map((v) => grouped(v * 10, 1)).join(' \u00d7 ')} mm`, 'Along the design\'s X, Y and Z']);
             if (one?.body.centreOfMass) {
                 rows.push(['Centre of mass', `${one.body.centreOfMass.map((v) => grouped(v * 10, 2)).join(', ')} mm`, `${app.name}'s own, in the design's X, Y and Z`]);
             }
@@ -1863,7 +1292,7 @@ export function init(card, app = FUSION) {
                             const formula = parameter.name?.startsWith('= ');
                             const label = (formula ? '' : parameter.name) || parameter.role || '';
                             return [label ? `${label} \u00b7 ${parameter.step.name}` : parameter.step.name,
-                                formula ? `${parameter.expression} ${parameter.name}` : parameter.expression, roleLabel(parameter.role)];
+                                formula ? `${parameter.expression} ${parameter.name}` : parameter.expression, parameter.label];
                         }),
                     note: 'Read-only, as saved. Hover a row for details.' }),
                 selectTitle: 'List every parameter in the design' })).item);
@@ -1959,7 +1388,7 @@ export function init(card, app = FUSION) {
             function ask() {
                 state = 'loading';
                 count.textContent = 'loading…';
-                app.loadSketches().then((answer) => { arrived(answer.sketches, answer.failed); planesArrived(answer.planes); }, () => arrived([], true));
+                design.loadSketches().then((answer) => { arrived(answer.sketches, answer.failed); planesArrived(answer.planes); }, () => arrived([], true));
             }
             function arrived(list, failed) {
                 if (destroyed || state === 'ready') return;
@@ -2083,7 +1512,7 @@ export function init(card, app = FUSION) {
             if (component.sketches.length) addSketches(component.sketches, group, parent);
             if (component.planes?.length) addPlanes(component.planes, group, parent);
         });
-        if (app.loadSketches) lateSketches = sketchesLater(componentGroups[0] || model, root.children);
+        if (design.loadSketches) lateSketches = sketchesLater(componentGroups[0] || model, root.children);
         card.querySelector('[data-fusion-tree]').replaceChildren(tree);
         if (design.references.length) {
             card.querySelector('[data-fusion-tree]').append(el('p', 'rv-fusion-note', `References ${design.references.join(', ')} (not drawn).`));
@@ -2768,8 +2197,11 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         // The plane a sketch or construction plane lies in now, in the
         // design's axes, facing the viewer; null when it isn't flat.
         function planeOf({ name, object }) {
-            const flat = object.userData.flat === undefined
-                ? (object.userData.flat = planeThrough(object.geometry.attributes.position.array)) : object.userData.flat;
+            if (object.userData.flat === undefined) {
+                const plane = measure.planeThrough(object.geometry.attributes.position.array);
+                object.userData.flat = plane && { point: vector(plane.point), normal: vector(plane.normal) };
+            }
+            const { flat } = object.userData;
             if (!flat) return null;
             model.updateMatrixWorld(true);
             const matrix = toModel(object);
@@ -3443,22 +2875,18 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
 
     // A read-only take on Fusion's Edit Feature dialog.
     function showFeature(step, lit) {
-        const kind = step.kind || kindOf(step.name);
         const head = el('div', 'rv-fusion-dialog-head');
         const title = el('span', 'rv-fusion-dialog-title');
-        title.innerHTML = ICONS[kind];
-        title.append(el('span', '', (step.title || TITLES[kind]).toUpperCase()), el('span', 'rv-fusion-dialog-name', step.name));
+        title.innerHTML = ICONS[step.kind];
+        title.append(el('span', '', step.title.toUpperCase()), el('span', 'rv-fusion-dialog-name', step.name));
         const close = button('rv-fusion-dialog-close', '&times;', 'Close');
         close.addEventListener('click', () => hideFeature());
         head.append(title, close);
 
         const body = el('div', 'rv-fusion-dialog-body');
-        // FreeCAD saves each setting, so its steps carry them; Fusion's are
-        // worked out from the parameters.
-        const settings = step.settings || settingsOf(step, kind);
-        if (settings.length) {
+        if (step.settings.length) {
             const list = el('dl', 'rv-fusion-params rv-fusion-settings');
-            for (const [label, value] of settings) {
+            for (const [label, value] of step.settings) {
                 const row = el('div', 'rv-fusion-param');
                 const cell = el('dd');
                 cell.append(el('span', 'rv-fusion-param-value rv-fusion-setting', value));
@@ -3473,12 +2901,12 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
                 const row = el('div', 'rv-fusion-param');
                 const value = el('dd');
                 value.append(el('span', 'rv-fusion-param-value', parameter.expression), el('span', 'rv-fusion-param-name', parameter.name));
-                row.append(el('dt', '', roleLabel(parameter.role)), value);
+                row.append(el('dt', '', parameter.label), value);
                 list.append(row);
             }
             body.append(list);
         } else {
-            body.append(el('p', 'rv-fusion-dialog-empty', step.sketch && kind === 'sketch'
+            body.append(el('p', 'rv-fusion-dialog-empty', step.sketch && step.kind === 'sketch'
                 ? 'This sketch has no dimensions.'
                 : 'This feature has no numeric parameters.'));
         }
@@ -3518,7 +2946,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
             load.classList.add('is-busy');
             relabel(load, 'Loading…');
             try {
-                const answer = await app.loadTimeline();
+                const answer = await design.loadTimeline();
                 if (destroyed) return;
                 const steps = Array.isArray(answer) ? answer : answer.steps;
                 design.timeline = steps;
@@ -3558,16 +2986,16 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         };
         const items = [];
         steps.forEach((step, k) => {
-            const kind = step.kind || kindOf(step.name);
-            const item = button(`rv-fusion-step is-${kind}`, ICONS[kind], `${step.name} (step ${k + 1} of ${steps.length})`);
+            const item = button(`rv-fusion-step is-${step.kind}`, ICONS[step.kind], `${step.name} (step ${k + 1} of ${steps.length})`);
             item.addEventListener('click', () => {
                 if (current === item) { hideFeature(); return; }
                 current?.classList.remove('is-current');
                 current = item;
                 item.classList.add('is-current');
                 item.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-                // A sketch lights itself up; a FreeCAD feature its profile.
-                const lit = viewer ? viewer.pick(step.sketch || step.kind === 'plane' ? step.name : step.profile || null) : false;
+                // A sketch lights itself up; other features the profile
+                // they name.
+                const lit = viewer ? viewer.pick(step.sketch ? step.name : step.profile || null) : false;
                 showFeature(step, lit);
             });
             track.append(item);

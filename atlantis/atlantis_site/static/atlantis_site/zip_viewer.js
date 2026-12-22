@@ -1,24 +1,16 @@
-import { decompress } from 'fzstd';
-import { listZip, unzipEntry } from './fusion_format.js';
-import { init as fusionViewer, download, FUSION, showText } from './fusion_viewer.js';
-import { init as startFreeCAD, mesher } from './freecad_viewer.js';
-import { readStepFile, readStlFile, read3mfFile, readObjFile, objLibraries, readMtl, readGcodeFile, readDxfFile, readPlyFile, meshDesign } from './model_format.js';
-import { init as startSolidWorks } from './solidworks_viewer.js';
-import { readPreviewImage } from './solidworks_format.js';
+import { progressText, uncFor } from './cad.js';
+import { init as start, FUSION, showText } from './fusion_viewer.js';
+import { FREECAD } from './freecad_viewer.js';
+import { SOLIDWORKS } from './solidworks_viewer.js';
 
 // The project files card on the review pages (root/_rv_zip.html), for a
-// project uploaded as a .zip: the archive's folders and files, read in the
-// browser, and a preview of any Fusion, FreeCAD, SolidWorks, STEP, IGES,
-// BREP, STL, 3MF, OBJ, PLY, glTF, DXF or G-code file in it, in the same viewer as the CAD cards; of
-// notes and code as text; and of photos as pictures. A SolidWorks drawing has no shapes of its own, so it shows the
-// picture SolidWorks saved with it.
+// project uploaded as a .zip: the archive's folders and files, and a preview
+// of any CAD file, mesh, drawing or toolpath unc reads, in the same viewer as
+// the CAD cards; of notes and code as text; and of photos as pictures. A
+// SolidWorks drawing has no shapes of its own, so it shows the picture
+// SolidWorks saved with it.
 
-// The Fusion viewer takes the whole description of the program, so the
-// zip's loader is added to Fusion's own (FreeCAD's init merges it itself).
-const startFusion = (host, extra) => fusionViewer(host, { ...FUSION, ...extra });
-
-// STEP and STL in the same viewer: neither has a history or sketches. A
-// STEP file is meshed by OpenCascade, in the worker the FreeCAD viewer uses.
+// Files with no history or sketches of their own, in the same viewer.
 const NO_HISTORY = {
     // Volume, area and size from the mesh (no material, so no mass).
     properties: true,
@@ -28,197 +20,39 @@ const NO_HISTORY = {
     history: () => 'no history',
     featureNote: () => 'Read-only, as saved in the file.',
 };
-// Neither format names the design, so the browser's top entry takes the
-// file's name.
-const named = (design, fileName) => ({ ...design, name: (fileName || '').replace(/(\.gcode)?\.[^.]+$/i, '') || null });
-// IGES and BREP files are exchange formats like STEP, so OpenCascade reads
-// them the same way.
-const startExchange = (format, label) => (host, extra) => {
-    const worker = mesher(host.dataset.occtBase);
-    const handle = fusionViewer(host, {
-        ...NO_HISTORY,
-        name: 'a CAD program',
-        noTimeline: `No history: ${label} file keeps only the shapes.`,
-        async read(buffer) {
-            try {
-                return named(await readStepFile(buffer, (bytes, kind) => worker.mesh(bytes, kind), format), extra.fileName);
-            } finally {
-                worker.stop();
-            }
-        },
-        ...extra,
-    });
-    return { destroy() { worker.stop(); handle?.destroy(); } };
-};
-const startStep = startExchange('step', 'a STEP');
-const startStl = (host, extra) => fusionViewer(host, {
-    ...NO_HISTORY,
-    name: 'a slicer or CAD program',
-    noTimeline: 'No history: an STL file is just a mesh.',
-    read: async (buffer) => named(readStlFile(buffer), extra.fileName),
-    ...extra,
-});
-// A 3MF is a zip of its own; its picture and slicer details come along.
-const start3mf = (host, extra) => fusionViewer(host, {
-    ...NO_HISTORY,
-    name: 'a slicer or CAD program',
-    noTimeline: 'No history: a 3MF file is just meshes to print.',
-    componentWord: 'plates',
-    read: async (buffer) => named(await read3mfFile(listZip(new Uint8Array(buffer)), (entry) => unzipEntry(entry, decompress)), extra.fileName),
-    ...extra,
-});
-// A glTF binary (.glb, from Blender, Onshape or a game engine), read by
-// three.js's own loader and flattened into triangles: metres, Y up.
-const GLTF_TRIANGLES = 1e7;
-async function readGlb(buffer) {
-    const [THREE, { GLTFLoader }] = await Promise.all([import('three'), import('three/addons/loaders/GLTFLoader.js')]);
-    const gltf = await new Promise((resolve, reject) => new GLTFLoader().parse(buffer, '', resolve,
-        (error) => reject(new Error(/version|magic|JSON|Unexpected/i.test(String(error?.message)) ? "it isn't a glTF file this preview can read" : 'it uses glTF data this preview can\'t read'))));
-    if (!gltf.scene) throw new Error('it has no faces');
-    gltf.scene.updateMatrixWorld(true);
-    const meshes = [];
-    let triangles = 0;
-    const point = new THREE.Vector3();
-    const colour = new THREE.Color();
-    gltf.scene.traverse((object) => {
-        // Triangles only: points and lines aren't a part's surface.
-        if (!object.isMesh || object.isPoints || object.isLine || !object.geometry?.attributes?.position) return;
-        const geometry = object.geometry;
-        const index = geometry.index;
-        const corners = index ? index.count : geometry.attributes.position.count;
-        const count = corners - (corners % 3);
-        // A mesh drawn several times (Blender's GPU instances) is each copy.
-        const copies = object.isInstancedMesh ? object.count : 1;
-        triangles += (count / 3) * copies;
-        if (triangles > GLTF_TRIANGLES) throw new Error('it is too large to preview here');
-        // Each corner as posed (bones, morph targets), then placed.
-        const local = new Float32Array(count * 3);
-        for (let k = 0; k < count; k++) {
-            object.getVertexPosition(index ? index.getX(k) : k, point);
-            local.set([point.x, point.y, point.z], k * 3);
-        }
-        const positions = new Float32Array(count * 3 * copies);
-        const place = new THREE.Matrix4();
-        for (let i = 0; i < copies; i++) {
-            if (object.isInstancedMesh) object.getMatrixAt(i, place).premultiply(object.matrixWorld);
-            else place.copy(object.matrixWorld);
-            for (let k = 0; k < count; k++) {
-                point.fromArray(local, k * 3).applyMatrix4(place);
-                const at = (i * count + k) * 3;
-                positions[at] = point.x * 100; positions[at + 1] = point.y * 100; positions[at + 2] = point.z * 100;
-            }
-        }
-        // The material's base colour, as the screen shows it, for every
-        // triangle (a mesh's groups can each have their own).
-        const materials = Array.isArray(object.material) ? object.material : [object.material];
-        const colours = new Float32Array(count * copies);
-        const shade = (material) => {
-            const c = material?.color ? colour.copy(material.color).convertLinearToSRGB() : colour.setRGB(0.63, 0.63, 0.63);
-            return [c.r, c.g, c.b];
-        };
-        const groups = geometry.groups?.length ? geometry.groups : [{ start: 0, count, materialIndex: 0 }];
-        for (const group of groups) {
-            const rgb = shade(materials[group.materialIndex] || materials[0]);
-            for (let i = 0; i < copies; i++) {
-                for (let t = Math.floor(group.start / 3); t < Math.min(count, group.start + group.count) / 3; t++) colours.set(rgb, (i * count / 3 + t) * 3);
-            }
-        }
-        // Colours painted on the corners (COLOR_0), averaged per triangle,
-        // over the material's own colour.
-        const painted = geometry.attributes.color;
-        if (painted) {
-            for (let t = 0; t < count / 3; t++) {
-                colour.setRGB(0, 0, 0);
-                let r = 0; let g = 0; let b = 0;
-                for (let c = 0; c < 3; c++) {
-                    const v = index ? index.getX(t * 3 + c) : t * 3 + c;
-                    r += painted.getX(v) / 3; g += painted.getY(v) / 3; b += painted.getZ(v) / 3;
-                }
-                colour.setRGB(r, g, b).convertLinearToSRGB();
-                for (let i = 0; i < copies; i++) colours.set([colour.r, colour.g, colour.b], (i * count / 3 + t) * 3);
-            }
-        }
-        meshes.push({ name: object.name, positions, colours });
-    });
-    return meshDesign(meshes, 'y');
-}
-const startGlb = (host, extra) => fusionViewer(host, {
-    ...NO_HISTORY,
-    name: 'a 3D program',
-    noTimeline: 'No history: a glTF file is just meshes.',
-    read: async (buffer) => named(await readGlb(buffer), extra.fileName),
-    ...extra,
-});
-const startPly = (host, extra) => fusionViewer(host, {
-    ...NO_HISTORY,
-    name: 'a scanner or CAD program',
-    noTimeline: 'No history: a PLY file is just a mesh.',
-    read: async (buffer) => named(readPlyFile(buffer), extra.fileName),
-    ...extra,
-});
-// A DXF drawing (laser cutting, CNC): each layer's outlines, from above.
-const startDxf = (host, extra) => fusionViewer(host, {
-    ...NO_HISTORY,
-    name: 'a CAD program',
-    noSketches: true,
-    noTimeline: 'No history: a DXF file is a flat drawing.',
-    read: async (buffer) => named(readDxfFile(buffer), extra.fileName),
-    ...extra,
-});
-// Sliced G-code: the path the nozzle prints, drawn as lines.
-const startGcode = (host, extra) => fusionViewer(host, {
-    ...NO_HISTORY,
-    name: 'a slicer',
-    noSketches: true,
-    noTimeline: 'No history: G-code is the printer\'s instructions.',
-    read: async (buffer) => named(readGcodeFile(buffer), extra.fileName),
-    ...extra,
-});
-const startObj = (host, extra) => fusionViewer(host, {
-    ...NO_HISTORY,
-    name: 'a CAD program',
-    noTimeline: 'No history: an OBJ file is just a mesh.',
-    // Colours come from the material library beside it, when it's there.
-    async read(buffer) {
-        const materials = new Map();
-        for (const library of objLibraries(buffer)) {
-            try {
-                const bytes = await extra.sibling?.(library);
-                if (bytes) for (const [name, rgb] of readMtl(bytes)) materials.set(name, rgb);
-            } catch { /* colours are a nicety */ }
-        }
-        return named(readObjFile(buffer, materials), extra.fileName);
-    },
-    ...extra,
-});
+const exchange = (file) => ({ ...NO_HISTORY, name: 'a CAD program', noTimeline: `No history: ${file} file keeps only the shapes.` });
+const mesh = (name, noTimeline, more = {}) => ({ ...NO_HISTORY, name, noTimeline, ...more });
 const MESH_LABELS = { pane: 'Browser', up: 'Which axis points up (Z unless you switch it)', history: 'History' };
 
 // Text is shown as it is, up to this much; past it, the start of it.
 const TEXT_LIMIT = 512 * 1024;
 
-// What can be previewed, by extension, and how.
+const FUSION_LABELS = { pane: 'Browser', up: "Which axis points up (read from the design, Z up if it doesn't say)", history: 'Timeline' };
+const SOLIDWORKS_LABELS = { pane: 'Model', up: 'Which axis points up (Z up to start; SolidWorks itself shows designs Y up)', history: 'Features' };
+
+// How each kind of file is previewed, by extension: `app` is what the viewer
+// says about it, and its label is unc's. The others are shown as text or as a
+// picture.
 const VIEWERS = {
-    '.f3d': { label: 'Fusion', pane: 'Browser', up: "Which axis points up (read from the design, Z up if it doesn't say)", history: 'Timeline', start: startFusion },
-    '.f3z': { label: 'Fusion', pane: 'Browser', up: "Which axis points up (read from the design, Z up if it doesn't say)", history: 'Timeline', start: startFusion },
-    '.fcstd': { label: 'FreeCAD', pane: 'Model', up: 'Which axis points up (FreeCAD designs are Z up)', history: 'Features', start: startFreeCAD },
-    '.step': { label: 'STEP', ...MESH_LABELS, start: startStep },
-    '.stp': { label: 'STEP', ...MESH_LABELS, start: startStep },
-    '.igs': { label: 'IGES', ...MESH_LABELS, start: startExchange('iges', 'an IGES') },
-    '.iges': { label: 'IGES', ...MESH_LABELS, start: startExchange('iges', 'an IGES') },
-    '.brep': { label: 'BREP', ...MESH_LABELS, start: startExchange('brep', 'a BREP') },
-    '.brp': { label: 'BREP', ...MESH_LABELS, start: startExchange('brep', 'a BREP') },
-    '.stl': { label: 'STL', ...MESH_LABELS, start: startStl },
-    '.3mf': { label: '3MF', ...MESH_LABELS, start: start3mf },
-    '.obj': { label: 'OBJ', ...MESH_LABELS, start: startObj },
-    '.ply': { label: 'PLY', ...MESH_LABELS, start: startPly },
-    '.glb': { label: 'glTF', ...MESH_LABELS, up: 'Which axis points up (Y, as glTF files are made)', start: startGlb },
-    // A laser-cut DXF or a print's G-code sits beside the model it came
-    // from, so neither counts against showing that model straight away.
-    '.dxf': { label: 'DXF', ...MESH_LABELS, start: startDxf, secondary: true },
-    '.gcode': { label: 'G-code', ...MESH_LABELS, start: startGcode, secondary: true },
-    '.sldprt': { label: 'SolidWorks', pane: 'Model', up: 'Which axis points up (Z up to start; SolidWorks itself shows designs Y up)', history: 'Features', start: startSolidWorks },
-    '.sldasm': { label: 'SolidWorks', pane: 'Model', up: 'Which axis points up (Z up to start; SolidWorks itself shows designs Y up)', history: 'Features', start: startSolidWorks },
-    '.slddrw': { label: 'SolidWorks', image: 'drawing' },
+    '.f3d': { ...FUSION_LABELS, app: FUSION },
+    '.f3z': { ...FUSION_LABELS, app: FUSION },
+    '.fcstd': { pane: 'Model', up: 'Which axis points up (FreeCAD designs are Z up)', history: 'Features', app: FREECAD },
+    '.sldprt': { ...SOLIDWORKS_LABELS, app: SOLIDWORKS },
+    '.sldasm': { ...SOLIDWORKS_LABELS, app: SOLIDWORKS },
+    '.slddrw': { image: 'drawing' },
+    '.step': { ...MESH_LABELS, app: exchange('a STEP') },
+    '.stp': { ...MESH_LABELS, app: exchange('a STEP') },
+    '.igs': { ...MESH_LABELS, app: exchange('an IGES') },
+    '.iges': { ...MESH_LABELS, app: exchange('an IGES') },
+    '.brep': { ...MESH_LABELS, app: exchange('a BREP') },
+    '.brp': { ...MESH_LABELS, app: exchange('a BREP') },
+    '.stl': { ...MESH_LABELS, app: mesh('a slicer or CAD program', 'No history: an STL file is just a mesh.') },
+    '.3mf': { ...MESH_LABELS, app: mesh('a slicer or CAD program', 'No history: a 3MF file is just meshes to print.', { componentWord: 'plates' }) },
+    '.obj': { ...MESH_LABELS, app: mesh('a CAD program', 'No history: an OBJ file is just a mesh.') },
+    '.ply': { ...MESH_LABELS, app: mesh('a scanner or CAD program', 'No history: a PLY file is just a mesh.') },
+    '.glb': { ...MESH_LABELS, up: 'Which axis points up (Y, as glTF files are made)', app: mesh('a 3D program', 'No history: a glTF file is just meshes.') },
+    '.dxf': { ...MESH_LABELS, app: mesh('a CAD program', 'No history: a DXF file is a flat drawing.', { noSketches: true }) },
+    '.gcode': { ...MESH_LABELS, app: mesh('a slicer', 'No history: G-code is the printer\'s instructions.', { noSketches: true }) },
     '.txt': { label: 'Text', text: true },
     // A project's notes and its code-made CAD (OpenSCAD, CadQuery) as text.
     '.md': { label: 'Text', text: true },
@@ -239,9 +73,6 @@ const VIEWERS = {
 // Above this the archive waits for a click: the whole file has to come down
 // to read even its list of contents.
 const ASK_ABOVE = 100 * 1048576;
-// What zipping on a Mac or Windows adds that nobody uploaded on purpose.
-// (macOS's ._name files are its own notes on a file, not the file.)
-const CLUTTER = /(^|\/)(__MACOSX\/|\.DS_Store$|\._[^/]*$|Thumbs\.db$|desktop\.ini$)/i;
 
 const extension = (name) => (name.match(/\.[^./]+$/)?.[0] || '').toLowerCase();
 
@@ -267,32 +98,10 @@ const DESIGN = SVG('<path d="M3.5 1.5h6l3 3v10h-9z" fill="#e3effb" stroke="#2f7f
 // Folders first, then files, each by name with numbers in order.
 const byName = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
 
-// A project zipped twice (or with its source zipped inside) is shown as
-// one tree: an archive inside is opened like a folder, one level deep, when
-// they aren't too big, together, to unpack in the page.
-const INNER_LIMIT = 256 * 1048576;
-async function withInnerArchives(entries) {
-    const out = new Map();
-    let budget = INNER_LIMIT;
-    for (const [path, entry] of entries) {
-        if (extension(path) !== '.zip' || entry.encrypted || entry.size > budget || CLUTTER.test(path)) {
-            out.set(path, entry);
-            continue;
-        }
-        budget -= entry.size;
-        try {
-            const inner = listZip(await unzipEntry(entry, decompress));
-            for (const [name, item] of inner) out.set(`${path}/${name}`, item);
-        } catch {
-            out.set(path, entry);
-        }
-    }
-    return out;
-}
-
 function tree(entries) {
     const root = { folders: new Map(), files: [] };
-    for (const [path, entry] of entries) {
+    for (const entry of entries) {
+        const { path } = entry;
         const parts = path.split('/').filter(Boolean);
         let folder = root;
         for (const part of parts.slice(0, -1)) {
@@ -316,7 +125,6 @@ export function init(card) {
 
     let current = null;
     let picked = null;
-    let entries = null;
 
     function show(file, row) {
         picked?.classList.remove('is-selected');
@@ -346,27 +154,7 @@ export function init(card) {
         host.querySelector('[data-fusion-timeline]').setAttribute('aria-label', kind.history);
         preview.replaceChildren(host);
         preview.hidden = false;
-        current = kind.start(host, {
-            fileName: file.name,
-            // Another file in the archive by name, wherever it is, for an
-            // assembly's parts. Matched without case, as Windows does.
-            async sibling(name) {
-                const wanted = name.toLowerCase();
-                // The one in this file's own folder first, then any.
-                const folder = file.path.slice(0, file.path.lastIndexOf('/') + 1).toLowerCase();
-                const named = entries.filter(([path, entry]) => !entry.encrypted && path.split('/').pop().toLowerCase() === wanted);
-                const found = named.find(([path]) => path.toLowerCase() === folder + wanted) || named[0];
-                if (!found) return null;
-                const bytes = await unzipEntry(found[1], decompress);
-                return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer;
-            },
-            async load(update) {
-                update('Unpacking…');
-                const bytes = await unzipEntry(file.entry, decompress);
-                // The readers take a buffer of their own.
-                return bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer;
-            },
-        });
+        current = start(host, { ...kind.app, open: (options) => file.entry.open(options) });
     }
 
     // A button that saves the file being previewed, unpacked from the
@@ -382,7 +170,7 @@ export function init(card) {
             save.disabled = true;
             save.title = `Download ${file.name}`;
             try {
-                const bytes = await unzipEntry(file.entry, decompress);
+                const bytes = await file.entry.bytes();
                 // Saved as plain bytes, so a browser never opens it as a page.
                 const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
                 const link = Object.assign(document.createElement('a'), { href: url, download: file.name });
@@ -410,7 +198,7 @@ export function init(card) {
         host.append(head, body);
         preview.replaceChildren(host);
         preview.hidden = false;
-        unzipEntry(file.entry, decompress).then((bytes) => {
+        file.entry.bytes().then((bytes) => {
             if (preview.firstChild !== host) return;
             const cut = bytes.length > TEXT_LIMIT;
             body.textContent = new TextDecoder().decode(cut ? bytes.subarray(0, TEXT_LIMIT) : bytes);
@@ -436,8 +224,7 @@ export function init(card) {
         preview.hidden = false;
         let url = null;
         current = { destroy() { if (url) URL.revokeObjectURL(url); } };
-        unzipEntry(file.entry, decompress)
-            .then((bytes) => (kind.mime ? new Blob([bytes], { type: kind.mime }) : readPreviewImage(bytes.slice().buffer)))
+        (kind.mime ? file.entry.bytes().then((bytes) => new Blob([bytes], { type: kind.mime })) : file.entry.open().then((drawing) => drawing.picture))
             .then(async (png) => {
                 if (preview.firstChild !== host) return;
                 if (!png) throw new Error('it has no saved picture');
@@ -493,7 +280,7 @@ export function init(card) {
             if (kind && !file.entry.encrypted) {
                 row.type = 'button';
                 row.title = `Preview ${file.name}`;
-                row.append(el('span', 'rv-zip-tag', kind.label));
+                row.append(el('span', 'rv-zip-tag', kind.label || file.entry.format.label));
                 row.dataset.path = file.path;
                 row.addEventListener('click', () => show(file, row));
                 file.row = row;
@@ -506,13 +293,10 @@ export function init(card) {
         }
     }
 
-    async function open(buffer) {
-        status('Reading the archive…');
-        const all = await withInnerArchives(listZip(new Uint8Array(buffer)));
-        entries = [...all].filter(([path]) => !CLUTTER.test(path));
+    function open({ entries, suggested }) {
         const files = entries.length;
-        const designs = entries.filter(([path, entry]) => VIEWERS[extension(path)] && !entry.encrypted);
-        const total = entries.reduce((sum, [, entry]) => sum + entry.size, 0);
+        const designs = entries.filter((entry) => VIEWERS[extension(entry.path)] && !entry.encrypted);
+        const total = entries.reduce((sum, entry) => sum + entry.size, 0);
         summary.textContent = [
             `${files} file${files === 1 ? '' : 's'}`,
             size(total),
@@ -523,41 +307,18 @@ export function init(card) {
         render(root, list, 0);
         status(files ? '' : 'The archive is empty.');
         if (!designs.length && files) status('Nothing in here this preview can show.');
-        // A SolidWorks assembly is the whole design, so it is shown straight
-        // away. With several, the one in the fewest folders, and of those
-        // the biggest, since it carries the meshes of everything under it.
-        // Otherwise one model is what the reviewer came for, so it is shown;
-        // a text file or a drawing beside it doesn't change that. Nor does an
-        // export beside the design it came from: one Fusion, FreeCAD or
-        // SolidWorks file is shown over STEP, IGES and BREP exports, and one
-        // of those over STL, 3MF and OBJ meshes.
-        const models = designs.filter(([path]) => !VIEWERS[extension(path)].text && !VIEWERS[extension(path)].image && !VIEWERS[extension(path)].secondary);
-        const depth = (path) => path.split('/').length;
-        const assemblies = models.filter(([path]) => extension(path) === '.sldasm')
-            .sort(([a, x], [b, y]) => depth(a) - depth(b) || y.size - x.size);
-        // A DXF or G-code alone in the archive is what there is to show.
-        const others = designs.filter(([path]) => VIEWERS[extension(path)].secondary);
-        const tierOf = (path) => (['.f3d', '.f3z', '.fcstd', '.sldprt'].includes(extension(path)) ? 0
-            : ['.step', '.stp', '.igs', '.iges', '.brep', '.brp'].includes(extension(path)) ? 1 : 2);
-        let single = null;
-        for (const tier of [0, 1, 2]) {
-            const these = models.filter(([path]) => tierOf(path) === tier);
-            if (these.length) { single = these.length === 1 ? these[0] : null; break; }
-        }
-        const pick = assemblies[0] || single || (!models.length && others.length === 1 ? others[0] : null);
-        if (pick) {
-            const [path] = pick;
-            [...list.querySelectorAll('button.rv-zip-file')].find((b) => b.dataset.path === path)?.click();
-        }
+        // The assembly, or the one model, that the archive is for is shown
+        // straight away.
+        if (suggested) [...list.querySelectorAll('button.rv-zip-file')].find((b) => b.dataset.path === suggested.path)?.click();
     }
 
+    const unc = uncFor(card);
     const url = card.dataset.zipUrl;
     status('Checking the archive…');
-    fetch(url, { method: 'HEAD', credentials: 'same-origin' })
-        .then((response) => Number(response.headers.get('Content-Length')) || 0)
-        .catch(() => 0)
+    unc.sizeOf(url)
         .then((bytes) => {
-            const fetchIt = () => download(url, status).then(open);
+            const onProgress = (event) => status(event.stage === 'reading' ? 'Reading the archive…' : progressText(event));
+            const fetchIt = () => unc.open(url, { format: 'zip', onProgress }).then(open);
             if (bytes <= ASK_ABOVE) return fetchIt();
             status('');
             summary.textContent = `${size(bytes)} archive, loads on request`;

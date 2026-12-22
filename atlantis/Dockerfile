@@ -1,3 +1,13 @@
+# unc reads the CAD files shown on the review pages. It is JavaScript and
+# WebAssembly that Django serves as static files, so Node only installs it.
+FROM node:22-slim AS js
+WORKDIR /js
+COPY package.json .npmrc ./
+# Every build takes the newest unc. This file changes when a version comes out,
+# which stops Docker reusing the install it kept from the last build.
+ADD https://registry.npmjs.org/@arcaege/unc/latest /tmp/unc-latest.json
+RUN npm install --no-audit --no-fund
+
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1
@@ -25,6 +35,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
+COPY --from=js /js/node_modules ./node_modules
 
 EXPOSE 8000
 

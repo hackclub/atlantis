@@ -1,0 +1,8 @@
+{
+  "name": "atlantis",
+  "private": true,
+  "description": "JavaScript packages the site serves as static files",
+  "dependencies": {
+    "@arcaege/unc": "latest"
+  }
+}

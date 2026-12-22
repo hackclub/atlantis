@@ -367,3 +367,8 @@ JAZZMIN_UI_TWEAKS = {
 
 STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / "staticfiles"
+# unc, the package that reads CAD files for the review pages' previews, as
+# static files under unc/. The Docker build installs its newest version; outside
+# Docker, run `npm install` beside manage.py, and `npm update`
+# for a newer one.
+STATICFILES_DIRS = [("unc", BASE_DIR / "node_modules" / "@arcaege" / "unc" / "src")]
