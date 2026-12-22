@@ -11,7 +11,7 @@
 //! are the same to the last bit.
 
 use crate::brep::{self, Face};
-use crate::mesh;
+use crate::mesh::{self, Shape, Surface};
 use crate::{hypot, jmax, jmin, V3};
 use std::f64::consts::PI;
 
@@ -321,7 +321,11 @@ impl SplineCurve {
 
 /// splinePoints: the run from `start` to `end` (passing `mid`).
 fn spline_points(spline: &SplineCurve, start: V3, end: V3, mid: Option<V3>) -> Vec<V3> {
-    let samples = 400;
+    // One that winds is cut finely enough to follow each turn, and sampled
+    // finely enough to tell them apart.
+    let least = jmin(256.0, jmax(8.0, (spline.points.len() * 4) as f64));
+    let pieces = crate::pieces_for(crate::turning(spline.points.iter().map(|p| p.0)), least);
+    let samples = jmax(400.0, if pieces > least { pieces * 4.0 } else { 0.0 }) as usize;
     let ts: Vec<f64> = (0..=samples).map(|k| spline.lo + ((spline.hi - spline.lo) * k as f64) / samples as f64).collect();
     let nearest = |p: V3| -> f64 {
         let mut best = 0usize;
@@ -361,7 +365,6 @@ fn spline_points(spline: &SplineCurve, start: V3, end: V3, mid: Option<V3>) -> V
     }
     let span = spline.hi - spline.lo;
     let wrap = |t: f64| if t < spline.lo { t + span } else if t > spline.hi { t - span } else { t };
-    let pieces = jmin(256.0, jmax(8.0, (spline.points.len() * 4) as f64));
     let mut out = vec![start];
     let mut k = 1.0;
     while k < pieces {
@@ -514,6 +517,65 @@ fn free_form(spline: &FreeForm, handles: &mut Vec<usize>) -> Option<Face> {
     Some(spline_face(&spline_numbers(spline.du, spline.dv, &u_knots, &v_knots, &points), handles))
 }
 
+/// The pole for a sphere's face: out through its largest loop, so that the
+/// loop goes round it whichever way the face is tilted. A loop that
+/// encloses nothing (the seam of a tennis ball) has no middle to go through.
+fn sphere_pole(loops: &[Vec<V3>], radius: f64) -> V3 {
+    let mut best = [0.0; 3];
+    for ring in loops {
+        let mut sum = [0.0; 3];
+        for (i, &a) in ring.iter().enumerate() {
+            sum = add3(sum, cross3(sub3(a, ring[0]), sub3(ring[(i + 1) % ring.len()], ring[0])));
+        }
+        if length3(sum) > length3(best) {
+            best = sum;
+        }
+    }
+    if length3(best) > radius * radius * 1e-6 {
+        unit3(best)
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+/// How far a face's triangles are from the area and box Onshape gives it,
+/// as a share of each.
+fn mismatch(piece: &mesh::Piece, area: f64, box_: Option<[f64; 6]>) -> f64 {
+    let p = &piece.positions;
+    let mut covered = 0.0;
+    let mut reach = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for t in p.chunks_exact(9) {
+        let at = |k: usize| [t[k], t[k + 1], t[k + 2]];
+        covered += length3(cross3(sub3(at(3), at(0)), sub3(at(6), at(0)))) / 2.0;
+        for k in 0..9 {
+            reach[k % 3] = jmin(reach[k % 3], t[k]);
+            reach[3 + k % 3] = jmax(reach[3 + k % 3], t[k]);
+        }
+    }
+    let area = area * CM * CM;
+    let mut off = if area > 0.0 { (covered - area).abs() / area } else { 0.0 };
+    if let Some(b) = box_ {
+        let size = distance3([b[0], b[1], b[2]], [b[3], b[4], b[5]]) * CM;
+        off += (0..6).map(|k| (reach[k] - b[k] * CM).abs()).fold(0.0, f64::max) / size;
+    }
+    off
+}
+
+/// The other surfaces a face with these edges could be on.
+fn other_sides(surface: &Surface, loops: &[Vec<V3>]) -> Vec<Surface> {
+    let with = |shape: Shape, outside: f64| Surface { shape, periodic: surface.periodic, step: surface.step, outside };
+    match surface.shape {
+        Shape::Sphere { .. } | Shape::Torus { .. } => vec![with(surface.shape.clone(), 1.0), with(surface.shape.clone(), -1.0)],
+        Shape::Cone { centre, axis, a, b, radius, slope } if slope != 0.0 && loops.len() == 1 => {
+            // As wide where its edge is, but widening the other way.
+            let ring = &loops[0];
+            let height = ring.iter().map(|&p| dot3(sub3(p, centre), axis)).sum::<f64>() / ring.len() as f64;
+            vec![with(Shape::Cone { centre, axis, a, b, radius: radius + 2.0 * slope * height, slope: -slope }, surface.outside)]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// surfaceOf: a face's surface, in centimetres; None when Onshape doesn't
 /// say what it is.
 fn surface_of(description: Option<&SurfaceDesc>, loops: &[Vec<V3>], box_: Option<[f64; 6]>, spline: Option<&FreeForm>, handles: &mut Vec<usize>) -> Result<Option<Face>, brep::Thrown> {
@@ -543,11 +605,14 @@ fn surface_of(description: Option<&SurfaceDesc>, loops: &[Vec<V3>], box_: Option
             _ => None,
         },
         SurfaceDesc::Sphere { origin, radius } => match cm(*origin) {
-            Some(o) => Some(brep::sphere_surface(Some(o), radius * CM, Some([1.0, 0.0, 0.0]), Some([0.0, 0.0, 1.0]))?),
+            Some(o) => {
+                let pole = sphere_pole(loops, radius * CM);
+                Some(brep::sphere_surface(Some(o), radius * CM, Some(across(pole)), Some(pole))?)
+            }
             None => None,
         },
         SurfaceDesc::Torus { origin, axis, major_radius, minor_radius } => match (cm(*origin), axis) {
-            (Some(o), Some(a)) => Some(brep::torus_surface(Some(o), Some(*a), Some(across(unit3(*a))), major_radius * CM, minor_radius * CM, None)?),
+            (Some(o), Some(a)) => Some(brep::torus_surface(Some(o), Some(*a), Some(across(unit3(*a))), major_radius * CM, minor_radius * CM, brep::lemon_pole(*major_radius, *minor_radius))?),
             _ => None,
         },
         SurfaceDesc::Sweep { profile, direction } => {
@@ -756,6 +821,21 @@ pub fn mesh_part(faces: &[PartFace], edges: &[Edge], finished: Option<&Finished>
                 approximate += 1;
             }
             piece = mesh::mesh_face(surface.as_ref().map(|f| &f.surface), &loops).unwrap_or(None);
+            // Onshape doesn't say which side of its surface a face is on, or
+            // which way a cone widens. Where the edges leave that open the
+            // face's area and box don't.
+            if let (Some(s), true, Some(first)) = (surface.as_mut(), face.outside.is_nan(), &piece) {
+                let mut off = mismatch(first, face.area, face.box_);
+                let others = if off > 0.02 { other_sides(&s.surface, &loops) } else { Vec::new() };
+                for other in others {
+                    if let Ok(Some(next)) = mesh::mesh_face(Some(&other), &loops) {
+                        let next_off = mismatch(&next, face.area, face.box_);
+                        if next_off < off {
+                            (piece, off) = (Some(next), next_off);
+                        }
+                    }
+                }
+            }
         }
         let Some(piece) = piece else { continue };
         if piece.positions.is_empty() {

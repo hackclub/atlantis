@@ -119,13 +119,13 @@ fn failed() -> bool {
 
 // ---------- surfaces ----------
 
+#[derive(Clone)]
 pub enum Shape {
     Plane { origin: V3, n: V3, u: V3, v: V3 },
     Cone { centre: V3, axis: V3, a: V3, b: V3, radius: f64, slope: f64 },
     Sphere { centre: V3, radius: f64, a: V3, b: V3, pole: V3 },
-    /// `lemon`: the pole a lemon or apple torus has, and whether the face's
-    /// outside is the surface's inside.
-    Torus { centre: V3, n: V3, a: V3, b: V3, major: f64, minor: f64, lemon: Option<(f64, bool)> },
+    /// `lemon`: the pole a lemon or apple torus has.
+    Torus { centre: V3, n: V3, a: V3, b: V3, major: f64, minor: f64, lemon: Option<f64> },
     /// A B-spline kept in lib.rs, and the poles of its sides, each whether
     /// there is one and where: poleAt(0, low), poleAt(0, high),
     /// poleAt(1, low), poleAt(1, high).
@@ -276,9 +276,9 @@ impl Surface {
             Shape::Spline { handle, .. } => {
                 let s = crate::spline(*handle);
                 let (a, b) = (s.from_u(uv[0]), s.from_v(uv[1]));
-                s.eval(a, b)
+                s.place(a, b)
             }
-            Shape::Grid { handle, .. } => crate::grid(*handle).point(uv[0], uv[1]),
+            Shape::Grid { handle, .. } => crate::grid(*handle).place(uv[0], uv[1]),
             Shape::Helix { helix, out, along, .. } => helix.point(uv[0], uv[1] * out, uv[1] * along),
         }
     }
@@ -316,13 +316,18 @@ impl Surface {
 
     /// Whether a point lies on the surface, to within `reach`.
     pub fn holds(&self, p: V3, reach: f64) -> bool {
-        length3(sub3(self.from_uv(self.to_uv(p)), p)) <= reach
+        self.miss(p) <= reach
+    }
+
+    /// How far a point is from the surface.
+    pub fn miss(&self, p: V3) -> f64 {
+        length3(sub3(self.from_uv(self.to_uv(p)), p))
     }
 
     /// How many cells a face may be cut into along a parameter. An angle can
     /// run for many turns (round a thread), each needing its full share.
     fn most_cells(&self, axis: usize) -> f64 {
-        let turning = self.periodic[axis] || (axis == 0 && matches!(self.shape, Shape::Helix { .. }));
+        let turning = self.periodic[axis] || matches!(self.shape, Shape::Spline { .. } | Shape::Grid { .. }) || (axis == 0 && matches!(self.shape, Shape::Helix { .. }));
         if turning {
             20000.0
         } else {
@@ -343,22 +348,41 @@ impl Surface {
         }
     }
 
-    /// surface.poleAt(axis, high, near), for surfaces that have one.
+    /// The pole a face inside one loop round `axis` runs to, along the other
+    /// parameter: the one on the loop's left, or the only one there is. The
+    /// left is as seen from outside the face, which for one that faces
+    /// against its surface's normal is from the surface's inside.
     fn pole_at(&self, axis: usize, high: bool, near: f64) -> Option<f64> {
+        let high = high != (self.outside < 0.0);
         match &self.shape {
+            Shape::Sphere { .. } => Some(if high { PI / 2.0 } else { -PI / 2.0 }),
+            // A cone's tip: a drilled hole's end, or a point.
+            Shape::Cone { radius, slope, .. } => {
+                let tip = -radius / slope;
+                (tip.is_finite() && tip != near).then_some(tip)
+            }
             Shape::Spline { poles, .. } => {
-                let k = (axis * 2 + if high { 1 } else { 0 }) * 2;
-                if poles[k] != 0.0 {
-                    Some(poles[k + 1])
+                let at = |high: bool| {
+                    let k = (axis * 2 + if high { 1 } else { 0 }) * 2;
+                    (poles[k] != 0.0).then(|| poles[k + 1])
+                };
+                at(high).or_else(|| at(!high))
+            }
+            Shape::Grid { handle, .. } => {
+                if axis != 1 {
+                    return None;
+                }
+                let [low_end, high_end] = crate::grid(*handle).tips();
+                if high {
+                    high_end.or(low_end)
                 } else {
-                    None
+                    low_end.or(high_end)
                 }
             }
-            Shape::Torus { lemon: Some((pole, inward)), .. } => {
+            Shape::Torus { lemon: Some(pole), .. } => {
                 if axis != 0 {
                     return None;
                 }
-                let high = if *inward { !high } else { high };
                 let mut best: Option<f64> = None;
                 for p in [*pole, -*pole] {
                     for k in -2..=2 {
@@ -376,10 +400,6 @@ impl Surface {
             }
             _ => None,
         }
-    }
-
-    fn has_pole_at(&self) -> bool {
-        matches!(self.shape, Shape::Spline { .. } | Shape::Torus { lemon: Some(_), .. })
     }
 }
 
@@ -547,8 +567,58 @@ fn emit(triangles: &[[(V3, V3); 3]]) -> Piece {
 
 // ---------- on the surface ----------
 
+/// A loop with points added where a piece of it, straight or nearly so, is
+/// anything but in the surface's parameters: a square's side across a dome
+/// is a few points, and joined in angles they would bulge out to an arc.
+fn followed(surface: &Surface, ring: &[V3]) -> Vec<V3> {
+    if surface.is_plane() || ring.len() < 2 {
+        return ring.to_vec();
+    }
+    let mut out = Vec::with_capacity(ring.len());
+    let uv: Vec<V2> = ring.iter().map(|&p| surface.to_uv(p)).collect();
+    for k in 0..ring.len() {
+        let next = (k + 1) % ring.len();
+        out.push(ring[k]);
+        follow(surface, (ring[k], uv[k]), (ring[next], uv[next]), 7, &mut out);
+    }
+    out
+}
+
+fn follow(surface: &Surface, a: (V3, V2), b: (V3, V2), deeper: u32, out: &mut Vec<V3>) {
+    let long = length3(sub3(b.0, a.0));
+    // Joined in the parameters, the short way round.
+    let step = [0, 1].map(|axis| {
+        let step = b.1[axis] - a.1[axis];
+        if surface.periodic[axis] {
+            step - round(step / TWO_PI) * TWO_PI
+        } else {
+            step
+        }
+    });
+    let across = sub3(b.0, a.0);
+    let mut off = 0.0;
+    for part in [0.25, 0.5, 0.75] {
+        let there = surface.from_uv([a.1[0] + step[0] * part, a.1[1] + step[1] * part]);
+        off = jmax(off, length3(sub3(there, add3(a.0, scale3(across, part)))));
+    }
+    let middle = scale3(add3(a.0, b.0), 0.5);
+    // An arc drawn every 7.5 degrees is 1.6% of each piece off it.
+    if deeper == 0 || !(off > 0.002 && off > long * 0.02) {
+        return;
+    }
+    let there = (middle, surface.to_uv(middle));
+    // Not where the surface is nowhere near: more points wouldn't help.
+    if !(length3(sub3(surface.from_uv(there.1), middle)) < off / 2.0) {
+        return;
+    }
+    follow(surface, a, there, deeper - 1, out);
+    out.push(middle);
+    follow(surface, there, b, deeper - 1, out);
+}
+
 /// onSurface: None where it can't (and the boundary is used instead).
 pub fn on_surface(surface: &Surface, loops: &[Vec<V3>]) -> Option<Piece> {
+    let loops: &[Vec<V3>] = &loops.iter().map(|ring| followed(surface, ring)).collect::<Vec<_>>();
     let mut facing = 1.0;
     let unwrapped: Vec<Unwrapped> = loops.iter().map(|ring| unwrap(surface, ring)).collect();
     if failed() {
@@ -645,14 +715,7 @@ pub fn on_surface(surface: &Surface, loops: &[Vec<V3>]) -> Option<Piece> {
         } else {
             let (chain, direction) = &chains[0];
             let high = direction * handed > 0.0;
-            let pole = if matches!(surface.shape, Shape::Sphere { .. }) {
-                Some(if high { PI / 2.0 } else { -PI / 2.0 })
-            } else if surface.has_pole_at() {
-                surface.pole_at(axis, high, chain[0][other])
-            } else {
-                None
-            };
-            let pole = pole?;
+            let pole = surface.pole_at(axis, high, chain[0][other])?;
             if (pole > chain[0][other]) != high {
                 facing = -1.0;
             }
@@ -779,13 +842,25 @@ pub fn on_surface(surface: &Surface, loops: &[Vec<V3>]) -> Option<Piece> {
             [lo, hi]
         })
         .collect();
+    // A face that is long both ways (a coil with a fine section) keeps to a
+    // number of cells a page can draw.
+    let cells = |axis: usize| -> f64 {
+        let [lo, hi] = bounds[axis];
+        if steps[axis].is_finite() {
+            jmin(surface.most_cells(axis), jmax(1.0, ((hi - lo) / steps[axis]).ceil()))
+        } else {
+            1.0
+        }
+    };
+    const MOST: f64 = 150000.0;
+    let coarser = jmax(1.0, (cells(0) * cells(1) / MOST).sqrt());
     let cuts: Vec<Vec<f64>> = (0..2)
         .map(|axis| {
             let [lo, hi] = bounds[axis];
             if !steps[axis].is_finite() {
                 return vec![lo, hi];
             }
-            let count = jmin(surface.most_cells(axis), jmax(1.0, ((hi - lo) / steps[axis]).ceil()));
+            let count = (cells(axis) / coarser).ceil();
             // Array.from({ length: NaN }) is empty.
             if count.is_nan() {
                 return Vec::new();

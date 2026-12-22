@@ -38,8 +38,6 @@ const ONSHAPE = {
     bodiesLabel: 'Parts',
     bodyWords: ['part', 'parts'],
     componentWord: 'instances',
-    // The feature list names the sketches, but their curves aren't fetched.
-    noSketches: true,
     hiddenNote: (label) => `${label} is hidden in the document.`,
     noTimeline: 'No features in this tab.',
     history: (count) => (count ? `${count} feature${count === 1 ? '' : 's'}` : 'no features'),
@@ -344,6 +342,22 @@ export function init(card) {
         }
         preview.replaceChildren(host);
         preview.hidden = false;
+        // The sketches' curves come with the feature list, so the timeline
+        // lights each sketch up as Fusion's does.
+        const history = async () => {
+            const answer = await getJson(tab.featuresUrl);
+            return {
+                steps: stepsOf(answer.features),
+                sketches: (answer.sketches || []).map((sketch) => ({
+                    name: sketch.name,
+                    lines: new Float32Array(sketch.lines),
+                    lineStarts: new Uint32Array(sketch.starts),
+                })),
+                sketchesFailed: Boolean(answer.sketchesFailed),
+                // Its own construction planes, metres to centimetres.
+                planes: (answer.planes || []).map((plane) => ({ ...plane, origin: plane.origin.map((v) => v * 100) })),
+            };
+        };
         current = fusionViewer(host, {
             ...ONSHAPE,
             noTimeline: tab.type === 'ASSEMBLY' ? 'No mates in this assembly.' : ONSHAPE.noTimeline,
@@ -409,17 +423,11 @@ export function init(card) {
             },
             timelineButton: 'Show the feature list',
             timelineButtonTitle: 'Read this Part Studio\'s features from Onshape',
-            loadTimeline: async () => {
-                const answer = await getJson(tab.featuresUrl);
-                // The sketches' curves come with the feature list, so the
-                // timeline lights each sketch up as Fusion's does.
-                const sketches = (answer.sketches || []).map((sketch) => ({
-                    name: sketch.name,
-                    lines: new Float32Array(sketch.lines),
-                    lineStarts: new Uint32Array(sketch.starts),
-                }));
-                return { steps: stepsOf(answer.features), sketches };
-            },
+            loadTimeline: history,
+            // An assembly has no sketches of its own.
+            loadSketches: tab.type === 'PARTSTUDIO'
+                ? async () => { const { sketches, sketchesFailed } = await history(); return { sketches, failed: sketchesFailed }; }
+                : null,
         });
     }
 

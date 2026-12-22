@@ -172,6 +172,99 @@ fn unit3_hypot(a: V3) -> V3 {
     [a[0] / l, a[1] / l, a[2] / l]
 }
 
+// ---------- how far curves wind ----------
+
+/// The finest turn between two samples of a curve: 7.5 degrees.
+pub(crate) const TURN: f64 = PI / 24.0;
+
+/// The angle a run of points turns through in all. For a spline's control
+/// points that is never less than the curve itself turns, however few
+/// samples of it would show it: sixteen of them, one a turn, make a helix
+/// look straight.
+pub(crate) fn turning(points: impl Iterator<Item = V3> + Clone) -> f64 {
+    let mut length = 0.0;
+    let mut last: Option<V3> = None;
+    for p in points.clone() {
+        if let Some(q) = last {
+            length += length3(sub3(p, q));
+        }
+        last = Some(p);
+    }
+    let mut turned = 0.0;
+    let mut last: Option<V3> = None;
+    let mut before: Option<V3> = None;
+    for p in points {
+        let Some(q) = last else {
+            last = Some(p);
+            continue;
+        };
+        let step = sub3(p, q);
+        let size = length3(step);
+        // Points all but on top of one another have no direction.
+        if !(size > length * 1e-5) {
+            continue;
+        }
+        let way = scale3(step, 1.0 / size);
+        if let Some(b) = before {
+            turned += length3(cross3(b, way)).atan2(dot3(b, way));
+        }
+        before = Some(way);
+        last = Some(p);
+    }
+    turned
+}
+
+/// How many pieces a curve that turns this far takes, at least `least`.
+pub(crate) fn pieces_for(turned: f64, least: f64) -> f64 {
+    let pieces = (turned / TURN).ceil();
+    if pieces > least {
+        pieces.min(4096.0)
+    } else {
+        least
+    }
+}
+
+/// Where on a surface a point is, tried from each place in `starts` that
+/// looks likely, for a surface that winds past itself (a thread, a coil):
+/// the nearest start can be on the next turn, and steps from there never
+/// reach the right one. `across` is how many starts make one row; `settle`
+/// steps from a start to the nearest point and says how far off it ends.
+fn settle_among(starts: usize, across: usize, measure: impl Fn(usize) -> f64, mut settle: impl FnMut(usize) -> (f64, f64, f64), nearest: usize) -> (f64, f64) {
+    // Within 0.01 mm it is on the surface.
+    const ON: f64 = 1e-3;
+    let first = settle(nearest);
+    if first.2 <= ON {
+        return (first.0, first.1);
+    }
+    let mut order: Vec<(f64, usize)> = (0..starts).map(|k| (measure(k), k)).filter(|x| !x.0.is_nan()).collect();
+    let keep = order.len().min(256);
+    if keep == 0 {
+        return (first.0, first.1);
+    }
+    if keep < order.len() {
+        order.select_nth_unstable_by(keep - 1, |a, b| a.0.total_cmp(&b.0));
+        order.truncate(keep);
+    }
+    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut tried = vec![nearest];
+    let mut best = first;
+    for (_, k) in order {
+        let beside = |&t: &usize| (k / across).abs_diff(t / across) <= 2 && (k % across).abs_diff(t % across) <= 2;
+        if tried.iter().any(beside) {
+            continue;
+        }
+        tried.push(k);
+        let next = settle(k);
+        if next.2 < best.2 {
+            best = next;
+        }
+        if best.2 <= ON || tried.len() > 12 {
+            break;
+        }
+    }
+    (best.0, best.1)
+}
+
 // ---------- buffers shared with JavaScript ----------
 
 static mut SCRATCH: Vec<f64> = Vec::new();
@@ -292,6 +385,10 @@ struct Spline {
     v1: f64,
     closed_u: bool,
     closed_v: bool,
+    /// How far out along its normal the surface lies from the B-spline.
+    offset: f64,
+    /// How many steps the coarse grid takes along u and v.
+    steps: [usize; 2],
     /// The coarse grid toUv starts from: u, v, x, y, z.
     start: Vec<f64>,
     start_tree: Option<Nearest>,
@@ -409,18 +506,32 @@ impl Spline {
         or((self.v1 - self.v0) * 1e-5, 1e-6)
     }
 
-    fn derivatives(&mut self, u: f64, v: f64) -> (V3, V3, V3) {
-        let (hu, hv) = (self.hu(), self.hv());
+    /// The surface's own point: the B-spline's, moved out by `offset`.
+    fn place(&mut self, u: f64, v: f64) -> V3 {
         let p = self.eval(u, v);
+        if self.offset == 0.0 {
+            return p;
+        }
+        let n = self.normal(u, v);
+        add3(p, scale3(n, self.offset))
+    }
+
+    fn derivatives(&mut self, u: f64, v: f64) -> (V3, V3, V3) {
+        self.slopes(u, v, Spline::eval)
+    }
+
+    fn slopes(&mut self, u: f64, v: f64, at: fn(&mut Spline, f64, f64) -> V3) -> (V3, V3, V3) {
+        let (hu, hv) = (self.hu(), self.hv());
+        let p = at(self, u, v);
         let su = if u + hu <= self.u1 {
-            scale3(sub3(self.eval(u + hu, v), p), 1.0 / hu)
+            scale3(sub3(at(self, u + hu, v), p), 1.0 / hu)
         } else {
-            scale3(sub3(p, self.eval(u - hu, v)), 1.0 / hu)
+            scale3(sub3(p, at(self, u - hu, v)), 1.0 / hu)
         };
         let sv = if v + hv <= self.v1 {
-            scale3(sub3(self.eval(u, v + hv), p), 1.0 / hv)
+            scale3(sub3(at(self, u, v + hv), p), 1.0 / hv)
         } else {
-            scale3(sub3(p, self.eval(u, v - hv)), 1.0 / hv)
+            scale3(sub3(p, at(self, u, v - hv)), 1.0 / hv)
         };
         (p, su, sv)
     }
@@ -442,13 +553,13 @@ impl Spline {
 
     fn to_uv(&mut self, point: V3) -> (f64, f64) {
         if self.start.is_empty() {
-            let steps = 16;
-            let mut start = Vec::with_capacity((steps + 1) * (steps + 1) * 5);
-            for i in 0..=steps {
-                for j in 0..=steps {
-                    let u = self.u0 + ((self.u1 - self.u0) * i as f64) / steps as f64;
-                    let v = self.v0 + ((self.v1 - self.v0) * j as f64) / steps as f64;
-                    let p = self.eval(u, v);
+            let [nu, nv] = self.steps;
+            let mut start = Vec::with_capacity((nu + 1) * (nv + 1) * 5);
+            for i in 0..=nu {
+                for j in 0..=nv {
+                    let u = self.u0 + ((self.u1 - self.u0) * i as f64) / nu as f64;
+                    let v = self.v0 + ((self.v1 - self.v0) * j as f64) / nv as f64;
+                    let p = self.place(u, v);
                     start.extend_from_slice(&[u, v, p[0], p[1], p[2]]);
                 }
             }
@@ -456,11 +567,37 @@ impl Spline {
             self.start = start;
         }
         let best = self.start_tree.as_ref().unwrap().find(point);
-        let mut u = self.start[best * 5];
-        let mut v = self.start[best * 5 + 1];
+        let (u, v) = if self.steps == [16, 16] {
+            self.settle(best, point)
+        } else {
+            let start = std::mem::take(&mut self.start);
+            let measure = |k: usize| length3(sub3([start[k * 5 + 2], start[k * 5 + 3], start[k * 5 + 4]], point));
+            let from: Vec<(f64, f64)> = start.chunks_exact(5).map(|g| (g[0], g[1])).collect();
+            let found = settle_among(
+                from.len(),
+                self.steps[1] + 1,
+                measure,
+                |k| {
+                    let (u, v) = self.settle_from(from[k], point);
+                    (u, v, length3(sub3(self.place(u, v), point)))
+                },
+                best,
+            );
+            self.start = start;
+            found
+        };
+        (self.to_u(u), self.to_v(v))
+    }
+
+    fn settle(&mut self, start: usize, point: V3) -> (f64, f64) {
+        self.settle_from((self.start[start * 5], self.start[start * 5 + 1]), point)
+    }
+
+    /// Steps from a place on the surface to the nearest point on it.
+    fn settle_from(&mut self, (mut u, mut v): (f64, f64), point: V3) -> (f64, f64) {
         let (u0, u1, v0, v1) = (self.u0, self.u1, self.v0, self.v1);
         for _ in 0..16 {
-            let (p, su, sv) = self.derivatives(u, v);
+            let (p, su, sv) = if self.offset == 0.0 { self.derivatives(u, v) } else { self.slopes(u, v, Spline::place) };
             let r = sub3(point, p);
             let a = dot3(su, su);
             let b = dot3(su, sv);
@@ -479,7 +616,7 @@ impl Spline {
                 break;
             }
         }
-        (self.to_u(u), self.to_v(v))
+        (u, v)
     }
 }
 
@@ -512,6 +649,8 @@ fn spline_from(data: &[f64]) -> usize {
         v1: 0.0,
         closed_u: false,
         closed_v: false,
+        offset: 0.0,
+        steps: [16, 16],
         start: Vec::new(),
         start_tree: None,
         nu: vec![0.0; size],
@@ -533,6 +672,29 @@ pub(crate) fn spline_setup(handle: usize, u0: f64, u1: f64, v0: f64, v1: f64, cl
     s.closed_v = closed_v != 0;
     s.start.clear();
     s.start_tree = None;
+}
+
+/// How finely a spline surface that winds past itself is searched.
+pub(crate) fn spline_steps(handle: usize, steps: [usize; 2]) {
+    spline(handle).steps = steps;
+}
+
+/// Moves a spline or grid surface out along its normal.
+pub(crate) fn offset_surface(handle: usize, offset: f64) {
+    unsafe {
+        match SURFACES[handle].as_mut() {
+            Some(Surface::Spline(s)) => {
+                s.offset = offset;
+                s.start.clear();
+                s.start_tree = None;
+            }
+            Some(Surface::Grid(g)) => {
+                g.offset = offset;
+                g.build();
+            }
+            _ => {}
+        }
+    }
 }
 
 fn read_v3(r: &mut Reader) -> V3 {
@@ -565,7 +727,12 @@ struct Grid {
     v1: f64,
     u_periodic: bool,
     v_periodic: bool,
+    /// How far out along its normal the surface lies, in centimetres.
+    offset: f64,
+    /// How many steps the grid takes along the curve.
+    columns: usize,
     grid_uv: Vec<f64>,
+    grid_at: Vec<V3>,
     grid_tree: Option<Nearest>,
     du: f64,
     dv: f64,
@@ -667,43 +834,91 @@ impl Grid {
         scale3(self.at(self.from_u(u), self.from_v(v)), CM)
     }
 
+    /// Where a turned curve's ends meet its axis, if they do (to 0.01 um):
+    /// the low end's parameter and the high end's.
+    pub(crate) fn tips(&self) -> [Option<f64>; 2] {
+        if self.kind != SPIN || self.offset != 0.0 {
+            return [None, None];
+        }
+        let out = |k: usize| self.points[k * self.dim + 1].abs() * CM;
+        let last = self.points.len() / self.dim - 1;
+        [(out(0) < 1e-6).then(|| self.to_u(self.u0)), (out(last) < 1e-6).then(|| self.to_u(self.u1))]
+    }
+
+    /// The surface's own point: `point`, moved out by `offset`.
+    fn place(&self, u: f64, v: f64) -> V3 {
+        let p = self.point(u, v);
+        if self.offset == 0.0 {
+            return p;
+        }
+        add3(p, scale3(self.normal_at(u, v), self.offset))
+    }
+
     fn build(&mut self) {
-        let count = (N + 1) * (N + 1);
+        self.du = or((self.to_u(self.u1) - self.to_u(self.u0)) * 1e-5, 1e-6);
+        self.dv = or((self.to_v(self.v1) - self.to_v(self.v0)) * 1e-5, 1e-6);
+        let columns = self.columns;
+        let count = (columns + 1) * (N + 1);
         let mut grid_uv = Vec::with_capacity(2 * count);
-        let mut grid_at = Vec::with_capacity(3 * count);
-        for i in 0..=N {
+        let mut grid_at = Vec::with_capacity(count);
+        for i in 0..=columns {
             for j in 0..=N {
-                let u = self.to_u(self.u0 + ((self.u1 - self.u0) * i as f64) / N as f64);
+                let u = self.to_u(self.u0 + ((self.u1 - self.u0) * i as f64) / columns as f64);
                 let v = self.to_v(self.v0 + ((self.v1 - self.v0) * j as f64) / N as f64);
-                let q = self.point(u, v);
                 grid_uv.extend_from_slice(&[u, v]);
-                grid_at.extend_from_slice(&q);
+                grid_at.push(self.place(u, v));
             }
         }
         self.grid_uv = grid_uv;
-        self.grid_tree = Some(Nearest::new(grid_at.chunks_exact(3).map(|g| [g[0], g[1], g[2]]).collect(), Metric::Squared));
-        self.du = or((self.to_u(self.u1) - self.to_u(self.u0)) * 1e-5, 1e-6);
-        self.dv = or((self.to_v(self.v1) - self.to_v(self.v0)) * 1e-5, 1e-6);
+        self.grid_tree = Some(Nearest::new(grid_at.clone(), Metric::Squared));
+        self.grid_at = grid_at;
     }
 
     fn normal_at(&self, u: f64, v: f64) -> V3 {
         let (du, dv) = (self.du, self.dv);
-        unit3(cross3(
-            sub3(self.point(u + du, v), self.point(u - du, v)),
-            sub3(self.point(u, v + dv), self.point(u, v - dv)),
-        ))
+        let across = |u: f64| {
+            cross3(
+                sub3(self.point(u + du, v), self.point(u - du, v)),
+                sub3(self.point(u, v + dv), self.point(u, v - dv)),
+            )
+        };
+        // At the tip of a turned curve every v is one point: the normal is
+        // the one just beside it.
+        for (tip, beside) in self.tips().into_iter().zip([du * 100.0, -du * 100.0]) {
+            if tip.is_some_and(|tip| (u - tip).abs() < du) {
+                return unit3(across(u + beside));
+            }
+        }
+        unit3(across(u))
     }
 
     fn to_uv(&self, p: V3) -> (f64, f64) {
         let best = self.grid_tree.as_ref().unwrap().find(p);
-        let mut u = self.grid_uv[2 * best];
-        let mut v = self.grid_uv[2 * best + 1];
+        if self.columns == N {
+            return self.settle(best, p);
+        }
+        settle_among(
+            self.grid_at.len(),
+            N + 1,
+            |k| length3(sub3(self.grid_at[k], p)),
+            |k| {
+                let (u, v) = self.settle(k, p);
+                (u, v, length3(sub3(self.place(u, v), p)))
+            },
+            best,
+        )
+    }
+
+    /// Steps from a place on the grid to the nearest point on the surface.
+    fn settle(&self, start: usize, p: V3) -> (f64, f64) {
+        let mut u = self.grid_uv[2 * start];
+        let mut v = self.grid_uv[2 * start + 1];
         let (du, dv) = (self.du, self.dv);
         let (tu0, tu1, tv0, tv1) = (self.to_u(self.u0), self.to_u(self.u1), self.to_v(self.v0), self.to_v(self.v1));
         for _ in 0..12 {
-            let q = self.point(u, v);
-            let pu = scale3(sub3(self.point(u + du, v), self.point(u - du, v)), 1.0 / (2.0 * du));
-            let pv = scale3(sub3(self.point(u, v + dv), self.point(u, v - dv)), 1.0 / (2.0 * dv));
+            let q = self.place(u, v);
+            let pu = scale3(sub3(self.place(u + du, v), self.place(u - du, v)), 1.0 / (2.0 * du));
+            let pv = scale3(sub3(self.place(u, v + dv), self.place(u, v - dv)), 1.0 / (2.0 * dv));
             let r = sub3(p, q);
             let a = dot3(pu, pu);
             let b = dot3(pu, pv);
@@ -756,8 +971,13 @@ pub(crate) fn grid_from(data: &[f64]) -> usize {
         }
         _ => panic!("unknown grid surface"),
     };
+    let turned = turning(points.chunks_exact(dim).map(|p| [p[0], p[1], p.get(2).copied().unwrap_or(0.0)]));
     let mut g = Grid {
         kind,
+        offset: 0.0,
+        // More only where the curve goes round more than once.
+        columns: pieces_for(turned, N as f64) as usize,
+        grid_at: Vec::new(),
         dim,
         points,
         lengths,
@@ -777,6 +997,12 @@ pub(crate) fn grid_from(data: &[f64]) -> usize {
     };
     g.build();
     keep(Surface::Grid(Box::new(g)))
+}
+
+/// How many cells a grid surface takes along its curve, at least `least`.
+pub(crate) fn grid_cells(handle: usize, least: f64) -> f64 {
+    let g = grid(handle);
+    pieces_for(turning(g.points.chunks_exact(g.dim).map(|p| [p[0], p[1], p.get(2).copied().unwrap_or(0.0)])), least)
 }
 
 /// toUv then normalAt (a grid surface's normal before its sign).

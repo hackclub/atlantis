@@ -425,10 +425,30 @@ export function readBrepEdges(source) {
 function sample(curve, first, last) {
     let count = 1;
     if (curve.kind === 'conic') count = Math.max(8, Math.ceil((Math.abs(last - first) / (2 * Math.PI)) * 72));
-    else if (curve.kind === 'free') count = Math.min(400, Math.max(24, (curve.spans || 1) * 8));
-    const points = [];
-    for (let s = 0; s <= count; s++) points.push(curve.point(first + ((last - first) * s) / count));
-    return points;
+    else if (curve.kind === 'free') count = Math.min(4096, Math.max(24, (curve.spans || 1) * 8));
+    const along = (pieces) => Array.from({ length: pieces + 1 }, (_, s) => curve.point(first + ((last - first) * s) / pieces));
+    const points = along(count);
+    if (count <= 400) return points;
+    // One of many spans takes only the points it bends enough to need (one
+    // for each 7.5 degrees), but as many as that is: a thread's edge goes
+    // round dozens of times.
+    const needed = Math.min(count, Math.max(400, Math.ceil(turning(points) / (Math.PI / 24))));
+    return needed < count ? along(needed) : points;
+}
+
+// The angle a run of points turns through in all.
+function turning(points) {
+    let turned = 0;
+    let before = null;
+    for (let k = 1; k < points.length; k++) {
+        const way = points[k].map((x, i) => x - points[k - 1][i]);
+        const size = Math.hypot(...way);
+        if (!(size > 0)) continue;
+        const unit = way.map((x) => x / size);
+        if (before) turned += Math.acos(Math.max(-1, Math.min(1, unit.reduce((sum, x, i) => sum + x * before[i], 0))));
+        before = unit;
+    }
+    return turned;
 }
 
 // ---------- meshes from OpenCascade ----------
@@ -1190,6 +1210,22 @@ export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenL
         component.sketches.push(sketch);
     }
 
+    // The datum planes someone made (not the origin's three), placed as a
+    // sketch is. A plane is the XY plane of its own placement.
+    for (const name of order) {
+        const object = objects.get(name);
+        if (!object || !/^(PartDesign::Plane|Part::DatumPlane)$/.test(object.type)) continue;
+        const component = componentFor(name);
+        const body = bodyOf(name);
+        let m = toCm(partMatrix(component.part));
+        if (body) m = multiply(m, placementOf(body));
+        m = multiply(m, placementOf(name));
+        const origin = apply(m, [0, 0, 0]);
+        const direction = (v) => apply(m, v).map((value, k) => (value - origin[k]) / MM);
+        const plane = { name: object.label, origin, x: direction([1, 0, 0]), normal: direction([0, 0, 1]) };
+        if ([...plane.origin, ...plane.x, ...plane.normal].every(Number.isFinite)) (component.planes ||= []).push(plane);
+    }
+
     // The history: each body's features in order, then the features outside
     // bodies in document order. Sketches are steps too, as in Fusion's
     // timeline, and every feature that uses a sketch names it, so selecting
@@ -1251,7 +1287,7 @@ export async function readFreeCADFile(buffer, mesh, { status = () => {}, hiddenL
     const placed = new Set([...movingOf.values()].map((c) => c.part));
     for (let k = components.length - 1; k > 0; k--) {
         const c = components[k];
-        if (placed.has(c.part) && c === componentOf.get(c.part) && !c.bodies.length && !c.sketches.length && !c.hidden.length) components.splice(k, 1);
+        if (placed.has(c.part) && c === componentOf.get(c.part) && !c.bodies.length && !c.sketches.length && !c.planes?.length && !c.hidden.length) components.splice(k, 1);
     }
     const { joints, grounded } = readJoints(objects, order, { components, componentFor, partOf, partMatrix, placementOf, toCm });
 

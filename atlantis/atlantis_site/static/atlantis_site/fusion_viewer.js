@@ -23,6 +23,8 @@ const SOLVE_LIMIT = 50;
 // Fusion's default Steel appearance.
 const BODY = 0xa0a0a0;
 const EDGE = 0x1b1f24;
+// Edges with no faces behind them (wireframe), light on the dark backdrop.
+const WIRE = 0xdce9f7;
 const SKETCH = 0x2a7fd4;
 const PICKED = 0xff8a00;
 const MEASURED = 0x18b4ff;
@@ -514,6 +516,59 @@ function sketchObject(sketch, label) {
     return line;
 }
 
+// A plane known only by where it lies (`origin`, `normal` and `x`, as Onshape
+// and FreeCAD give it) as a quad to draw, a little bigger than the design and
+// level with its middle.
+function planeQuad(plane, box) {
+    const normal = new THREE.Vector3(...plane.normal).normalize();
+    const across = new THREE.Vector3(...plane.x);
+    across.addScaledVector(normal, -across.dot(normal)).normalize();
+    const up = normal.clone().cross(across);
+    const origin = new THREE.Vector3(...plane.origin);
+    const middle = box.isEmpty() ? origin.clone() : box.getCenter(new THREE.Vector3());
+    middle.addScaledVector(normal, origin.clone().sub(middle).dot(normal));
+    const half = (box.isEmpty() ? 2 : box.getSize(new THREE.Vector3()).length()) * 0.4;
+    const corner = (a, b) => middle.clone().addScaledVector(across, a * half).addScaledVector(up, b * half).toArray();
+    const [a, b, c, d] = [corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, 1)];
+    return {
+        name: plane.name,
+        fill: new Float32Array([...a, ...b, ...c, ...a, ...c, ...d]),
+        outline: new Float32Array([...a, ...b, ...b, ...c, ...c, ...d, ...d, ...a]),
+    };
+}
+
+// The plane a list of points (x, y, z, x, y, z, ...) lies in, as a point and
+// a normal, or null when they don't share one or all line up.
+function planeThrough(values) {
+    const at = (k, out) => out.fromArray(values, k);
+    if (!values || values.length < 9) return null;
+    const first = at(0, new THREE.Vector3());
+    const p = new THREE.Vector3();
+    const far = new THREE.Vector3();
+    let reach = 0;
+    let size = first.length();
+    for (let k = 3; k < values.length; k += 3) {
+        const d = at(k, p).distanceTo(first);
+        size = Math.max(size, p.length());
+        if (d > reach) { reach = d; far.copy(p); }
+    }
+    if (!reach) return null;
+    const along = far.sub(first).divideScalar(reach);
+    const normal = new THREE.Vector3();
+    const cross = new THREE.Vector3();
+    let wide = 0;
+    for (let k = 3; k < values.length; k += 3) {
+        const d = cross.crossVectors(along, at(k, p).sub(first)).length();
+        if (d > wide) { wide = d; normal.copy(cross); }
+    }
+    // Within what the coordinates' own rounding allows.
+    const near = Math.max(reach * 1e-4, size * 1e-6);
+    if (wide <= near * 10) return null;
+    normal.divideScalar(wide);
+    for (let k = 3; k < values.length; k += 3) if (Math.abs(at(k, p).sub(first).dot(normal)) > near) return null;
+    return { point: first, normal };
+}
+
 // A construction plane as Fusion draws it: a see-through orange quad and its
 // outline, which can be measured like an edge.
 function planeObject(plane) {
@@ -678,9 +733,11 @@ function entry({ label, icon, object = null, onChange = null, onSelect = null, s
     item.classList.toggle('is-open', open);
     row.append(caret);
 
+    // Puts the bulb right after something else showed or hid the object.
+    let sync = () => {};
     if (object) {
         const bulb = button('rv-fusion-bulb', BULB, '');
-        const sync = () => {
+        sync = () => {
             bulb.setAttribute('aria-pressed', String(object.visible));
             bulb.title = `${object.visible ? 'Hide' : 'Show'} ${label}`;
             bulb.setAttribute('aria-label', bulb.title);
@@ -710,7 +767,7 @@ function entry({ label, icon, object = null, onChange = null, onSelect = null, s
     row.append(glyph, name);
     if (note !== null) row.append(el('span', 'rv-fusion-count', note));
     item.append(row, children);
-    return { item, row, children };
+    return { item, row, children, sync };
 }
 
 function setLeaf(node) {
@@ -933,6 +990,11 @@ export function init(card, app = FUSION) {
         const picked = new THREE.Group();
         model.add(picked);
         const sketchesByName = new Map();
+        // The construction planes and sketches a section can be cut along,
+        // as { name, kind, object, group } (its component), and word to the
+        // section's panel of new ones.
+        const cutBases = [];
+        let cutBasesChanged = () => {};
         const meshes = [];
         // Every drawn body and its object, for rolling the timeline back.
         const everyBody = [];
@@ -1344,6 +1406,8 @@ export function init(card, app = FUSION) {
         // A click (not a drag) on the canvas selects what's under it.
         const raycaster = new THREE.Raycaster();
         let down = null;
+        // The second half of a double click that picked a section's plane.
+        let ignoreClicks = 0;
         renderer.domElement.addEventListener('pointerdown', (event) => { down = [event.clientX, event.clientY]; });
         renderer.domElement.addEventListener('pointerup', (event) => {
             const start = down;
@@ -1355,6 +1419,8 @@ export function init(card, app = FUSION) {
                 ((event.clientX - rect.left) / rect.width) * 2 - 1,
                 -((event.clientY - rect.top) / rect.height) * 2 + 1,
             ), camera);
+            if (event.timeStamp < ignoreClicks) return;
+            if (section.picking) { pickSection(event, rect); return; }
             const pick = measureAt(event, rect);
             // Clicking what is already picked (as a double click does)
             // keeps it, rather than measuring it against itself.
@@ -1367,7 +1433,8 @@ export function init(card, app = FUSION) {
             }
         });
         // A double click picks up the body under the pointer to move it.
-        renderer.domElement.addEventListener('dblclick', () => {
+        renderer.domElement.addEventListener('dblclick', (event) => {
+            if (section.picking || event.timeStamp < ignoreClicks) return;
             const hit = raycaster.intersectObjects(meshes, false).find(kept);
             if (!hit) return;
             setPicks([]);
@@ -1388,13 +1455,16 @@ export function init(card, app = FUSION) {
             return [rect.left + ((p.x + 1) / 2) * rect.width, rect.top + ((1 - p.y) / 2) * rect.height];
         };
 
+        // How much of the design one pixel covers.
+        const pixelSize = (rect) => (camera.isOrthographicCamera
+            ? (camera.top - camera.bottom) / camera.zoom
+            : 2 * camera.position.distanceTo(controls.target) * Math.tan(halfFov)) / rect.height;
+
         // The edge or sketch curve nearest the pointer on screen (within a
         // few pixels) that isn't behind a face, or its end point when the
         // pointer is near one; otherwise the face under the pointer.
         function measureAt(event, rect) {
-            const perPixel = (camera.isOrthographicCamera
-                ? (camera.top - camera.bottom) / camera.zoom
-                : 2 * camera.position.distanceTo(controls.target) * Math.tan(halfFov)) / rect.height;
+            const perPixel = pixelSize(rect);
             // Lines of sight run from the eye, or in orthographic straight
             // along the view from behind the point.
             const view = camera.getWorldDirection(new THREE.Vector3());
@@ -1841,7 +1911,7 @@ export function init(card, app = FUSION) {
         // A component's Sketches folder, hidden to start, as a finished
         // design usually has them: the bodies are what a reviewer looks at
         // first. A design with no bodies at all shows its sketches, since
-        // they are all there is. Onshape's come later, with its feature list.
+        // they are all there is. Onshape's come later (see sketchesLater).
         const noBodies = !components.some((c) => c.bodies.length);
         function addSketches(list, group, parent) {
             const sketches = new THREE.Group();
@@ -1857,10 +1927,103 @@ export function init(card, app = FUSION) {
                 const object = sketchObject(sketch, name);
                 sketches.add(object);
                 if (sketch.name && sketch.lines) sketchesByName.set(sketch.name, object);
+                if (sketch.lines && !design.sketchFolder) cutBases.push({ name, kind: 'sketch', object, group });
                 folder.children.append(setLeaf(entry({ label: name, icon: ICONS.sketch, object, onChange: changed })).item);
             });
         }
+        // The Sketches folder of a program that is asked for them once the
+        // design is open (Onshape): there from the start, with every sketch
+        // hidden. A sketch's bulb shows that sketch and the folder's shows
+        // them all; asked to show before they have come, it shows them when
+        // they do, and after a failed read it asks again.
+        let lateSketches = null;
+        function sketchesLater(group, parent) {
+            const sketches = new THREE.Group();
+            group.add(sketches);
+            const bulbs = [];
+            let state = 'loading';
+            let wanted = noBodies;
+            let counted = () => {};
+            const all = {
+                get visible() { return sketches.children.length ? sketches.children.some((sketch) => sketch.visible) : wanted; },
+                set visible(on) {
+                    wanted = on;
+                    for (const sketch of sketches.children) sketch.visible = on;
+                    bulbs.forEach((sync) => sync());
+                    if (on && state === 'failed') ask();
+                },
+            };
+            const folder = entry({ label: 'Sketches', icon: FOLDER_ICON, object: all, onChange: changed, open: false, note: 'loading…' });
+            const count = folder.row.querySelector('.rv-fusion-count');
+            parent.append(folder.item);
+            function ask() {
+                state = 'loading';
+                count.textContent = 'loading…';
+                app.loadSketches().then((answer) => { arrived(answer.sketches, answer.failed); planesArrived(answer.planes); }, () => arrived([], true));
+            }
+            function arrived(list, failed) {
+                if (destroyed || state === 'ready') return;
+                if (failed) {
+                    state = 'failed';
+                    wanted = noBodies;
+                    count.textContent = 'not loaded';
+                    folder.row.title = `${app.name} didn't give the sketches. Show them to try again.`;
+                    folder.sync();
+                    return;
+                }
+                state = 'ready';
+                folder.row.title = '';
+                if (!list.length) { folder.item.remove(); return; }
+                count.textContent = String(list.length);
+                list.forEach((sketch, k) => {
+                    const name = sketch.name || `Sketch (${k + 1})`;
+                    const object = sketchObject(sketch, name);
+                    object.visible = wanted;
+                    sketches.add(object);
+                    if (sketch.name) sketchesByName.set(sketch.name, object);
+                    cutBases.push({ name, kind: 'sketch', object, group });
+                    const node = setLeaf(entry({ label: name, icon: ICONS.sketch, object, onChange: () => { folder.sync(); changed(); } }));
+                    bulbs.push(node.sync);
+                    folder.children.append(node.item);
+                });
+                folder.sync();
+                cutBasesChanged();
+                counted(list.length);
+                changed();
+            }
+            return { arrived, whenCounted(tell) { counted = tell; } };
+        }
         const allHidden = components.some((c) => c.bodies.length) && components.every((c) => c.bodies.every((b) => b.hidden));
+        // The design's own construction planes, hidden to start like the
+        // sketches; the timeline lights one up as it does a sketch.
+        function addPlanes(list, group, parent) {
+            const construction = new THREE.Group();
+            construction.visible = false;
+            group.add(construction);
+            const folder = entry({ label: 'Construction', icon: FOLDER_ICON, object: construction, onChange: changed,
+                open: false, note: String(list.length) });
+            parent.append(folder.item);
+            list.forEach((plane, k) => {
+                const name = plane.name || `Plane (${k + 1})`;
+                const object = planeObject(plane.fill ? plane : planeQuad(plane, raw));
+                construction.add(object);
+                const outline = object.children[1];
+                if (outline && plane.name) {
+                    sketchesByName.set(plane.name, outline);
+                    sketchesByName.set(`Work${plane.name}`, outline);
+                }
+                cutBases.push({ name, kind: 'plane', object: object.children[0], group });
+                folder.children.append(setLeaf(entry({ label: name, icon: ICONS.plane, object, onChange: changed })).item);
+            });
+            cutBasesChanged();
+        }
+        // Planes that come with the sketches (Onshape's), once.
+        let planesCame = false;
+        function planesArrived(list) {
+            if (destroyed || planesCame || !list?.length) return;
+            planesCame = true;
+            addPlanes(list, componentGroups[0] || model, root.children);
+        }
         const componentNodes = [];
         components.forEach((component, index) => {
             const group = new THREE.Group();
@@ -1918,28 +2081,9 @@ export function init(card, app = FUSION) {
                 }
             }
             if (component.sketches.length) addSketches(component.sketches, group, parent);
-            if (component.planes?.length) {
-                // The design's own construction planes, hidden to start like
-                // the sketches; the timeline lights one up as it does a sketch.
-                const construction = new THREE.Group();
-                construction.visible = false;
-                group.add(construction);
-                const folder = entry({ label: 'Construction', icon: FOLDER_ICON, object: construction, onChange: changed,
-                    open: false, note: String(component.planes.length) });
-                parent.append(folder.item);
-                component.planes.forEach((plane, k) => {
-                    const name = plane.name || `Plane (${k + 1})`;
-                    const object = planeObject(plane);
-                    construction.add(object);
-                    const outline = object.children[1];
-                    if (outline && plane.name) {
-                        sketchesByName.set(plane.name, outline);
-                        sketchesByName.set(`Work${plane.name}`, outline);
-                    }
-                    folder.children.append(setLeaf(entry({ label: name, icon: ICONS.plane, object, onChange: changed })).item);
-                });
-            }
+            if (component.planes?.length) addPlanes(component.planes, group, parent);
         });
+        if (app.loadSketches) lateSketches = sketchesLater(componentGroups[0] || model, root.children);
         card.querySelector('[data-fusion-tree]').replaceChildren(tree);
         if (design.references.length) {
             card.querySelector('[data-fusion-tree]').append(el('p', 'rv-fusion-note', `References ${design.references.join(', ')} (not drawn).`));
@@ -1985,6 +2129,8 @@ export function init(card, app = FUSION) {
             controls.target.copy(sphere.center);
             controls.update();
             relabel(upButton, zUp ? 'Z up' : 'Y up');
+            // Framed while pulled apart: the exploded view keeps it framed.
+            if (explode.on) explode.view = viewKey();
             render();
         }
 
@@ -2376,6 +2522,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
                 }
                 for (const edge of edgesOf(mesh)) {
                     edge.material.visible = style !== 'shaded';
+                    edge.material.color.set(style === 'wireframe' ? WIRE : EDGE);
                     if (edge.material.clippingPlanes?.length !== planes.length) {
                         edge.material.clippingPlanes = planes;
                         edge.material.needsUpdate = true;
@@ -2460,6 +2607,9 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
 
         // Saves the view as a PNG on a white background, named for the design.
         function capture() {
+            // Light wireframe edges would be lost on the white.
+            const recolour = (color) => meshes.forEach((mesh) => edgesOf(mesh).forEach((edge) => edge.material.color.set(color)));
+            if (style === 'wireframe') recolour(EDGE);
             render();
             const source = renderer.domElement;
             const out = document.createElement('canvas');
@@ -2469,6 +2619,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
             context.fillStyle = '#ffffff';
             context.fillRect(0, 0, out.width, out.height);
             context.drawImage(source, 0, 0);
+            if (style === 'wireframe') { recolour(WIRE); render(); }
             out.toBlob((blob) => {
                 if (!blob) return;
                 const link = document.createElement('a');
@@ -2493,34 +2644,101 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
             return box;
         }
 
-        // Section analysis: a plane across one of the design's axes, moved
-        // with a slider; the side past it is cut away and the cut painted.
+        // Section analysis: a plane across one of the design's axes, or
+        // along a flat face, a sketch or a construction plane, moved with a
+        // slider; the side past it is cut away and the cut painted.
         const inspectMenu = tools.querySelector('[data-fusion-inspect-menu]');
         const sectionPanel = card.querySelector('[data-fusion-section-panel]');
-        const section = { axis: 2, at: 0.5, flip: false, box: null };
+        // What the cut runs along: a point and the direction it moves in,
+        // in the design's own axes. X, Y and Z start from the origin.
+        const AXES = ['X', 'Y', 'Z'].map((name, axis) => ({
+            name, axis, point: new THREE.Vector3(), normal: new THREE.Vector3().setComponent(axis, 1),
+        }));
+        // `at` is how far along `normal` from the base's point the cut is,
+        // between `low` and `high`, where the bodies end.
+        const section = { base: AXES[2], at: 0, low: 0, high: 0, size: 0, flip: false, picking: false, said: '' };
         const local = new THREE.Plane();
         function placeCut() {
             if (!cut.plane) return;
-            const { axis, at, flip, box } = section;
-            const min = box.min.getComponent(axis);
-            const max = box.max.getComponent(axis);
-            const position = min + (max - min) * at;
-            const normal = new THREE.Vector3().setComponent(axis, flip ? 1 : -1);
-            local.set(normal, flip ? -position : position);
+            const { base, at, low, high, size, flip } = section;
+            const hair = size * 2e-5;
+            // At either end nothing (or everything) is cut. Exactly on the
+            // base, the cut is a hair inside what is kept, so that a face
+            // lying in it is cut cleanly rather than flickering.
+            let from = base.point.dot(base.normal) + at;
+            if (at >= high) from += hair;
+            else if (at <= low) from -= hair;
+            else if (base.axis === undefined && at === 0) from += flip ? hair : -hair;
+            local.normal.copy(base.normal).multiplyScalar(flip ? 1 : -1);
+            local.constant = flip ? -from : from;
             cut.plane.copy(local).applyMatrix4(model.matrixWorld);
-            section.position = position;
         }
         beforeRender.push(placeCut);
+        // Where the bodies start and end along the base's normal, by their
+        // own corners, so that the slider has no dead ends on a tilted plane.
+        function measureReach() {
+            const { base } = section;
+            const start = base.point.dot(base.normal);
+            const corner = new THREE.Vector3();
+            let low = Infinity;
+            let high = -Infinity;
+            model.updateMatrixWorld(true);
+            for (const mesh of meshes) {
+                if (!isShown(mesh) || !within(mesh)) continue;
+                const e = toModel(mesh).elements;
+                const n = base.normal;
+                // The normal in the body's own coordinates.
+                corner.set(e[0] * n.x + e[1] * n.y + e[2] * n.z, e[4] * n.x + e[5] * n.y + e[6] * n.z, e[8] * n.x + e[9] * n.y + e[10] * n.z);
+                const shift = e[12] * n.x + e[13] * n.y + e[14] * n.z - start;
+                const { array } = mesh.geometry.attributes.position;
+                for (let k = 0; k < array.length; k += 3) {
+                    const d = array[k] * corner.x + array[k + 1] * corner.y + array[k + 2] * corner.z + shift;
+                    if (d < low) low = d;
+                    if (d > high) high = d;
+                }
+            }
+            if (low > high) return false;
+            // An end lying on the base, but for rounding, is on it.
+            const round = (value) => (Math.abs(value) < (high - low) * 1e-5 ? 0 : value);
+            section.low = round(low);
+            section.high = round(high);
+            section.size = Math.max(high - low, designBox().getSize(new THREE.Vector3()).length());
+            // A plane clear of the bodies can still be cut from.
+            if (base.axis === undefined) {
+                section.low = Math.min(section.low, 0);
+                section.high = Math.max(section.high, 0);
+            }
+            return true;
+        }
+        // Cuts along another base: an axis half way through the bodies,
+        // anything else exactly where it lies.
+        function setBase(base) {
+            const was = section.base;
+            section.base = base;
+            if (!measureReach()) { section.base = was; return; }
+            if (base.axis !== undefined) { section.at = (section.low + section.high) / 2; return; }
+            // The side towards the viewer is what is cut away, unless that
+            // is all there is (a sketch on the ground under a part).
+            section.at = 0;
+            section.flip = false;
+            if (section.low === 0 && section.high > 0) {
+                base.normal.negate();
+                measureReach();
+            }
+        }
         const sectionItem = menuItem(inspectMenu, 'Section analysis', 'menuitemcheckbox', () => setSection(!cut.plane),
             'Cut the model open along a plane', TOOL_ICONS.section, 'S');
         function setSection(on) {
             if (on && !cut.plane) {
-                section.box = designBox();
-                if (section.box.isEmpty()) return;
+                // Opened again, it is where it was left.
+                const first = !section.size;
+                if (!measureReach()) return;
+                section.at = first ? (section.low + section.high) / 2 : Math.min(section.high, Math.max(section.low, section.at));
                 cut.plane = new THREE.Plane();
                 renderer.localClippingEnabled = true;
             } else if (!on) {
                 cut.plane = null;
+                setPicking(false);
             }
             uniforms.uSection.value = on ? 1 : 0;
             sectionItem.setAttribute('aria-checked', String(on));
@@ -2529,7 +2747,112 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
             restyle();
         }
         sectionItem.setAttribute('aria-checked', 'false');
+
+        // The bodies moved (the exploded view): the slider's ends follow and
+        // the cut stays where it is.
+        let showSection = () => {};
+        function refreshSection() {
+            if (!cut.plane || !measureReach()) return;
+            section.at = Math.min(section.high, Math.max(section.low, section.at));
+            showSection();
+            render();
+        }
+
+        // Picking what to cut along in the view: a flat face, or a sketch or
+        // construction plane that is shown.
+        function setPicking(on, said = '') {
+            section.picking = on;
+            section.said = said;
+            renderer.domElement.style.cursor = on ? 'crosshair' : '';
+        }
+        // The plane a sketch or construction plane lies in now, in the
+        // design's axes, facing the viewer; null when it isn't flat.
+        function planeOf({ name, object }) {
+            const flat = object.userData.flat === undefined
+                ? (object.userData.flat = planeThrough(object.geometry.attributes.position.array)) : object.userData.flat;
+            if (!flat) return null;
+            model.updateMatrixWorld(true);
+            const matrix = toModel(object);
+            return towardsViewer({
+                name, object,
+                point: flat.point.clone().applyMatrix4(matrix),
+                normal: flat.normal.clone().transformDirection(matrix),
+            });
+        }
+        function towardsViewer(base) {
+            const view = camera.isOrthographicCamera ? camera.getWorldDirection(new THREE.Vector3())
+                : model.localToWorld(base.point.clone()).sub(camera.position);
+            if (base.normal.clone().transformDirection(model.matrixWorld).dot(view) > 1e-6) base.normal.negate();
+            return base;
+        }
+        // Whether a point in a sketch's plane is inside its closed loops (a
+        // line from it crosses them an odd number of times), or within
+        // `near` of a curve. All in the sketch's own coordinates.
+        function onSketch(object, point, near) {
+            const { array } = object.geometry.attributes.position;
+            const { normal } = object.userData.flat;
+            const u = new THREE.Vector3(Math.abs(normal.x) < 0.9 ? 1 : 0, Math.abs(normal.x) < 0.9 ? 0 : 1, 0).cross(normal).normalize();
+            const v = normal.clone().cross(u);
+            const a = new THREE.Vector3();
+            const b = new THREE.Vector3();
+            let inside = false;
+            for (let k = 0; k + 5 < array.length; k += 6) {
+                a.fromArray(array, k).sub(point);
+                b.fromArray(array, k + 3).sub(point);
+                const [ax, ay, bx, by] = [a.dot(u), a.dot(v), b.dot(u), b.dot(v)];
+                const [dx, dy] = [bx - ax, by - ay];
+                const t = dx || dy ? Math.min(1, Math.max(0, -(ax * dx + ay * dy) / (dx * dx + dy * dy))) : 0;
+                if (Math.hypot(ax + t * dx, ay + t * dy) < near) return true;
+                if ((ay > 0) !== (by > 0) && ax - (ay * dx) / dy > 0) inside = !inside;
+            }
+            return inside;
+        }
+        function pickSection(event, rect) {
+            const ray = raycaster.ray;
+            const found = [];
+            const hit = raycaster.intersectObjects(meshes, false).find(kept);
+            for (const base of cutBases) {
+                const { object, kind } = base;
+                if (!isShown(object) || !within(object)) continue;
+                if (kind === 'plane') {
+                    const on = raycaster.intersectObject(object, false)[0];
+                    if (on) found.push({ base, distance: on.distance });
+                    continue;
+                }
+                if (!planeOf(base)) continue;
+                const inverse = object.matrixWorld.clone().invert();
+                const { point, normal } = object.userData.flat;
+                const own = ray.clone().applyMatrix4(inverse);
+                const at = own.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(normal, point), new THREE.Vector3());
+                if (at && onSketch(object, at, pixelSize(rect) * 8)) {
+                    found.push({ base, distance: at.applyMatrix4(object.matrixWorld).distanceTo(ray.origin) });
+                }
+            }
+            found.sort((a, b) => a.distance - b.distance);
+            // A sketch or plane lying on a face counts as in front of it.
+            const named = found.find(({ distance }) => !hit || distance <= hit.distance + section.size * 1e-3);
+            let base = null;
+            let said = 'Nothing flat there. Click a flat face, or a sketch or plane that is shown.';
+            if (named) base = planeOf(named.base);
+            else if (hit) {
+                const face = pickFace();
+                if (face ? face.normal && (!face.surface || face.surface.kind === 'plane') : hit.face) {
+                    const normal = face ? face.normal.clone() : hit.face.normal.clone().transformDirection(toModel(hit.object));
+                    base = towardsViewer({ name: 'the picked face', point: model.worldToLocal(hit.point.clone()), normal });
+                } else said = 'That face is curved. Click a flat one.';
+            }
+            if (base) {
+                setPicking(false);
+                ignoreClicks = event.timeStamp + 400;
+                setBase(base);
+            } else section.said = said;
+            drawSectionPanel();
+            render();
+        }
+
         function drawSectionPanel() {
+            const { base } = section;
+            const custom = base.axis === undefined;
             const head = el('div', 'rv-fusion-dialog-head');
             const title = el('span', 'rv-fusion-dialog-title');
             title.append(el('span', '', 'SECTION ANALYSIS'));
@@ -2537,62 +2860,110 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
             close.addEventListener('click', () => setSection(false));
             head.append(title, close);
             const body = el('div', 'rv-fusion-dialog-body');
-            const axes = el('div', 'rv-fusion-segmented');
-            axes.setAttribute('role', 'group');
-            axes.setAttribute('aria-label', 'Cut across');
-            ['X', 'Y', 'Z'].forEach((name, axis) => {
-                const choice = el('button', 'rv-fusion-tool', name);
-                choice.type = 'button';
-                choice.title = `Cut across the ${name} axis`;
-                choice.setAttribute('aria-pressed', String(section.axis === axis));
-                choice.addEventListener('click', () => {
-                    section.axis = axis;
-                    section.box = designBox();
-                    drawSectionPanel();
-                    render();
-                });
-                axes.append(choice);
+            const buttons = el('div', 'rv-fusion-segmented');
+            buttons.setAttribute('role', 'group');
+            buttons.setAttribute('aria-label', 'Cut across');
+            const choice = (text, tip, pressed, onChoose) => {
+                const node = el('button', 'rv-fusion-tool', text);
+                node.type = 'button';
+                node.title = tip;
+                node.setAttribute('aria-pressed', String(pressed));
+                node.addEventListener('click', onChoose);
+                buttons.append(node);
+                return node;
+            };
+            const choose = (next) => {
+                setPicking(false);
+                setBase(next);
+                drawSectionPanel();
+                render();
+            };
+            for (const axis of AXES) choice(axis.name, `Cut across the ${axis.name} axis`, base === axis && !section.picking, () => choose(axis));
+            choice('Pick', 'Cut along a flat face, sketch or plane you click', section.picking || (custom && !base.object), () => {
+                setPicking(!section.picking);
+                drawSectionPanel();
             });
-            const flip = el('button', 'rv-fusion-tool', 'Flip');
-            flip.type = 'button';
-            flip.title = 'Keep the other side';
-            flip.setAttribute('aria-pressed', String(section.flip));
-            flip.addEventListener('click', () => {
+            choice('Flip', 'Keep the other side', section.flip, (event) => {
                 section.flip = !section.flip;
-                flip.setAttribute('aria-pressed', String(section.flip));
+                event.currentTarget.setAttribute('aria-pressed', String(section.flip));
+                showSection();
                 render();
             });
-            axes.append(flip);
+
+            // Every construction plane and flat sketch by name, shown or not.
+            const list = el('select', 'rv-fusion-section-list');
+            list.setAttribute('aria-label', 'Cut along a construction plane or sketch');
+            let flats = [];
+            cutBasesChanged = () => {
+                flats = cutBases.filter((one) => planeOf(one));
+                list.hidden = !flats.length;
+                const option = (text, value) => {
+                    const node = el('option', '', text);
+                    node.value = value;
+                    return node;
+                };
+                // Two components can each have a Sketch1.
+                const seen = new Map();
+                for (const { name } of flats) seen.set(name, (seen.get(name) || 0) + 1);
+                const called = ({ name, group }) => {
+                    const component = components[componentGroups.indexOf(group)];
+                    return seen.get(name) > 1 && component?.name ? `${name} in ${component.name}` : name;
+                };
+                list.replaceChildren(option('Along a plane or sketch…', ''));
+                for (const [kind, label] of [['plane', 'Construction planes'], ['sketch', 'Sketches']]) {
+                    const group = el('optgroup');
+                    group.label = label;
+                    flats.forEach((one, k) => { if (one.kind === kind) group.append(option(called(one), String(k))); });
+                    if (group.children.length) list.append(group);
+                }
+                const now = flats.findIndex((one) => one.object === section.base.object);
+                list.value = now < 0 ? '' : String(now);
+            };
+            cutBasesChanged();
+            list.addEventListener('change', () => {
+                const one = list.value && flats[Number(list.value)];
+                choose(one ? planeOf(one) : AXES[2]);
+            });
+
             const slider = el('input', 'rv-fusion-slider');
             slider.type = 'range';
             slider.min = '0';
             slider.max = '1000';
-            slider.value = String(Math.round(section.at * 1000));
             slider.setAttribute('aria-label', 'Where to cut');
             const where = el('span', 'rv-fusion-param-value', '');
-            const show = () => {
-                placeCut();
-                where.textContent = `${['X', 'Y', 'Z'][section.axis]} = ${lengthText(section.position)}`;
+            const note = el('p', 'rv-fusion-dialog-note');
+            showSection = () => {
+                const { at, low, high, flip } = section;
+                slider.value = String(Math.round(((at - low) / ((high - low) || 1)) * 1000));
+                where.textContent = !custom ? `${base.name} = ${lengthText(at)}`
+                    : at === 0 ? `On ${base.name}` : `${lengthText(at)} from ${base.name}`;
+                // On the design's outside there is nothing to cut off yet,
+                // or nothing left.
+                const outside = custom && at === (flip ? low : high);
+                const nothing = at === (flip ? high : low);
+                note.textContent = section.picking ? (section.said || 'Click a flat face, or a sketch or plane that is shown. Esc to cancel.')
+                    : outside ? 'This is the outside of the design. Move the slider to cut into it.'
+                        : nothing ? 'Everything is cut away here. Move the slider, or flip it.'
+                            : 'Cut faces are red. Measuring skips what is cut away.';
             };
             slider.addEventListener('input', () => {
-                section.at = Number(slider.value) / 1000;
-                show();
+                section.at = section.low + (section.high - section.low) * (Number(slider.value) / 1000);
+                showSection();
                 render();
             });
-            show();
+            showSection();
             const row = el('div', 'rv-fusion-param');
             const cell = el('dd');
             cell.append(where);
             row.append(el('dt', '', 'Plane'), cell);
-            const list = el('dl', 'rv-fusion-params');
-            list.append(row);
-            body.append(axes, slider, list, el('p', 'rv-fusion-dialog-note',
-                'Cut faces are red. Measuring skips what is cut away.'));
+            const params = el('dl', 'rv-fusion-params');
+            params.append(row);
+            body.append(buttons, list, slider, params, note);
             sectionPanel.replaceChildren(head, body);
         }
         escapes.push(() => {
             if (!cut.plane) return false;
-            setSection(false);
+            if (section.picking) { setPicking(false); drawSectionPanel(); } else setSection(false);
             return true;
         });
 
@@ -2722,7 +3093,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         // there to its own middle, by the slider's amount. The parts' own
         // moves are kept; the explosion goes on top and comes off again.
         const explodePanel = card.querySelector('[data-fusion-explode-panel]');
-        const explode = { on: false, amount: 0, parts: [] };
+        const explode = { on: false, amount: 0, parts: [], view: null };
         const explodeItem = menuItem(inspectMenu, 'Exploded view', 'menuitemcheckbox', () => setExplode(!explode.on),
             'Pull the parts apart', TOOL_ICONS.explode, 'E');
         explodeItem.setAttribute('aria-checked', 'false');
@@ -2746,7 +3117,71 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         // Where a part would be without the exploded view, so that Reset
         // puts parts moved while exploded back where they started.
         explodedOffset = (part) => applied.find((entry) => entry.part === part)?.offset || null;
+        // The most the slider pulls apart, in the parts' distances from the
+        // middle (times 1.5).
+        const EXPLODE_MOST = 5;
+        // The corners of the box around each shown body, on the screen.
+        function shownCorners() {
+            const out = [];
+            model.updateMatrixWorld(true);
+            for (const mesh of meshes) {
+                if (!isShown(mesh) || !within(mesh)) continue;
+                if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
+                const { min, max } = mesh.geometry.boundingBox;
+                for (let k = 0; k < 8; k++) {
+                    out.push(new THREE.Vector3(k & 1 ? max.x : min.x, k & 2 ? max.y : min.y, k & 4 ? max.z : min.z).applyMatrix4(mesh.matrixWorld));
+                }
+            }
+            return out;
+        }
+        function inView() {
+            camera.updateMatrixWorld();
+            return shownCorners().every((point) => {
+                const p = point.project(camera);
+                return Math.abs(p.x) <= 1.02 && Math.abs(p.y) <= 1.02 && Math.abs(p.z) <= 1;
+            });
+        }
+        // How the view is zoomed and aimed, whichever way it is turned.
+        const viewKey = () => [camera.isOrthographicCamera, camera.zoom, camera.position.distanceTo(controls.target).toPrecision(5),
+            ...controls.target.toArray().map((v) => v.toPrecision(5))].join();
+        // Keeps parts that spread out in view, zooming out from the same
+        // side; a view the reviewer has zoomed in or moved is left alone.
+        function followExplode(followed) {
+            if (followed && !inView()) fit(camera.position.clone().sub(controls.target));
+            if (!camera.isOrthographicCamera) return;
+            const ours = explode.view === viewKey();
+            // Parts can come out past the camera, which would cut them off.
+            // Standing further back changes nothing else in this view.
+            const view = camera.getWorldDirection(new THREE.Vector3());
+            let nearest = Infinity;
+            let furthest = 0;
+            for (const point of shownCorners()) {
+                const depth = point.sub(camera.position).dot(view);
+                nearest = Math.min(nearest, depth);
+                furthest = Math.max(furthest, depth);
+            }
+            const back = camera.near * 2 - nearest;
+            if (!(back > 0) || !Number.isFinite(back)) return;
+            const step = back + (furthest - nearest) * 0.5;
+            camera.position.addScaledVector(view, -step);
+            camera.far = Math.max(camera.far, (furthest + step) * 2);
+            camera.updateProjectionMatrix();
+            controls.update();
+            if (ours) explode.view = viewKey();
+        }
         function applyExplode() {
+            const followed = explode.view === viewKey() || inView();
+            moveExploded();
+            if (explode.on) followExplode(followed);
+            else if (explode.view) {
+                // Together again: back in close, if this view was framed for
+                // the parts pulled apart.
+                if (explode.view === viewKey()) fit(camera.position.clone().sub(controls.target));
+                explode.view = null;
+            }
+            refreshSection();
+        }
+        function moveExploded() {
             applied.forEach(({ part, offset }) => part.position.sub(offset));
             applied = [];
             if (!explode.on || !explode.amount) { render(); return; }
@@ -2779,17 +3214,19 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
                 const slider = el('input', 'rv-fusion-slider');
                 slider.type = 'range';
                 slider.min = '0';
-                slider.max = '100';
-                slider.value = String(Math.round(explode.amount * 100));
+                slider.max = '1000';
+                // Squared, so that small distances are still easy to set.
+                const place = () => { slider.value = String(Math.round(Math.sqrt(explode.amount / EXPLODE_MOST) * 1000)); };
                 slider.setAttribute('aria-label', 'How far apart');
                 slider.addEventListener('input', () => {
-                    explode.amount = Number(slider.value) / 100;
+                    explode.amount = (Number(slider.value) / 1000) ** 2 * EXPLODE_MOST;
                     applyExplode();
                 });
                 body.append(slider, el('p', 'rv-fusion-dialog-note',
                     `${explode.parts.length} parts pulled apart. Close to put them back.`));
                 explodePanel.replaceChildren(head, body);
-                if (!explode.amount) { explode.amount = 0.4; slider.value = '40'; }
+                if (!explode.amount) explode.amount = 0.4;
+                place();
             }
             applyExplode();
         }
@@ -2940,13 +3377,13 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
         return {
             rollSketches,
             rollBodies,
-            // Sketches that arrive after the design (Onshape's), filed under
-            // the design itself.
-            addSketches(list) {
-                if (!list.length) return;
-                addSketches(list, componentGroups[0] || model, root.children);
-                changed();
+            // Sketches that arrive after the design (Onshape's), or word that
+            // they couldn't be read; `tell` hears how many there are.
+            sketchesArrived(list, failed, tell) {
+                lateSketches?.whenCounted(tell);
+                lateSketches?.arrived(list, failed);
             },
+            planesArrived,
             // Lights up the named sketch, or clears the light when there's none.
             pick(name) {
                 picked.clear();
@@ -3084,16 +3521,17 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
                 const answer = await app.loadTimeline();
                 if (destroyed) return;
                 const steps = Array.isArray(answer) ? answer : answer.steps;
-                const sketches = viewer && answer.sketches?.length ? answer.sketches : [];
-                if (sketches.length) viewer.addSketches(sketches);
                 design.timeline = steps;
                 label.replaceChildren();
                 label.hidden = true;
-                summarize(sketches.length);
+                summarize();
+                viewer?.sketchesArrived(answer.sketches || [], Boolean(answer.sketchesFailed), summarize);
+                viewer?.planesArrived(answer.planes);
                 timelineArrived?.(steps);
                 timeline(steps, viewer, design);
             } catch (error) {
                 if (destroyed) return;
+                viewer?.sketchesArrived([], true, summarize);
                 load.disabled = false;
                 load.classList.remove('is-busy');
                 relabel(load, app.timelineButton || 'Load the timeline');
@@ -3129,7 +3567,7 @@ if (uSection > 0.5 && !gl_FrontFacing) gl_FragColor = vec4(uCap, 1.0);`);
                 item.classList.add('is-current');
                 item.scrollIntoView({ block: 'nearest', inline: 'nearest' });
                 // A sketch lights itself up; a FreeCAD feature its profile.
-                const lit = viewer ? viewer.pick(step.sketch ? step.name : step.profile || null) : false;
+                const lit = viewer ? viewer.pick(step.sketch || step.kind === 'plane' ? step.name : step.profile || null) : false;
                 showFeature(step, lit);
             });
             track.append(item);

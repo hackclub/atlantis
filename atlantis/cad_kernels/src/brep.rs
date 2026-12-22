@@ -1669,12 +1669,14 @@ impl Face {
             }
             let n = points.len() as f64;
             let spread = n * shh - sh * sh;
-            if n > 2.0 && spread.abs() > 1e-12 {
+            // Points all at one height (one circle, round a drilled hole's
+            // tip) don't say how the cone widens, only how wide it is there.
+            let level = spread.abs() <= (n * sr.abs() / n * 1e-4).powi(2);
+            if n > 2.0 && spread.abs() > 1e-12 && !level {
                 *slope = (n * shr - sh * sr) / spread;
                 *radius = (sr - *slope * sh) / n;
             } else if truthy(n) {
-                *slope = 0.0;
-                *radius = sr / n;
+                *radius = (sr - *slope * sh) / n;
             }
             self.surface.step[0] = angle_step(jmax(radius.abs(), 1e-6));
         }
@@ -1737,8 +1739,15 @@ pub(crate) fn sphere_surface(centre: Option<V3>, radius: f64, raw_a: Option<V3>,
     })
 }
 
+/// The angle round its tube at which a lemon or apple torus (one whose tube
+/// crosses the axis, as a revolved arc's does) meets the axis: a pole a face
+/// can end at.
+pub(crate) fn lemon_pole(major: f64, minor: f64) -> Option<f64> {
+    (major.abs() < minor.abs()).then(|| unsafe { acos(-major / minor.abs()) })
+}
+
 /// torusSurface.
-pub(crate) fn torus_surface(centre: Option<V3>, raw_normal: Option<V3>, raw_a: Option<V3>, major: f64, minor: f64, lemon: Option<(f64, bool)>) -> R<Face> {
+pub(crate) fn torus_surface(centre: Option<V3>, raw_normal: Option<V3>, raw_a: Option<V3>, major: f64, minor: f64, lemon: Option<f64>) -> R<Face> {
     let n = unit3(need(raw_normal)?);
     let a = match raw_a {
         Some(raw_a) => unit3(sub3(raw_a, scale3(n, dot3(raw_a, n)))),
@@ -1827,11 +1836,58 @@ pub(crate) fn spline_surface(numbers: &[f64]) -> SplineSurface {
     let to_u = |u: f64| if closed_u { ((u - u0) / (u1 - u0)) * TWO_PI } else { u };
     let to_v = |v: f64| if closed_v { ((v - v0) / (v1 - v0)) * TWO_PI } else { v };
     crate::spline_setup(handle, u0, u1, v0, v1, closed_u as u32, closed_v as u32);
+    // How far the surface bends along each parameter, by its control
+    // points: a thread's flank or a spring's wire goes round many times.
+    let points = &numbers[6 + nku + nkv..];
+    let (columns, rows) = (numbers[4 + nku + nkv] as usize, numbers[5 + nku + nkv] as usize);
+    let control = |i: usize, j: usize| -> V3 {
+        let at = (i * rows + j) * 5;
+        [points[at], points[at + 1], points[at + 2]]
+    };
+    let bend_u = (0..rows).map(|j| crate::turning((0..columns).map(move |i| control(i, j)))).fold(0.0, f64::max);
+    let bend_v = (0..columns).map(|i| crate::turning((0..rows).map(move |j| control(i, j)))).fold(0.0, f64::max);
+    let cells = |bend: f64, closed: bool| crate::pieces_for(bend, if closed { 48.0 } else { 16.0 });
+    let (cells_u, cells_v) = (cells(bend_u, closed_u), cells(bend_v, closed_v));
+    // Cells are all one size, so a rounded corner between flat sides needs
+    // them smaller than its bend shared out along the whole surface would.
+    let finer = |axis: usize, cells: f64| -> f64 {
+        let s = crate::spline(handle);
+        let ends = [[u0, u1], [v0, v1]];
+        let mut at = |t: f64, side: f64| {
+            let along = ends[axis][0] + (ends[axis][1] - ends[axis][0]) * t;
+            let other = ends[1 - axis][0] + (ends[1 - axis][1] - ends[1 - axis][0]) * side;
+            if axis == 0 { s.eval(along, other) } else { s.eval(other, along) }
+        };
+        let mut n = cells;
+        while n < cells * 4.0 && n < 1024.0 {
+            let mut coarse = false;
+            for side in [0.0, 0.5, 1.0] {
+                let mut a = at(0.0, side);
+                let mut k = 1.0;
+                while k <= n && !coarse {
+                    let b = at(k / n, side);
+                    let off = length3(sub3(at((k - 0.5) / n, side), scale3(add3(a, b), 0.5)));
+                    // More than 0.04 mm off, and a turn of over 7.5 degrees.
+                    coarse = off > 0.004 && off > distance3(a, b) * crate::TURN / 8.0;
+                    a = b;
+                    k += 1.0;
+                }
+            }
+            if !coarse {
+                break;
+            }
+            n *= 2.0;
+        }
+        n
+    };
+    let search = |cells: f64| if cells > 48.0 { cells as usize } else { 16 };
+    crate::spline_steps(handle, [search(cells_u), search(cells_v)]);
+    let (cells_u, cells_v) = (finer(0, cells_u), finer(1, cells_v));
     let flag = |b: bool| if b { 1.0 } else { 0.0 };
     SplineSurface {
         handle,
         periodic: [closed_u, closed_v],
-        step: [if closed_u { TWO_PI / 48.0 } else { (u1 - u0) / 16.0 }, if closed_v { TWO_PI / 48.0 } else { (v1 - v0) / 16.0 }],
+        step: [if closed_u { TWO_PI } else { u1 - u0 } / cells_u, if closed_v { TWO_PI } else { v1 - v0 } / cells_v],
         poles: [flag(pole_v[0]), to_v(v0), flag(pole_v[1]), to_v(v1), flag(pole_u[0]), to_u(u0), flag(pole_u[1]), to_u(u1)],
         derived: false,
     }

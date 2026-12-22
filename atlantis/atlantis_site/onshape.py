@@ -991,6 +991,55 @@ _SPLINES_SCRIPT = """function(context is Context, queries) {
 }"""
 
 
+# Where the given features' construction planes lie, one line each, in metres:
+#   P index originX originY originZ normalX normalY normalZ xX xY xZ
+# Only _plane_ids' checked ids are written into it.
+_PLANES_SCRIPT = """function(context is Context, queries) {
+	var out = [];
+	var ids = [%s];
+	for (var i = 0; i < size(ids); i += 1) {
+		var p;
+		try silent { p = evPlane(context, { "face" : qCreatedBy(makeId(ids[i]), EntityType.FACE) }); }
+		if (p == undefined) continue;
+		var line = "P " ~ toString(i);
+		for (var k = 0; k < 3; k += 1) line ~= " " ~ toString(p.origin[k] / meter);
+		for (var k = 0; k < 3; k += 1) line ~= " " ~ toString(p.normal[k]);
+		for (var k = 0; k < 3; k += 1) line ~= " " ~ toString(p.x[k]);
+		out = append(out, line);
+	}
+	return out;
+}"""
+# A Part Studio's first this many planes.
+_PLANE_LIMIT = 100
+
+
+def _plane_ids(response):
+	"""The (feature id, name) of each construction plane that is there."""
+	found = []
+	for feature in (response.get("features") if isinstance(response, dict) else None) or []:
+		if not isinstance(feature, dict) or feature.get("featureType") != "cPlane" or feature.get("suppressed"):
+			continue
+		fid = str(feature.get("featureId") or "")
+		if re.fullmatch(r"[A-Za-z0-9_+/-]{1,64}", fid):
+			found.append((fid, str(feature.get("name") or "Plane")[:120]))
+	return found[:_PLANE_LIMIT]
+
+
+def _planes(planes, answer):
+	"""Those planes with the origin (metres), normal and x direction that
+	_PLANES_SCRIPT gave; one it couldn't place is left out."""
+	out = []
+	for line in _spline_lines(answer):
+		words = line.split()
+		try:
+			index, numbers = int(words[1]), [float(v) for v in words[2:]]
+		except (ValueError, IndexError):
+			continue
+		if words[0] == "P" and 0 <= index < len(planes) and len(numbers) == 9 and all(math.isfinite(v) for v in numbers):
+			out.append({"name": planes[index][1], "origin": numbers[:3], "normal": numbers[3:6], "x": numbers[6:]})
+	return out
+
+
 def _spline_lines(answer):
 	"""The lines _SPLINES_SCRIPT returned, from Onshape's FeatureScript answer."""
 	result = answer.get("result") if isinstance(answer, dict) else None
@@ -1170,9 +1219,11 @@ def part_studio_features(caller, ref, tab):
 def part_studio_history(caller, ref, tab):
 	"""A Part Studio's feature list and its sketches' curves: two calls made
 	at the same time, only when a reviewer opens the timeline, kept per
-	version like everything else. Sketches are a nicety, so a failed sketch
-	read leaves them out rather than failing the feature list."""
-	key = f"onshape:history:{ref['did']}:{tab['id']}:{tab['microversion'] or ref['wvmid']}"
+	version like everything else. One with construction planes takes a third,
+	for where they lie. Sketches and planes are a nicety, so a failed read
+	leaves them out (saying so for sketches) rather than failing the feature
+	list."""
+	key = f"onshape:history:2:{ref['did']}:{tab['id']}:{tab['microversion'] or ref['wvmid']}"
 	cached = _remembered(key)
 	if cached is not None:
 		return cached
@@ -1185,13 +1236,21 @@ def part_studio_history(caller, ref, tab):
 		_remember_failure(key, features_answer)
 		raise features_answer
 	sketches_failed = isinstance(sketches_answer, OnshapeError)
+	planes = _plane_ids(features_answer)
+	planes_answer = None
+	if planes:
+		script = _PLANES_SCRIPT % ", ".join(f'"{fid}"' for fid, _ in planes)
+		[planes_answer] = caller.many([(f"/partstudios{base}/featurescript", {"rollbackBarIndex": "-1"}, {"script": script, "queries": {}})])
+	planes_failed = isinstance(planes_answer, OnshapeError)
 	history = {
 		"features": _features(features_answer),
 		"sketches": [] if sketches_failed else _sketches(sketches_answer),
+		"sketchesFailed": sketches_failed,
+		"planes": _planes(planes, planes_answer),
 	}
-	# Without its sketches (a refusal or a slow answer), kept only briefly,
-	# so the next look tries them again.
-	cache.set(key, history, FAILURE_TTL if sketches_failed else FROZEN_TTL)
+	# Without its sketches or planes (a refusal or a slow answer), kept only
+	# briefly, so the next look tries them again.
+	cache.set(key, history, FAILURE_TTL if sketches_failed or planes_failed else FROZEN_TTL)
 	return history
 
 

@@ -145,6 +145,54 @@ class OnshapePreviewTests(BaseTestCase):
 		self.assertEqual([f["name"] for f in features["features"]], ["Sketch 1", "Extrude 1"])
 		self.assertEqual(sum(path.endswith("/features") for path in answers.paths), 1)
 
+	def test_the_feature_list_brings_the_sketches_or_says_they_failed(self):
+		self.connect()
+		sketches = {"sketches": [{"sketch": "Sketch 1", "geomEntities": [
+			{"entityType": "lineSegment", "startPoint": [0, 0, 0], "endPoint": [0.01, 0, 0]},
+		]}]}
+		url = reverse("onshape_features", args=[self.project.id, PS])
+		for given, names, failed in ((onshape.OnshapeError("slow", "late"), [], True), (sketches, ["Sketch 1"], False)):
+			cache.clear()
+			def many(requests_):
+				return [given if path.endswith("/sketches") else answer(path, params) for path, params in requests_]
+			with self.subTest(failed=failed), patch.object(onshape.Caller, "many", side_effect=many):
+				history = self.client.get(url).json()
+				self.assertEqual([s["name"] for s in history["sketches"]], names)
+				self.assertEqual(history["sketchesFailed"], failed)
+				self.assertEqual(len(history["features"]), 2)
+
+	def test_the_feature_list_places_its_construction_planes(self):
+		self.connect()
+		features = {"features": [
+			{"featureType": "cPlane", "featureId": "FqT1_0", "name": "Plane 1"},
+			{"featureType": "cPlane", "featureId": "off", "name": "Off", "suppressed": True},
+			{"featureType": "cPlane", "featureId": 'x"]; bad', "name": "Odd id"},
+			{"featureType": "cPlane", "featureId": "Gone", "name": "Not placed"},
+		]}
+		placed = {"result": {"value": [{"value": "P 0 0 0 0.01 0 0 1 1 0 0"}, {"value": "P 7 0 0 0 0 0 1 1 0 0"}, {"value": "P 1 nan"}]}}
+		url = reverse("onshape_features", args=[self.project.id, PS])
+		late = onshape.OnshapeError("slow", "late")
+		plane = {"name": "Plane 1", "origin": [0, 0, 0.01], "normal": [0, 0, 1], "x": [1, 0, 0]}
+		for given, expected in ((late, []), (placed, [plane])):
+			cache.clear()
+			scripts = []
+
+			def many(requests_):
+				out = []
+				for path, params, *body in requests_:
+					if path.endswith("/featurescript"):
+						scripts.append(body[0]["script"])
+						out.append(given)
+					else:
+						out.append(features if path.endswith("/features") else answer(path, params))
+				return out
+			with self.subTest(expected=expected), patch.object(onshape.Caller, "many", side_effect=many):
+				history = self.client.get(url).json()
+				self.assertEqual(history["planes"], expected)
+				self.assertEqual(len(history["features"]), 4)
+				self.assertEqual(len(scripts), 1)
+				self.assertIn('var ids = ["FqT1_0", "Gone"];', scripts[0])
+
 	def test_an_assembly_shares_the_part_studio_its_tab_read(self):
 		self.connect()
 		answers = Answers()

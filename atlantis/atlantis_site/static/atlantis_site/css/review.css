@@ -3041,6 +3041,17 @@ html.rv-fusion-locked { overflow: hidden; }
 /* Section and overhang analysis panels. */
 .root-page .rv-fusion-segmented { display: flex; gap: 4px; margin-bottom: 8px; }
 .root-page .rv-fusion-segmented .rv-fusion-tool:last-child { margin-left: auto; }
+.root-page .rv-fusion-section-list {
+    width: 100%;
+    margin-bottom: 8px;
+    padding: 3px 6px;
+    border: 1px solid var(--fu-line);
+    border-radius: 3px;
+    background: var(--fu-panel);
+    color: var(--fu-ink);
+    font: inherit;
+}
+.root-page .rv-fusion-section-list[hidden] { display: none; }
 .root-page .rv-fusion-slider { width: 100%; margin: 2px 0 8px; accent-color: var(--fu-pick-line); }
 .root-page .rv-fusion-swatch {
     display: inline-block;

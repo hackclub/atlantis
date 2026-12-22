@@ -647,6 +647,15 @@ struct F {
     base: u32,
     spine: u32,
     range: u32,
+    end_param: u32,
+    start_param: u32,
+    end: u32,
+    start: u32,
+    direction: u32,
+    point_1: u32,
+    point_2: u32,
+    parm_1: u32,
+    parm_2: u32,
 }
 
 impl F {
@@ -710,6 +719,15 @@ impl F {
             base: n.id(b"base"),
             spine: n.id(b"spine"),
             range: n.id(b"range"),
+            end_param: n.id(b"end_param"),
+            start_param: n.id(b"start_param"),
+            end: n.id(b"end"),
+            start: n.id(b"start"),
+            direction: n.id(b"direction"),
+            point_1: n.id(b"point_1"),
+            point_2: n.id(b"point_2"),
+            parm_1: n.id(b"parm_1"),
+            parm_2: n.id(b"parm_2"),
         }
     }
 }
@@ -901,6 +919,14 @@ impl SplineCurve {
     fn count(&self) -> usize {
         self.n.points.len()
     }
+    /// The pieces it is drawn in: more where it winds.
+    fn pieces(&self) -> f64 {
+        crate::pieces_for(crate::turning(self.n.points.iter().map(|p| v3_of(&p.0))), jmin(512.0, jmax(16.0, (self.count() * 6) as f64)))
+    }
+    /// How far one of its coordinates moves in all, by its control points.
+    fn travel(&self, axis: usize) -> f64 {
+        self.n.points.windows(2).map(|w| (w[1].0.get(axis).copied().unwrap_or(0.0) - w[0].0.get(axis).copied().unwrap_or(0.0)).abs()).sum()
+    }
 }
 
 fn spline_curve_of(g: &Get, curve: &Node) -> Option<SplineCurve> {
@@ -995,6 +1021,80 @@ enum SurfAt {
     Sphere { centre: V3, axis: V3, x: V3, y: V3, radius: f64 },
     Torus { centre: V3, axis: V3, x: V3, y: V3, major: f64, minor: f64 },
     Spline(SplineSurf),
+    /// A curve moved along a line: C(u) + v D.
+    Swept { section: Box<CurveAt>, along: V3 },
+    /// A curve turned about an axis by v.
+    Spun { profile: Box<CurveAt>, base: V3, axis: V3 },
+    /// Another surface moved out along its normal, Pu x Pv.
+    Offset { under: Box<SurfAt>, distance: f64 },
+}
+
+/// A curve in Parasolid's own parameterisation.
+enum CurveAt {
+    Line { pvec: V3, direction: V3 },
+    Conic { centre: V3, x: V3, y: V3, a: f64, b: f64 },
+    Spline(SplineCurve),
+    On { surface: SurfAt, flat: SplineCurve },
+}
+
+impl CurveAt {
+    fn at(&self, t: f64) -> R<V3> {
+        Ok(match self {
+            CurveAt::Line { pvec, direction } => add3(*pvec, scale3(*direction, t)),
+            CurveAt::Conic { centre, x, y, a, b } => unsafe { add3(*centre, add3(scale3(*x, a * cos(t)), scale3(*y, b * sin(t)))) },
+            CurveAt::Spline(s) => v3_of(&s.at(t)?),
+            CurveAt::On { surface, flat } => {
+                let uv = flat.at(t)?;
+                surface.at(uv.first().copied().unwrap_or(f64::NAN), uv.get(1).copied().unwrap_or(f64::NAN))?
+            }
+        })
+    }
+
+    /// A small step of its parameter, and enough samples to see each of
+    /// its bends when it moves by `travel`.
+    fn step(&self) -> f64 {
+        match self {
+            CurveAt::Spline(s) | CurveAt::On { flat: s, .. } => (s.hi - s.lo) * 1e-6,
+            _ => 1e-6,
+        }
+    }
+    fn samples(&self, travel: f64) -> f64 {
+        match self {
+            CurveAt::Line { .. } => 0.0,
+            CurveAt::Conic { .. } => travel * 8.0,
+            CurveAt::Spline(s) => s.pieces(),
+            CurveAt::On { surface, flat } => surface.samples(flat),
+        }
+    }
+}
+
+fn curve_at(g: &Get, curve: Option<&Node>) -> R<Option<CurveAt>> {
+    let Some(c) = curve else { return Ok(None) };
+    let f = &g.f;
+    let need = |v: Option<V3>| v.ok_or(Thrown("undefined"));
+    let num = |field: u32| g.num(c, field).unwrap_or(f64::NAN);
+    Ok(if g.kind(c, b"TRIMMED_CURVE") {
+        curve_at(g, g.at(c, f.basis_curve))?
+    } else if g.kind(c, b"LINE") {
+        Some(CurveAt::Line { pvec: need(g.v3(c, f.pvec))?, direction: need(g.v3(c, f.direction))? })
+    } else if g.kind(c, b"CIRCLE") || g.kind(c, b"ELLIPSE") {
+        let x = unit3(need(g.v3(c, f.x_axis))?);
+        let y = cross3(unit3(need(g.v3(c, f.normal))?), x);
+        let circle = g.kind(c, b"CIRCLE");
+        let (a, b) = if circle { (num(f.radius), num(f.radius)) } else { (num(f.major_radius), num(f.minor_radius)) };
+        Some(CurveAt::Conic { centre: need(g.v3(c, f.centre))?, x, y, a, b })
+    } else if g.kind(c, b"B_CURVE") {
+        spline_curve_of(g, c).map(CurveAt::Spline)
+    } else if g.kind(c, b"SP_CURVE") {
+        let surface = surface_at(g, g.at(c, f.surface))?;
+        let flat = g.at(c, f.b_curve).and_then(|b| spline_curve_of(g, b));
+        match (surface, flat) {
+            (Some(surface), Some(flat)) => Some(CurveAt::On { surface, flat }),
+            _ => None,
+        }
+    } else {
+        None
+    })
 }
 
 impl SurfAt {
@@ -1013,7 +1113,54 @@ impl SurfAt {
                     add3(*centre, add3(scale3(*axis, minor * sin(v)), add3(scale3(*x, r * cos(u)), scale3(*y, r * sin(u)))))
                 }
                 SurfAt::Spline(s) => v3_of(&s.at(u, v)?),
+                SurfAt::Swept { section, along } => add3(section.at(u)?, scale3(*along, v)),
+                SurfAt::Spun { profile, base, axis } => {
+                    let q = sub3(profile.at(u)?, *base);
+                    let up = scale3(*axis, dot3(q, *axis));
+                    let x = sub3(q, up);
+                    add3(*base, add3(up, add3(scale3(x, cos(v)), scale3(cross3(*axis, x), sin(v)))))
+                }
+                SurfAt::Offset { under, distance } => {
+                    let [hu, hv] = under.steps();
+                    let pu = sub3(under.at(u + hu, v)?, under.at(u - hu, v)?);
+                    let pv = sub3(under.at(u, v + hv)?, under.at(u, v - hv)?);
+                    add3(under.at(u, v)?, scale3(unit3(cross3(pu, pv)), *distance))
+                }
             })
+        }
+    }
+
+    /// Small steps of its parameters.
+    fn steps(&self) -> [f64; 2] {
+        match self {
+            SurfAt::Spline(s) => {
+                let across = |k: &[f64]| (k[k.len() - 1] - k[0]) * 1e-6;
+                [across(&s.ku), across(&s.kv)]
+            }
+            SurfAt::Swept { section, .. } => [section.step(), 1e-6],
+            SurfAt::Spun { profile, .. } => [profile.step(), 1e-6],
+            SurfAt::Offset { under, .. } => under.steps(),
+            _ => [1e-6, 1e-6],
+        }
+    }
+
+    /// How many samples of a curve given by its parameters show each bend
+    /// it takes round the surface.
+    fn samples(&self, flat: &SplineCurve) -> f64 {
+        let round = |axis: usize| flat.travel(axis) * 8.0;
+        match self {
+            SurfAt::Plane { .. } => 0.0,
+            SurfAt::Cylinder { .. } | SurfAt::Cone { .. } => round(0),
+            SurfAt::Sphere { .. } | SurfAt::Torus { .. } => round(0) + round(1),
+            SurfAt::Spline(s) => {
+                let row = |j: usize| crate::turning(s.rows.iter().map(move |r| r[j].0));
+                let along = (0..s.rows[0].len()).map(row).fold(0.0, f64::max);
+                let across = s.rows.iter().map(|r| crate::turning(r.iter().map(|p| p.0))).fold(0.0, f64::max);
+                (along + across) * 8.0
+            }
+            SurfAt::Swept { section, .. } => section.samples(flat.travel(0)),
+            SurfAt::Spun { profile, .. } => profile.samples(flat.travel(0)) + round(1),
+            SurfAt::Offset { under, .. } => under.samples(flat),
         }
     }
 }
@@ -1048,6 +1195,16 @@ fn surface_at(g: &Get, surface: Option<&Node>) -> R<Option<SurfAt>> {
             Some(sp) => SurfAt::Spline(sp),
             None => return Ok(None),
         }
+    } else if g.kind(s, b"SWEPT_SURF") {
+        let Some(section) = curve_at(g, g.at(s, f.section))? else { return Ok(None) };
+        SurfAt::Swept { section: Box::new(section), along: need(g.v3(s, f.sweep))? }
+    } else if g.kind(s, b"SPUN_SURF") {
+        let Some(profile) = curve_at(g, g.at(s, f.profile))? else { return Ok(None) };
+        SurfAt::Spun { profile: Box::new(profile), base: need(g.v3(s, f.base))?, axis: unit3(need(g.v3(s, f.axis))?) }
+    } else if g.kind(s, b"OFFSET_SURF") {
+        let Some(under) = g.at(s, f.surface) else { return Ok(None) };
+        let Some(at) = surface_at(g, Some(under))? else { return Ok(None) };
+        SurfAt::Offset { under: Box::new(at), distance: num(f.offset) * natural_sign(g, under) }
     } else {
         return Ok(None);
     }))
@@ -1079,24 +1236,20 @@ fn edge_run(g: &Get, edge: Option<&Node>) -> R<Option<Vec<V3>>> {
             end = forward;
         }
     }
-    let mut curve = g.at(edge, f.curve);
-    // A tolerant edge has no curve of its own; its fins' curves stand in.
+    if let Some(points) = curve_run(g, g.at(edge, f.curve), start, end, true)? {
+        return Ok(Some(points));
+    }
+    // A tolerant edge has no curve of its own; its fins' curves stand in,
+    // the first that can be read. Each runs its own fin's way.
     let mut fi = fin;
     let mut n = 0;
-    while curve.is_none() && fi.is_some() && n < 8 {
-        curve = g.at(fi.unwrap(), f.curve);
-        fi = g.at(fi.unwrap(), f.other);
-        n += 1;
-    }
-    let sense = !curve.is_some_and(|c| g.is(c, f.sense, b"-"));
-    // A trimmed curve runs as the curve it trims.
-    if let Some(c) = curve {
-        if g.kind(c, b"TRIMMED_CURVE") {
-            curve = g.at(c, f.basis_curve);
+    while let (Some(at), true) = (fi, n < 8) {
+        let along = g.is(at, f.sense, b"-") == fin.is_some_and(|x| g.is(x, f.sense, b"-"));
+        if let Some(points) = curve_run(g, g.at(at, f.curve), start, end, along)? {
+            return Ok(Some(points));
         }
-    }
-    if let Some(points) = curve_run(g, curve, start, end, sense)? {
-        return Ok(Some(points));
+        fi = g.at(at, f.other);
+        n += 1;
     }
     Ok(match (start, end) {
         (Some(s), Some(e)) => Some(vec![s, e]),
@@ -1104,10 +1257,35 @@ fn edge_run(g: &Get, edge: Option<&Node>) -> R<Option<Vec<V3>>> {
     })
 }
 
-fn curve_run(g: &Get, curve: Option<&Node>, start: Option<V3>, end: Option<V3>, sense: bool) -> R<Option<Vec<V3>>> {
+/// curveRun: the run of a curve from `start` to `end`; `along` is whether
+/// the edge goes the curve's way (known for sure only from its ends).
+fn curve_run(g: &Get, curve: Option<&Node>, start: Option<V3>, end: Option<V3>, along: bool) -> R<Option<Vec<V3>>> {
     let f = &g.f;
-    let Some(curve) = curve else { return Ok(None) };
+    let Some(mut curve) = curve else { return Ok(None) };
     let ring = start.is_none() || end.is_none();
+    let mut sense = !g.is(curve, f.sense, b"-");
+    if g.kind(curve, b"TRIMMED_CURVE") {
+        // It goes from parm_1 to parm_2 of the curve it trims, which is
+        // backwards for one whose own sense is reversed.
+        let trimmed = curve;
+        let Some(basis) = g.at(trimmed, f.basis_curve) else { return Ok(None) };
+        curve = basis;
+        sense = match (g.num(trimmed, f.parm_1), g.num(trimmed, f.parm_2)) {
+            (Some(a), Some(b)) if a != b => a < b,
+            _ => sense != g.is(basis, f.sense, b"-"),
+        };
+        let mut same = along;
+        if let (Some(s), Some(e), Some(p), Some(q)) = (start, end, g.v3(trimmed, f.point_1), g.v3(trimmed, f.point_2)) {
+            let forward = distance3(s, p) + distance3(e, q);
+            let backward = distance3(s, q) + distance3(e, p);
+            if (forward - backward).abs() > 1e-9 {
+                same = forward < backward;
+            }
+        }
+        sense = sense == same;
+    } else {
+        sense = sense == along;
+    }
     let need = |v: Option<V3>| v.ok_or(Thrown("undefined"));
     if g.kind(curve, b"LINE") {
         return Ok(if ring { None } else { Some(vec![start.unwrap(), end.unwrap()]) });
@@ -1146,101 +1324,268 @@ fn curve_run(g: &Get, curve: Option<&Node>, start: Option<V3>, end: Option<V3>, 
     }
     if g.kind(curve, b"B_CURVE") {
         let Some(spline) = spline_curve_of(g, curve) else { return Ok(None) };
-        let pieces = jmin(512.0, jmax(16.0, (spline.count() * 6) as f64));
         let at = |t: f64| spline.at(t).map(|p| v3_of(&p));
-        return Ok(Some(parametric_run(spline.lo, spline.hi, &at, start, end, sense, pieces)?));
+        return Ok(Some(parametric_run(spline.lo, spline.hi, &at, start, end, sense, spline.pieces())?.0));
     }
     if g.kind(curve, b"INTERSECTION") {
-        let Some(chart) = g.at(curve, f.chart) else { return Ok(None) };
-        let Some(Val::List(list)) = chart.get(f.hvec) else { return Ok(None) };
-        let chart: Vec<V3> = list.iter().map(|v| if let Val::Nums(p) = v { v3_of(p) } else { [f64::NAN; 3] }).collect();
+        let Some(chart) = chart_of(g, curve) else { return Ok(None) };
         if chart.len() < 2 {
             return Ok(None);
         }
+        let between = Between::of(g, curve, &chart);
         if ring {
-            return Ok(Some(if sense { chart } else { chart.into_iter().rev().collect() }));
+            let whole = between.follow(chart);
+            return Ok(Some(if sense { whole } else { whole.into_iter().rev().collect() }));
         }
-        let nearest = |p: V3| {
-            let mut best = 0;
-            for (k, &q) in chart.iter().enumerate() {
-                if distance3(q, p) < distance3(chart[best], p) {
-                    best = k;
-                }
-            }
-            best as i64
-        };
         let (start, end) = (start.unwrap(), end.unwrap());
-        let mut i0 = nearest(start);
-        let mut i1 = nearest(end);
-        let mut run = Vec::new();
-        let len = chart.len() as i64;
-        let closed = distance3(chart[0], chart[chart.len() - 1]) < 1e-9;
-        if !closed {
-            if i0 < i1 {
-                for k in i0 + 1..i1 {
-                    run.push(chart[k as usize]);
-                }
-            } else {
-                let mut k = i0 - 1;
-                while k > i1 {
-                    run.push(chart[k as usize]);
-                    k -= 1;
+        let last = chart.len() - 1;
+        // Where along the chart a point is: its piece, and how far along it.
+        let nearest = |p: V3| {
+            let (mut best, mut miss) = (0.0, f64::INFINITY);
+            for k in 0..last {
+                let step = sub3(chart[k + 1], chart[k]);
+                let long = dot3(step, step);
+                let part = if long > 0.0 { jmin(1.0, jmax(0.0, dot3(sub3(p, chart[k]), step) / long)) } else { 0.0 };
+                let d = distance3(add3(chart[k], scale3(step, part)), p);
+                if d < miss - 1e-12 {
+                    (best, miss) = (k as f64 + part, d);
                 }
             }
-        } else if sense {
-            if i1 < i0 {
-                i1 += len - 1;
-            }
-            for k in i0 + 1..i1 {
-                run.push(chart[(k % (len - 1)) as usize]);
-            }
-        } else {
-            if i1 > i0 {
-                i0 += len - 1;
-            }
-            let mut k = i0 - 1;
-            while k > i1 {
-                run.push(chart[(k % (len - 1)) as usize]);
-                k -= 1;
+            best
+        };
+        let (mut t0, mut t1) = (nearest(start), nearest(end));
+        let closed = last > 2 && meets(chart[0], chart[last]);
+        let round = last as f64;
+        // Less than this apart (of one piece) is the same place.
+        const SAME: f64 = 1e-6;
+        let forward = if closed { sense } else { t0 <= t1 };
+        if closed {
+            if forward && t1 < t0 + SAME {
+                t1 += round;
+            } else if !forward && t0 < t1 + SAME {
+                t0 += round;
             }
         }
         let mut out = vec![start];
+        let (from, to) = if forward { (t0, t1) } else { (t1, t0) };
+        let mut run: Vec<V3> = Vec::new();
+        let mut k = (from + SAME).ceil();
+        while k < to - SAME {
+            let at = k as usize;
+            run.push(chart[if closed { at % last } else { at }]);
+            k += 1.0;
+        }
+        if !forward {
+            run.reverse();
+        }
         out.extend(run);
         out.push(end);
-        return Ok(Some(out));
+        return Ok(Some(between.follow(out)));
     }
     if g.kind(curve, b"SP_CURVE") {
         let on = surface_at(g, g.at(curve, f.surface))?;
         let flat = g.at(curve, f.b_curve);
         let spline = flat.and_then(|fl| spline_curve_of(g, fl));
         let (Some(on), Some(spline)) = (on, spline) else { return Ok(None) };
-        let pieces = jmin(512.0, jmax(16.0, (spline.count() * 6) as f64));
-        let at = |t: f64| -> R<V3> {
-            let uv = spline.at(t)?;
-            on.at(uv.first().copied().unwrap_or(f64::NAN), uv.get(1).copied().unwrap_or(f64::NAN))
+        let (lo, hi) = (spline.lo, spline.hi);
+        let run = |on: &SurfAt| -> R<(Vec<V3>, f64)> {
+            let at = |t: f64| -> R<V3> {
+                let uv = spline.at(t)?;
+                on.at(uv.first().copied().unwrap_or(f64::NAN), uv.get(1).copied().unwrap_or(f64::NAN))
+            };
+            let least = jmin(512.0, jmax(16.0, (spline.count() * 6) as f64));
+            let samples = jmin(4096.0, jmax(least, on.samples(&spline).ceil())) as usize;
+            let seen: Vec<V3> = (0..=samples).map(|k| at(lo + ((hi - lo) * k as f64) / samples as f64)).collect::<R<_>>()?;
+            parametric_run(lo, hi, &at, start, end, sense, crate::pieces_for(crate::turning(seen.iter().copied()), least))
         };
-        return Ok(Some(parametric_run(spline.lo, spline.hi, &at, start, end, sense, pieces)?));
+        let (points, miss) = run(&on)?;
+        // A surface made from others is only trusted where its curve does
+        // run between the edge's ends (to 0.1 mm).
+        const TRUSTED: f64 = 1e-4;
+        return Ok(match on {
+            SurfAt::Offset { under, distance } if miss > 1e-6 => {
+                let (other, other_miss) = run(&SurfAt::Offset { under, distance: -distance })?;
+                let (points, miss) = if other_miss < miss { (other, other_miss) } else { (points, miss) };
+                (miss <= TRUSTED).then_some(points)
+            }
+            SurfAt::Swept { .. } | SurfAt::Spun { .. } => (miss <= TRUSTED).then_some(points),
+            _ => Some(points),
+        });
     }
     Ok(None)
 }
 
-/// parametricRun: the run of a curve given as a function of its parameter.
-fn parametric_run(lo: f64, hi: f64, at: &dyn Fn(f64) -> R<V3>, start: Option<V3>, end: Option<V3>, sense: bool, pieces: f64) -> R<Vec<V3>> {
-    let span = hi - lo;
-    let closed = distance3(at(lo)?, at(hi)?) < 1e-9;
-    let nearest = |p: V3| -> R<f64> {
-        let samples = 400.0;
-        let mut best = 0.0;
-        let mut best_distance = f64::INFINITY;
-        let mut k = 0.0;
-        while k <= samples {
-            let d = distance3(at(lo + (span * k) / samples)?, p);
-            if d < best_distance {
-                best_distance = d;
-                best = k;
-            }
-            k += 1.0;
+/// Whether a curve's ends are one point: Parasolid's own tolerance is
+/// 1e-8 m, which each end can be out by.
+fn meets(a: V3, b: V3) -> bool {
+    distance3(a, b) < 1e-7
+}
+
+/// An intersection curve's chart: points along it, sometimes only one or two
+/// between its ends however far it bends.
+fn chart_of(g: &Get, curve: &Node) -> Option<Vec<V3>> {
+    let Val::List(list) = g.at(curve, g.f.chart)?.get(g.f.hvec)? else { return None };
+    Some(list.iter().map(|v| if let Val::Nums(p) = v { v3_of(p) } else { [f64::NAN; 3] }).collect())
+}
+
+/// How far a point is from a surface, for those with a formula for it.
+enum Level {
+    Plane { pvec: V3, normal: V3 },
+    Cone { pvec: V3, axis: V3, radius: f64, sine: f64, cosine: f64 },
+    Sphere { centre: V3, radius: f64 },
+    Torus { centre: V3, axis: V3, major: f64, minor: f64 },
+    Offset { under: Box<Level>, distance: f64 },
+}
+
+impl Level {
+    fn of(g: &Get, surface: Option<&Node>) -> Option<Level> {
+        let s = surface?;
+        let f = &g.f;
+        let num = |field: u32| g.num(s, field).unwrap_or(f64::NAN);
+        if g.kind(s, b"PLANE") {
+            return Some(Level::Plane { pvec: g.v3(s, f.pvec)?, normal: unit3(g.v3(s, f.normal)?) });
         }
+        if g.kind(s, b"SPHERE") {
+            return Some(Level::Sphere { centre: g.v3(s, f.centre)?, radius: num(f.radius) });
+        }
+        if g.kind(s, b"OFFSET_SURF") {
+            let under = g.at(s, f.surface)?;
+            return Some(Level::Offset { under: Box::new(Level::of(g, Some(under))?), distance: num(f.offset) * natural_sign(g, under) });
+        }
+        if g.kind(s, b"CYLINDER") {
+            return Some(Level::Cone { pvec: g.v3(s, f.pvec)?, axis: unit3(g.v3(s, f.axis)?), radius: num(f.radius), sine: 0.0, cosine: 1.0 });
+        }
+        if g.kind(s, b"CONE") {
+            return Some(Level::Cone { pvec: g.v3(s, f.pvec)?, axis: unit3(g.v3(s, f.axis)?), radius: num(f.radius), sine: num(f.sin_half_angle), cosine: num(f.cos_half_angle) });
+        }
+        if g.kind(s, b"TORUS") {
+            return Some(Level::Torus { centre: g.v3(s, f.centre)?, axis: unit3(g.v3(s, f.axis)?), major: num(f.major_radius), minor: num(f.minor_radius).abs() });
+        }
+        None
+    }
+
+    fn at(&self, p: V3) -> f64 {
+        // How far along an axis a point is, and how far from it.
+        let round = |origin: V3, axis: V3| {
+            let q = sub3(p, origin);
+            let h = dot3(q, axis);
+            (h, length3(sub3(q, scale3(axis, h))))
+        };
+        match self {
+            Level::Plane { pvec, normal } => dot3(sub3(p, *pvec), *normal),
+            Level::Cone { pvec, axis, radius, sine, cosine } => {
+                let (h, r) = round(*pvec, *axis);
+                (r - radius) * cosine - h * sine
+            }
+            Level::Sphere { centre, radius } => distance3(p, *centre) - radius,
+            Level::Torus { centre, axis, major, minor } => {
+                let (h, r) = round(*centre, *axis);
+                length3([r - major, h, 0.0]) - minor
+            }
+            Level::Offset { under, distance } => under.at(p) - distance,
+        }
+    }
+
+    fn slope(&self, p: V3) -> V3 {
+        const H: f64 = 1e-6;
+        [0, 1, 2].map(|k| {
+            let (mut a, mut b) = (p, p);
+            a[k] += H;
+            b[k] -= H;
+            (self.at(a) - self.at(b)) / (2.0 * H)
+        })
+    }
+}
+
+/// The two surfaces an intersection curve lies on, to put points on it
+/// between its chart's.
+struct Between(Option<[Level; 2]>);
+
+impl Between {
+    fn of(g: &Get, curve: &Node, chart: &[V3]) -> Between {
+        let find = || -> Option<[Level; 2]> {
+            let on = g.nums(curve, g.f.surface)?;
+            let level = |k: usize| Level::of(g, g.node(on.get(k).copied()));
+            let both = [level(0)?, level(1)?];
+            // Only where the chart does lie on both.
+            chart.iter().all(|&p| both.iter().all(|s| s.at(p).abs() < 1e-6)).then_some(both)
+        };
+        Between(find())
+    }
+
+    /// The curve's point half way from a to b.
+    fn middle(&self, a: V3, b: V3) -> Option<V3> {
+        let [s, t] = self.0.as_ref()?;
+        let along = sub3(b, a);
+        let long = length3(along);
+        let along = scale3(along, 1.0 / long);
+        let half = scale3(add3(a, b), 0.5);
+        let mut p = half;
+        for _ in 0..12 {
+            let (n, m) = (s.slope(p), t.slope(p));
+            let [e, f, d] = [s.at(p), t.at(p), dot3(sub3(p, half), along)];
+            if e.abs() < 1e-10 && f.abs() < 1e-10 {
+                return (length3(sub3(p, half)) < long * 0.6).then_some(p);
+            }
+            let across = cross3(m, along);
+            let whole = dot3(n, across);
+            // Surfaces that only touch don't say where they do.
+            if !(whole.abs() > 1e-3) {
+                return None;
+            }
+            let back = add3(scale3(across, e), add3(scale3(cross3(along, n), f), scale3(cross3(n, m), d)));
+            p = sub3(p, scale3(back, 1.0 / whole));
+        }
+        None
+    }
+
+    /// A run of points along the curve, with more where it bends.
+    fn follow(&self, points: Vec<V3>) -> Vec<V3> {
+        if self.0.is_none() || points.len() > 4096 {
+            return points;
+        }
+        let mut out = vec![points[0]];
+        for pair in points.windows(2) {
+            self.bend(pair[0], pair[1], 6, &mut out);
+            out.push(pair[1]);
+        }
+        out
+    }
+
+    fn bend(&self, a: V3, b: V3, deeper: u32, out: &mut Vec<V3>) {
+        let long = distance3(a, b);
+        if deeper == 0 || !(long > 1e-6) {
+            return;
+        }
+        let Some(p) = self.middle(a, b) else { return };
+        let off = distance3(p, scale3(add3(a, b), 0.5));
+        // An arc of TURN is this far off its chord; and none by 0.02 mm.
+        if off < long * crate::TURN / 8.0 && off < 2e-5 {
+            return;
+        }
+        self.bend(a, p, deeper - 1, out);
+        out.push(p);
+        self.bend(p, b, deeper - 1, out);
+    }
+}
+
+/// parametricRun: the run of a curve given as a function of its parameter,
+/// and how far its ends are from the edge's.
+fn parametric_run(lo: f64, hi: f64, at: &dyn Fn(f64) -> R<V3>, start: Option<V3>, end: Option<V3>, sense: bool, pieces: f64) -> R<(Vec<V3>, f64)> {
+    let span = hi - lo;
+    let closed = meets(at(lo)?, at(hi)?);
+    // One that winds is sampled finely enough to tell its turns apart, and
+    // each turn that comes near is looked at.
+    let winds = pieces * 4.0 > 400.0;
+    let samples = if winds { pieces * 4.0 } else { 400.0 };
+    let mut seen = Vec::with_capacity(samples as usize + 1);
+    let mut k = 0.0;
+    while k <= samples {
+        seen.push(at(lo + (span * k) / samples)?);
+        k += 1.0;
+    }
+    let refine = |p: V3, best: usize| -> R<f64> {
+        let best = best as f64;
         let mut a = lo + (span * jmax(0.0, best - 1.0)) / samples;
         let mut b = lo + (span * jmin(samples, best + 1.0)) / samples;
         for _ in 0..50 {
@@ -1253,6 +1598,29 @@ fn parametric_run(lo: f64, hi: f64, at: &dyn Fn(f64) -> R<V3>, start: Option<V3>
             }
         }
         Ok((a + b) / 2.0)
+    };
+    let nearest = |p: V3| -> R<f64> {
+        let far: Vec<f64> = seen.iter().map(|&q| distance3(q, p)).collect();
+        let mut best = 0;
+        for (k, &d) in far.iter().enumerate() {
+            if d < far[best] {
+                best = k;
+            }
+        }
+        let mut t = refine(p, best)?;
+        if winds {
+            let mut miss = distance3(at(t)?, p);
+            let mut dips: Vec<usize> = (0..far.len()).filter(|&k| k != best && (k == 0 || far[k] <= far[k - 1]) && (k + 1 == far.len() || far[k] <= far[k + 1])).collect();
+            dips.sort_by(|&a, &b| far[a].total_cmp(&far[b]));
+            for k in dips.into_iter().take(6) {
+                let other = refine(p, k)?;
+                let d = distance3(at(other)?, p);
+                if d < miss - 1e-8 {
+                    (t, miss) = (other, d);
+                }
+            }
+        }
+        Ok(t)
     };
     let (t0, t1);
     match (start, end) {
@@ -1275,6 +1643,10 @@ fn parametric_run(lo: f64, hi: f64, at: &dyn Fn(f64) -> R<V3>, start: Option<V3>
         }
     }
     let wrap = |t: f64| if closed { lo + ((((t - lo) % span) + span) % span) } else { t };
+    let mut miss = 0.0;
+    if let (Some(s), Some(e)) = (start, end) {
+        miss = jmax(distance3(at(wrap(t0))?, s), distance3(at(wrap(t1))?, e));
+    }
     let mut out = vec![match start {
         Some(s) => s,
         None => at(wrap(t0))?,
@@ -1288,7 +1660,7 @@ fn parametric_run(lo: f64, hi: f64, at: &dyn Fn(f64) -> R<V3>, start: Option<V3>
         Some(e) => e,
         None => at(wrap(t1))?,
     });
-    Ok(out)
+    Ok((out, miss))
 }
 
 // ---------- faces ----------
@@ -1309,7 +1681,7 @@ fn with(node: &Node, field: u32, value: Val) -> Node {
     n
 }
 
-fn face_surface(g: &Get, surface: Option<&Node>, inward: bool) -> R<FaceSurface> {
+fn face_surface(g: &Get, surface: Option<&Node>) -> R<FaceSurface> {
     let f = &g.f;
     let Some(s) = surface else { return Ok(FaceSurface::Nothing) };
     let num = |field: u32| g.num(s, field).unwrap_or(f64::NAN);
@@ -1337,7 +1709,7 @@ fn face_surface(g: &Get, surface: Option<&Node>, inward: bool) -> R<FaceSurface>
         let (centre, axis, x_axis) = (g.v3(s, f.centre), g.v3(s, f.axis), g.v3(s, f.x_axis));
         return Ok(FaceSurface::Make(Box::new(move |_| {
             let pole = unsafe { acos(jmax(-1.0, jmin(1.0, -major / minor))) };
-            crate::brep::torus_surface(Some(scale3(centre?, CM)), axis, x_axis, major * CM, minor * CM, Some((pole, inward))).ok()
+            crate::brep::torus_surface(Some(scale3(centre?, CM)), axis, x_axis, major * CM, minor * CM, Some(pole)).ok()
         })));
     }
     if g.kind(s, b"B_SURFACE") {
@@ -1379,7 +1751,8 @@ fn natural_sign(g: &Get, surface: &Node) -> f64 {
 }
 
 /// offsetSurface: an offset of a plane, cylinder, cone, sphere or torus is
-/// another of the same.
+/// another of the same; any other is measured from the one it is an offset
+/// of.
 fn offset_surface(g: &Get, surface: &Node) -> R<FaceSurface> {
     let f = &g.f;
     let Some(under) = g.at(surface, f.surface) else { return Ok(FaceSurface::Nothing) };
@@ -1397,9 +1770,28 @@ fn offset_surface(g: &Get, surface: &Node) -> R<FaceSurface> {
         // Moved out along its normal: the same half angle, a wider radius.
         with(under, f.radius, Val::Num(num(f.radius) + d / num(f.cos_half_angle)))
     } else {
-        return Ok(FaceSurface::Nothing);
+        let FaceSurface::Make(make) = face_surface(g, Some(under))? else { return Ok(FaceSurface::Nothing) };
+        return Ok(FaceSurface::Make(Box::new(move |loops| {
+            let face = make(loops)?;
+            let (Shape::Spline { handle, .. } | Shape::Grid { handle, .. }) = face.surface.shape else { return None };
+            // Out along its normal, or whichever way its edges lie.
+            let missed = |distance: f64| {
+                crate::offset_surface(handle, distance * CM);
+                loops.iter().flatten().map(|&p| face.surface.miss(p)).fold(0.0, f64::max)
+            };
+            let there = missed(d);
+            let mut miss = there;
+            if there > 1e-3 {
+                miss = missed(-d);
+                if !(miss < there) {
+                    miss = missed(d);
+                }
+            }
+            // Within half a millimetre, or it isn't the surface.
+            (miss <= 0.05).then(|| orient(face, loops))
+        })));
     };
-    face_surface(g, Some(&moved), false)
+    face_surface(g, Some(&moved))
 }
 
 /// wholeCurve: sample points along a whole curve, in metres.
@@ -1411,7 +1803,7 @@ fn whole_curve(g: &Get, curve: Option<&Node>) -> R<Option<Vec<V3>>> {
     }
     if g.kind(curve, b"B_CURVE") {
         let Some(s) = spline_curve_of(g, curve) else { return Ok(None) };
-        let n = jmin(1024.0, jmax(32.0, (s.count() * 8) as f64)) as usize;
+        let n = jmin(4096.0, jmax(32.0, (s.count() * 8) as f64)) as usize;
         let mut out = Vec::with_capacity(n + 1);
         for k in 0..=n {
             out.push(v3_of(&s.at(s.lo + ((s.hi - s.lo) * k as f64) / n as f64)?));
@@ -1419,15 +1811,13 @@ fn whole_curve(g: &Get, curve: Option<&Node>) -> R<Option<Vec<V3>>> {
         return Ok(Some(out));
     }
     if g.kind(curve, b"INTERSECTION") {
-        let Some(chart) = g.at(curve, f.chart) else { return Ok(None) };
-        return Ok(match chart.get(f.hvec) {
-            Some(Val::List(list)) => Some(list.iter().map(|v| if let Val::Nums(p) = v { v3_of(p) } else { [f64::NAN; 3] }).collect()),
-            Some(Val::Nums(v)) => Some(v.iter().map(|_| [f64::NAN; 3]).collect()),
-            _ => None,
-        });
+        return Ok(chart_of(g, curve).filter(|c| c.len() > 1).map(|chart| Between::of(g, curve, &chart).follow(chart)));
     }
     if g.kind(curve, b"CIRCLE") || g.kind(curve, b"ELLIPSE") {
-        return curve_run(g, Some(curve), None, None, true);
+        return curve_run(g, Some(curve), None, None, !g.is(curve, f.sense, b"-"));
+    }
+    if g.kind(curve, b"SP_CURVE") {
+        return curve_run(g, Some(curve), None, None, !g.is(curve, f.sense, b"-"));
     }
     Ok(None)
 }
@@ -1439,7 +1829,8 @@ fn grid_surface(numbers: Vec<f64>, u: [f64; 2], v: [f64; 2], u_periodic: bool, v
     HANDLES.with(|h| h.borrow_mut().push(handle));
     let to_u = |x: f64| if u_periodic { ((x - u[0]) / (u[1] - u[0])) * TWO_PI } else { x };
     let to_v = |x: f64| if v_periodic { ((x - v[0]) / (v[1] - v[0])) * TWO_PI } else { x };
-    let step = [if u_periodic { PI / 24.0 } else { (to_u(u[1]) - to_u(u[0])) / 24.0 }, if v_periodic { PI / 24.0 } else { (to_v(v[1]) - to_v(v[0])) / 24.0 }];
+    let cells = crate::grid_cells(handle, if u_periodic { 48.0 } else { 24.0 });
+    let step = [if u_periodic { TWO_PI / cells } else { (to_u(u[1]) - to_u(u[0])) / cells }, if v_periodic { PI / 24.0 } else { (to_v(v[1]) - to_v(v[0])) / 24.0 }];
     Face::other(Surface { shape: Shape::Grid { handle, sign: 1.0 }, periodic: [u_periodic, v_periodic], step, outside: 0.0 })
 }
 
@@ -1513,7 +1904,7 @@ fn swept_surface(g: &Get, surface: &Node) -> R<FaceSurface> {
     if !(total > 0.0) {
         return Ok(FaceSurface::Nothing);
     }
-    let closed = distance3(section[0], section[section.len() - 1]) < 1e-9;
+    let closed = meets(section[0], section[section.len() - 1]);
     Ok(FaceSurface::Make(Box::new(move |loops| {
         let reach: Vec<f64> = loops.iter().flatten().map(|&p| dot3(sub3(scale3(p, 1.0 / CM), section[0]), along) / dot3(along, along)).collect();
         let lo = min_all(&reach) - 1e-3;
@@ -1526,7 +1917,24 @@ fn swept_surface(g: &Get, surface: &Node) -> R<FaceSurface> {
 /// spunSurface: a curve turned about an axis.
 fn spun_surface(g: &Get, surface: &Node) -> R<FaceSurface> {
     let f = &g.f;
-    let Some(profile) = whole_curve(g, g.at(surface, f.profile))? else { return Ok(FaceSurface::Nothing) };
+    // Only the part of the curve that is turned: a circle through the axis
+    // goes half way round.
+    let part = |from: Option<f64>, to: Option<f64>| -> R<Option<Vec<V3>>> {
+        let (Some(from), Some(to), Some(a), Some(b)) = (from, to, g.v3(surface, f.start), g.v3(surface, f.end)) else { return Ok(None) };
+        let Some(curve) = curve_at(g, g.at(surface, f.profile))? else { return Ok(None) };
+        if !(from < to) || !meets(curve.at(from)?, a) || !meets(curve.at(to)?, b) {
+            return Ok(None);
+        }
+        let n = jmin(4096.0, jmax(48.0, curve.samples(to - from))).ceil() as usize;
+        (0..=n).map(|k| curve.at(from + ((to - from) * k as f64) / n as f64)).collect::<R<_>>().map(Some)
+    };
+    let profile = match part(g.num(surface, f.start_param), g.num(surface, f.end_param))? {
+        Some(points) => points,
+        None => match whole_curve(g, g.at(surface, f.profile))? {
+            Some(points) => points,
+            None => return Ok(FaceSurface::Nothing),
+        },
+    };
     if profile.len() < 2 {
         return Ok(FaceSurface::Nothing);
     }
@@ -1538,6 +1946,7 @@ fn spun_surface(g: &Get, surface: &Node) -> R<FaceSurface> {
     if !(total > 0.0) {
         return Ok(FaceSurface::Nothing);
     }
+    let closed = meets(profile[0], profile[profile.len() - 1]);
     // The profile as heights along the axis and distances from it.
     let flat: Vec<Vec<f64>> = profile
         .iter()
@@ -1551,7 +1960,7 @@ fn spun_surface(g: &Get, surface: &Node) -> R<FaceSurface> {
     extra.extend_from_slice(&axis);
     extra.extend_from_slice(&x);
     extra.extend_from_slice(&y);
-    Ok(FaceSurface::Make(Box::new(move |loops| Some(orient(grid_surface(grid_numbers(1.0, [0.0, total], [0.0, TWO_PI], false, true, &flat, &lengths, &extra), [0.0, total], [0.0, TWO_PI], false, true), loops)))))
+    Ok(FaceSurface::Make(Box::new(move |loops| Some(orient(grid_surface(grid_numbers(1.0, [0.0, total], [0.0, TWO_PI], closed, true, &flat, &lengths, &extra), [0.0, total], [0.0, TWO_PI], closed, true), loops)))))
 }
 
 /// blendSurface: a rolling-ball blend.
@@ -1568,7 +1977,7 @@ fn blend_surface(g: &Get, surface: &Node) -> R<FaceSurface> {
         return Ok(FaceSurface::Nothing);
     }
     let (lengths, total) = lengths_of(&spine);
-    let closed = distance3(spine[0], spine[spine.len() - 1]) < 1e-9;
+    let closed = meets(spine[0], spine[spine.len() - 1]);
     // A frame carried along the spine without twisting.
     let last = spine.len() - 1;
     let tangents: Vec<V3> = (0..spine.len()).map(|k| unit3(sub3(spine[(k + 1).min(last)], spine[k.saturating_sub(1)]))).collect();
@@ -1662,7 +2071,7 @@ pub fn mesh_bodies(nodes: &Nodes, names: &mut Names) -> R<Vec<BodyMesh>> {
         // Whether the face's outside is the other side of its surface from
         // the surface's own normal.
         let inward = (g.is(face, f.sense, b"-") != surface.is_some_and(|s| g.is(s, f.sense, b"-"))) != reversed;
-        let (desc, make) = match face_surface(&g, surface, inward)? {
+        let (desc, make) = match face_surface(&g, surface)? {
             FaceSurface::Nothing => (None, None),
             FaceSurface::Desc(d) => (Some(d), None),
             FaceSurface::Make(m) => (None, Some(m)),
