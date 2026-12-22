@@ -23,6 +23,7 @@ expects: order (stamped by _order_rows), pending
                 {% elif order.item.kind == "saver_current" or order.item.kind == "saver_past" %}<span class="rv-chip rv-chip-quiet ff-kind">streak saver</span>{% endif %}
                 {% if order.user_notes %}<span class="ff-note"><span class="ff-note-label">Buyer</span>{{ order.user_notes }}</span>{% endif %}
                 {% if order.admin_notes %}<span class="ff-note ff-note-admin"><span class="ff-note-label">Admin</span>{{ order.admin_notes }}</span>{% endif %}
+                {% if order.status == "F" and order.tracking_number %}<span class="ff-note"><span class="ff-note-label">Tracking</span><code class="ff-tracking">{{ order.tracking_number }}</code></span>{% endif %}
             </div>
         </div>
     </td>
@@ -60,6 +61,9 @@ expects: order (stamped by _order_rows), pending
                 {% csrf_token %}
                 <input type="hidden" name="next" value="{{ request.get_full_path }}">
                 {% if order.status == "P" %}
+                    <input type="text" name="tracking_number" class="ff-tracking-input" maxlength="500"
+                           placeholder="Tracking number" autocomplete="off"
+                           aria-label="Tracking number for order #{{ order.id }} (optional, sent to the buyer)">
                     <button type="submit" name="action" value="fulfilled" class="rv-btn rv-btn-sm rv-btn-primary">Fulfill</button>
                     <button type="submit" name="action" value="denied" class="rv-btn rv-btn-sm rv-btn-danger"
                             data-confirm="Deny {{ order.quantity }}&times; {{ order.item.name }} for {{ order.owner.hackclub_profile.slack_username|default:order.owner.username }}? {% if order.item.is_reviewer_item %}Their reviews are{% else %}Their pearls are{% endif %} not returned unless you also refund.">Deny</button>

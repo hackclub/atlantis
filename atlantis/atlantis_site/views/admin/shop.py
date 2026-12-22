@@ -172,6 +172,15 @@ def fulfillment_dash(request):
         "queue_accent": "good",
     })
 
+def _slack_code(text):
+    """`text` made safe to sit inside a Slack ``` block.
+
+    Slack wants &, < and > escaped everywhere, and a ``` in the text would end
+    the block early, so a zero-width space breaks each run of backticks up.
+    """
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return text.replace("`", "`\u200b")
+
 def _back_to_dash(request):
     """Back to the dash as it was: same search, same tab, same page."""
     next_url = request.POST.get("next", "")
@@ -194,6 +203,12 @@ def update_order_status(request, order_id):
 
     if action not in status_map:
         messages.error(request, "Invalid order action.")
+        return _back_to_dash(request)
+
+    # Only read on fulfill: the Deny and Refund buttons share the form.
+    tracking_number = request.POST.get("tracking_number", "").strip() if action == "fulfilled" else ""
+    if too_long(tracking_number, Order, "tracking_number"):
+        messages.error(request, f"Tracking number too long (max {field_max_length(Order, 'tracking_number')} chars).")
         return _back_to_dash(request)
     
     order = get_object_or_404(Order, id=order_id)
@@ -249,7 +264,8 @@ def update_order_status(request, order_id):
             saver_hours_reversed = SaverCredit.objects.filter(order=order).delete()[0]
         elif order.status == Order.OrderStatus.FULFILLED:
             order.fulfilled_at = timezone.now()
-        order.save(update_fields=["status", "fulfilled_at", "fulfiller", "refunded"])
+            order.tracking_number = tracking_number
+        order.save(update_fields=["status", "fulfilled_at", "fulfiller", "refunded", "tracking_number"])
 
     record_audit(request, "update_order_status", target=f"Order #{order.id}", metadata={
         "order_id": order.id,
@@ -259,12 +275,16 @@ def update_order_status(request, order_id):
         "previous_status": prev_status,
         "new_status": order.status,
         "saver_hours_reversed": saver_hours_reversed,
+        "tracking_number": tracking_number,
     })
 
     owner_slack_id = profile.slack_id
     if owner_slack_id:
+        fulfilled_dm = f"Your order for {order.quantity}x {order.item.name} has been fulfilled!"
+        if tracking_number:
+            fulfilled_dm += f"\nTracking number:\n```{_slack_code(tracking_number)}```"
         dm_messages = {
-            Order.OrderStatus.FULFILLED: f"Your order for {order.quantity}x {order.item.name} has been fulfilled!",
+            Order.OrderStatus.FULFILLED: fulfilled_dm,
             Order.OrderStatus.DENIED: f"Your order for {order.quantity}x {order.item.name} was denied. Ask in #atlantis-help for more details.",
             Order.OrderStatus.REFUNDED: (
                 f"Your order for {order.quantity}x {order.item.name} was refunded and "

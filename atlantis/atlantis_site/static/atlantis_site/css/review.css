@@ -2512,6 +2512,21 @@
     margin: 0;
 }
 
+.root-page .ff-tracking-input {
+    width: 150px;
+    padding: 4px 8px;
+    border: 1px solid var(--oc-line-2);
+    border-radius: 8px;
+    background: var(--oc-shallow);
+    color: var(--oc-ink);
+    font: inherit;
+    font-size: 12px;
+}
+
+.root-page .ff-tracking {
+    overflow-wrap: anywhere;
+}
+
 /* The reviewer shop's inline order form: quantity, notes, buy. */
 .root-page .rs-buy {
     align-items: center;
