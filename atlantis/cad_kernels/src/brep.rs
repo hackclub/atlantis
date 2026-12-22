@@ -137,12 +137,12 @@ pub struct Sab {
 }
 
 #[derive(Clone, Copy)]
-struct SplineSurface {
-    handle: usize,
-    periodic: [bool; 2],
-    step: [f64; 2],
-    poles: [f64; 8],
-    derived: bool,
+pub(crate) struct SplineSurface {
+    pub(crate) handle: usize,
+    pub(crate) periodic: [bool; 2],
+    pub(crate) step: [f64; 2],
+    pub(crate) poles: [f64; 8],
+    pub(crate) derived: bool,
 }
 
 impl Drop for Sab {
@@ -1033,17 +1033,12 @@ impl Sab {
             b"plane-surface" => plane_surface(v(0), v(1), v(2)).map(Some),
             b"cone-surface" => cone_surface(v(0), v(1), v(2), d(1).unwrap_or(0.0), d(2).unwrap_or(1.0)).map(Some),
             b"sphere-surface" => sphere_surface(v(0), d(0).map(f64::abs).unwrap_or(f64::NAN), v(1), v(2)).map(Some),
-            b"torus-surface" => torus_surface(v(0), v(1), v(2), d(0).unwrap_or(f64::NAN), d(1).unwrap_or(f64::NAN)).map(Some),
+            b"torus-surface" => torus_surface(v(0), v(1), v(2), d(0).unwrap_or(f64::NAN), d(1).unwrap_or(f64::NAN), None).map(Some),
             b"spline-surface" => {
                 if let Some(helix) = self.helix_surface(rec) {
                     return Ok(Some(helix));
                 }
-                Ok(self.spline_surface_for(rec)?.map(|s| Face {
-                    surface: Surface { shape: Shape::Spline { handle: s.handle, poles: s.poles }, periodic: s.periodic, step: s.step, outside: 0.0 },
-                    describe: Describe::Spline,
-                    cone: None,
-                    derived: s.derived,
-                }))
+                Ok(self.spline_surface_for(rec)?.map(Face::spline))
             }
             _ => Ok(None),
         }
@@ -1562,7 +1557,7 @@ fn eval_spline(s: &SplineCurve, t: f64) -> R<V3> {
 // ---------- surfaces as the mesher takes them ----------
 
 /// How far apart grid lines go round an arc of this radius (angleStep).
-fn angle_step(radius: f64) -> f64 {
+pub(crate) fn angle_step(radius: f64) -> f64 {
     let r = radius.abs();
     if !(r > 0.004) {
         return PI / 24.0;
@@ -1617,8 +1612,8 @@ impl Move {
 
 /// A face's surface: what the mesher takes, what the viewer is told, and
 /// for a cone what it needs to fit itself to the face's boundary.
-struct Face {
-    surface: Surface,
+pub(crate) struct Face {
+    pub(crate) surface: Surface,
     describe: Describe,
     cone: Option<V3>,
     /// Worked out here from a definition, so only trusted where the face's
@@ -1627,6 +1622,21 @@ struct Face {
 }
 
 impl Face {
+    /// A B-spline surface's face.
+    pub(crate) fn spline(s: SplineSurface) -> Face {
+        Face {
+            surface: Surface { shape: Shape::Spline { handle: s.handle, poles: s.poles }, periodic: s.periodic, step: s.step, outside: 0.0 },
+            describe: Describe::Spline,
+            cone: None,
+            derived: s.derived,
+        }
+    }
+
+    /// A surface of any other kind (a grid surface's), told nothing.
+    pub(crate) fn other(surface: Surface) -> Face {
+        Face { surface, describe: Describe::None, cone: None, derived: false }
+    }
+
     fn describe(&self) -> Describe {
         match (&self.surface.shape, self.describe) {
             (Shape::Cone { centre, axis, radius, slope, .. }, _) => {
@@ -1642,7 +1652,7 @@ impl Face {
 
     /// coneSurface's fit: r = radius + slope * h by least squares over the
     /// boundary; spec() then takes the new radius.
-    fn fit(&mut self, points: &[V3]) {
+    pub(crate) fn fit(&mut self, points: &[V3]) {
         if self.cone.is_none() {
             return;
         }
@@ -1672,7 +1682,7 @@ impl Face {
 }
 
 /// planeSurface.
-fn plane_surface(origin: Option<V3>, raw_normal: Option<V3>, raw_u: Option<V3>) -> R<Face> {
+pub(crate) fn plane_surface(origin: Option<V3>, raw_normal: Option<V3>, raw_u: Option<V3>) -> R<Face> {
     let raw_u = match raw_u {
         Some(u) => u,
         None => across(unit3(need(raw_normal)?)),
@@ -1690,7 +1700,7 @@ fn plane_surface(origin: Option<V3>, raw_normal: Option<V3>, raw_u: Option<V3>) 
 }
 
 /// coneSurface.
-fn cone_surface(centre: Option<V3>, raw_axis: Option<V3>, major: Option<V3>, sine: f64, cosine: f64) -> R<Face> {
+pub(crate) fn cone_surface(centre: Option<V3>, raw_axis: Option<V3>, major: Option<V3>, sine: f64, cosine: f64) -> R<Face> {
     let axis = unit3(need(raw_axis)?);
     let major = need(major)?;
     let a = unit3(major);
@@ -1712,7 +1722,7 @@ fn cone_surface(centre: Option<V3>, raw_axis: Option<V3>, major: Option<V3>, sin
 }
 
 /// sphereSurface.
-fn sphere_surface(centre: Option<V3>, radius: f64, raw_a: Option<V3>, raw_pole: Option<V3>) -> R<Face> {
+pub(crate) fn sphere_surface(centre: Option<V3>, radius: f64, raw_a: Option<V3>, raw_pole: Option<V3>) -> R<Face> {
     let pole = unit3(need(raw_pole)?);
     let raw_a = need(raw_a)?;
     let a = unit3(sub3(raw_a, scale3(pole, dot3(raw_a, pole))));
@@ -1728,7 +1738,7 @@ fn sphere_surface(centre: Option<V3>, radius: f64, raw_a: Option<V3>, raw_pole: 
 }
 
 /// torusSurface.
-fn torus_surface(centre: Option<V3>, raw_normal: Option<V3>, raw_a: Option<V3>, major: f64, minor: f64) -> R<Face> {
+pub(crate) fn torus_surface(centre: Option<V3>, raw_normal: Option<V3>, raw_a: Option<V3>, major: f64, minor: f64, lemon: Option<(f64, bool)>) -> R<Face> {
     let n = unit3(need(raw_normal)?);
     let a = match raw_a {
         Some(raw_a) => unit3(sub3(raw_a, scale3(n, dot3(raw_a, n)))),
@@ -1738,7 +1748,7 @@ fn torus_surface(centre: Option<V3>, raw_normal: Option<V3>, raw_a: Option<V3>, 
     let centre = need(centre)?;
     Ok(Face {
         surface: Surface {
-            shape: Shape::Torus { centre, n, a, b, major, minor, lemon: None },
+            shape: Shape::Torus { centre, n, a, b, major, minor, lemon },
             periodic: [true, true],
             step: [angle_step(major.abs() + minor.abs()), jmin(PI / 12.0, angle_step(minor))],
             outside: 0.0,
@@ -1762,7 +1772,7 @@ fn sphere_through(points: &[V3]) -> R<Option<Face>> {
 }
 
 /// splineSurface, from the numbers kernels.spline() took.
-fn spline_surface(numbers: &[f64]) -> SplineSurface {
+pub(crate) fn spline_surface(numbers: &[f64]) -> SplineSurface {
     let handle = crate::spline_from(numbers);
     let du = numbers[0];
     let dv = numbers[1];

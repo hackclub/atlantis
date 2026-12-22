@@ -16,6 +16,7 @@
 
 import { listZip, unzipEntry } from './fusion_format.js';
 import { FREECAD_MATERIALS } from './freecad_materials.js';
+import kernels from './cad_kernels.js';
 
 const utf8 = new TextDecoder();
 const MM = 0.1;
@@ -434,128 +435,12 @@ function sample(curve, first, last) {
 
 // Flattens what the mesher returns into the viewer's body: unindexed
 // triangles with normals, where each BREP face starts, and the edges between
-// faces. A face is meshed on its own, so its outline is the triangle sides
-// used once within it, matched by position; a seam (a cylinder's, say) is
-// used twice and drops out. Outline pieces are grouped by the faces on either
-// side and chained, so each edge measures as one curve.
-// `options.edges` false skips the edge lines (an assembly part doesn't
-// draw them), which is most of the work on a large mesh.
+// faces, chained so each edge measures as one curve (the WebAssembly module
+// does the sums: cad_kernels/src/bodies.rs). `options.edges` false skips
+// the edge lines (an assembly part doesn't draw them), which is most of the
+// work on a large mesh.
 export function bodyFrom(meshes, matrix, { edges: withEdges = true } = {}) {
-    let triangleCount = 0;
-    for (const mesh of meshes) triangleCount += mesh.index.length / 3;
-    const triangles = new Float32Array(triangleCount * 9);
-    const normals = new Float32Array(triangleCount * 9);
-    const faceStarts = [];
-    const faceOf = new Int32Array(triangleCount);
-    let t = 0;
-    let face = 0;
-    for (const mesh of meshes) {
-        const faces = mesh.faces.length ? mesh.faces : [[0, mesh.index.length / 3 - 1]];
-        for (const [first, last] of faces) {
-            faceStarts.push(t);
-            for (let tri = first; tri <= last; tri++, t++) {
-                faceOf[t] = face;
-                for (let c = 0; c < 3; c++) {
-                    const v = mesh.index[tri * 3 + c];
-                    for (let i = 0; i < 3; i++) {
-                        triangles[t * 9 + c * 3 + i] = mesh.position[v * 3 + i];
-                        if (mesh.normal) normals[t * 9 + c * 3 + i] = mesh.normal[v * 3 + i];
-                    }
-                }
-            }
-            face++;
-        }
-    }
-    applyAll(matrix, triangles);
-    rotateAll(matrix, normals);
-    if (!withEdges) {
-        return { triangles, normals: meshes.every((mesh) => mesh.normal) ? normals : null, faceStarts, edges: null, edgeStarts: [] };
-    }
-
-    let min = Infinity;
-    let max = -Infinity;
-    for (const value of triangles) { if (value < min) min = value; if (value > max) max = value; }
-    const step = Math.max(max - min, 1e-9) * 1e-6;
-    const keyOf = (v) => `${Math.round(triangles[v * 3] / step)},${Math.round(triangles[v * 3 + 1] / step)},${Math.round(triangles[v * 3 + 2] / step)}`;
-
-    // Each face's outline pieces, and which faces meet along each piece.
-    const pieces = new Map();
-    for (let f = 0; f < faceStarts.length; f++) {
-        const from = faceStarts[f];
-        const to = f + 1 < faceStarts.length ? faceStarts[f + 1] : triangleCount;
-        const uses = new Map();
-        for (let tri = from; tri < to; tri++) {
-            for (let c = 0; c < 3; c++) {
-                const a = tri * 3 + c;
-                const b = tri * 3 + ((c + 1) % 3);
-                const ka = keyOf(a);
-                const kb = keyOf(b);
-                if (ka === kb) continue;
-                const key = ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
-                const use = uses.get(key);
-                if (use) use.count++;
-                else uses.set(key, { count: 1, a, b, ka, kb });
-            }
-        }
-        for (const [key, use] of uses) {
-            if (use.count !== 1) continue;
-            const piece = pieces.get(key);
-            if (piece) piece.faces.add(f);
-            else pieces.set(key, { ...use, faces: new Set([f]) });
-        }
-    }
-    const groups = new Map();
-    for (const piece of pieces.values()) {
-        const key = [...piece.faces].sort((x, y) => x - y).join('|');
-        if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push(piece);
-    }
-    const edges = [];
-    const edgeStarts = [];
-    const point = (v) => [triangles[v * 3], triangles[v * 3 + 1], triangles[v * 3 + 2]];
-    for (const group of groups.values()) {
-        for (const chain of chains(group)) {
-            edgeStarts.push(edges.length / 6);
-            for (const [a, b] of chain) edges.push(...point(a), ...point(b));
-        }
-    }
-    return {
-        triangles, normals: meshes.every((mesh) => mesh.normal) ? normals : null,
-        faceStarts, edges: new Float32Array(edges), edgeStarts,
-    };
-}
-
-// Joins segments that share end points into runs, each oriented end to end.
-export function chains(pieces) {
-    const at = new Map();
-    for (const piece of pieces) {
-        for (const key of [piece.ka, piece.kb]) {
-            if (!at.has(key)) at.set(key, []);
-            at.get(key).push(piece);
-        }
-    }
-    const used = new Set();
-    const out = [];
-    const run = (piece, from) => {
-        const chain = [];
-        let key = from;
-        for (let current = piece; current && !used.has(current);) {
-            used.add(current);
-            const forward = current.ka === key;
-            chain.push(forward ? [current.a, current.b] : [current.b, current.a]);
-            key = forward ? current.kb : current.ka;
-            const next = at.get(key);
-            current = next && next.length === 2 ? next.find((p) => !used.has(p)) : null;
-        }
-        return chain;
-    };
-    // Open runs from their ends first, then whatever is left is a loop.
-    for (const [key, list] of at) {
-        if (list.length === 2) continue;
-        for (const piece of list) if (!used.has(piece)) out.push(run(piece, key));
-    }
-    for (const piece of pieces) if (!used.has(piece)) out.push(run(piece, piece.ka));
-    return out;
+    return kernels.bodyFrom(meshes, matrix, withEdges);
 }
 
 // ---------- colours ----------

@@ -20,11 +20,14 @@
 
 use std::f64::consts::PI;
 
+mod bodies;
 mod brep;
 mod earcut;
 mod measure;
 mod mesh;
 mod nearest;
+mod part;
+mod ps;
 
 use nearest::{Metric, Nearest};
 
@@ -189,15 +192,6 @@ pub extern "C" fn scratch(n: usize) -> *mut f64 {
 #[no_mangle]
 pub extern "C" fn out() -> *const f64 {
     unsafe { OUT.as_ptr() }
-}
-
-#[inline]
-fn put3(p: V3) {
-    unsafe {
-        OUT[0] = p[0];
-        OUT[1] = p[1];
-        OUT[2] = p[2];
-    }
 }
 
 /// Reads the scratch buffer in order.
@@ -489,15 +483,9 @@ impl Spline {
     }
 }
 
-/// A B-spline surface from the scratch buffer: du, dv, the u knots' count
-/// and knots, the v knots' count and knots, the number of columns and rows,
-/// then each column's points (x, y, z, weight, 1 if there).
-#[no_mangle]
-pub extern "C" fn spline_new() -> usize {
-    spline_from(unsafe { &SCRATCH[..] })
-}
-
-/// A B-spline surface from numbers laid out as spline_new takes them.
+/// A B-spline surface from numbers: du, dv, the u knots' count and knots,
+/// the v knots' count and knots, the number of columns and rows, then each
+/// column's points (x, y, z, weight, 1 if there).
 fn spline_from(data: &[f64]) -> usize {
     let mut r = Reader { data, at: 0 };
     let du = r.count();
@@ -535,8 +523,7 @@ fn spline_from(data: &[f64]) -> usize {
 
 /// The surface's domain and whether it closes on itself, as splineSurface
 /// worked them out.
-#[no_mangle]
-pub extern "C" fn spline_setup(handle: usize, u0: f64, u1: f64, v0: f64, v1: f64, closed_u: u32, closed_v: u32) {
+pub(crate) fn spline_setup(handle: usize, u0: f64, u1: f64, v0: f64, v1: f64, closed_u: u32, closed_v: u32) {
     let s = spline(handle);
     s.u0 = u0;
     s.u1 = u1;
@@ -548,13 +535,11 @@ pub extern "C" fn spline_setup(handle: usize, u0: f64, u1: f64, v0: f64, v1: f64
     s.start_tree = None;
 }
 
-/// The point at raw parameters (evalSplineSurface).
-#[no_mangle]
-pub extern "C" fn spline_eval(handle: usize, u: f64, v: f64) {
-    put3(spline(handle).eval(u, v));
+fn read_v3(r: &mut Reader) -> V3 {
+    [r.next(), r.next(), r.next()]
 }
 
-// ---------- surfaces from a grid of points (parasolid_brep.js gridSurface) ----------
+// ---------- surfaces from a grid of points (ps.rs's sweeps, spins and blends) ----------
 
 const SWEEP: u32 = 0;
 const SPIN: u32 = 1;
@@ -747,14 +732,12 @@ impl Grid {
     }
 }
 
-/// A surface from a grid of points, from the scratch buffer: its kind
+/// A surface from a grid of points: its kind
 /// (0 sweep, 1 spin, 2 blend), u0, u1, v0, v1, whether u and v wrap, the
 /// curve's point size and count, its points, its running lengths, then
 /// the sweep direction (3), the spin's origin, axis, x and y (12) or the
 /// blend's radius and frames (1 + 6 a point).
-#[no_mangle]
-pub extern "C" fn grid_new() -> usize {
-    let data = unsafe { &SCRATCH[..] };
+pub(crate) fn grid_from(data: &[f64]) -> usize {
     let mut r = Reader { data, at: 0 };
     let kind = r.next() as u32;
     let (u0, u1, v0, v1) = (r.next(), r.next(), r.next(), r.next());
@@ -796,12 +779,11 @@ pub extern "C" fn grid_new() -> usize {
     keep(Surface::Grid(Box::new(g)))
 }
 
-/// toUv then normalAt, in one call (surface.normal before its sign).
-#[no_mangle]
-pub extern "C" fn grid_normal(handle: usize, x: f64, y: f64, z: f64) {
+/// toUv then normalAt (a grid surface's normal before its sign).
+pub(crate) fn grid_normal_of(handle: usize, p: V3) -> V3 {
     let g = grid(handle);
-    let (u, v) = g.to_uv([x, y, z]);
-    put3(g.normal_at(u, v));
+    let (u, v) = g.to_uv(p);
+    g.normal_at(u, v)
 }
 
 // ---------- measuring in the viewer ----------
@@ -811,85 +793,6 @@ pub extern "C" fn grid_normal(handle: usize, x: f64, y: f64, z: f64) {
 #[no_mangle]
 pub extern "C" fn closest_between() {
     unsafe { measure::closest_between(&SCRATCH, &mut OUT) }
-}
-
-// ---------- meshing faces (mesh.rs) ----------
-
-static mut POSITIONS: Vec<f64> = Vec::new();
-static mut NORMALS: Vec<f64> = Vec::new();
-
-/// Meshes one face from the scratch buffer: whether a surface follows (1)
-/// or not (0), the surface (see cad_kernels.js meshFace for the layout),
-/// then the loops' count and each loop's point count and points. Returns
-/// how many numbers the triangles take (0 for none); `positions` and
-/// `normals` point at them.
-#[no_mangle]
-pub extern "C" fn mesh_face() -> usize {
-    let data = unsafe { &SCRATCH[..] };
-    let mut r = Reader { data, at: 0 };
-    let surface = if r.next() != 0.0 { Some(read_surface(&mut r)) } else { None };
-    let count = r.count();
-    let mut loops = Vec::with_capacity(count);
-    for _ in 0..count {
-        let n = r.count();
-        let flat = r.take(n * 3);
-        loops.push(flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect::<Vec<V3>>());
-    }
-    // A face JavaScript would have thrown on traps, which the caller
-    // catches as before.
-    let piece = match mesh::mesh_face(surface.as_ref(), &loops) {
-        Ok(piece) => piece,
-        Err(()) => panic!("face can't be meshed"),
-    };
-    unsafe {
-        match piece {
-            Some(p) => {
-                POSITIONS = p.positions;
-                NORMALS = p.normals;
-                // An empty mesh is still a mesh (JavaScript took any object).
-                POSITIONS.len() + 1
-            }
-            None => 0,
-        }
-    }
-}
-
-fn read_v3(r: &mut Reader) -> V3 {
-    [r.next(), r.next(), r.next()]
-}
-
-fn read_surface(r: &mut Reader) -> mesh::Surface {
-    use mesh::Shape;
-    let kind = r.next() as u32;
-    let periodic = [r.next() != 0.0, r.next() != 0.0];
-    let step = [r.next(), r.next()];
-    let outside = r.next();
-    let shape = match kind {
-        0 => Shape::Plane { origin: read_v3(r), n: read_v3(r), u: read_v3(r), v: read_v3(r) },
-        1 => Shape::Cone { centre: read_v3(r), axis: read_v3(r), a: read_v3(r), b: read_v3(r), radius: r.next(), slope: r.next() },
-        2 => Shape::Sphere { centre: read_v3(r), radius: r.next(), a: read_v3(r), b: read_v3(r), pole: read_v3(r) },
-        3 => {
-            let (centre, n, a, b) = (read_v3(r), read_v3(r), read_v3(r), read_v3(r));
-            let (major, minor) = (r.next(), r.next());
-            let lemon = r.next() != 0.0;
-            let (pole, inward) = (r.next(), r.next() != 0.0);
-            Shape::Torus { centre, n, a, b, major, minor, lemon: if lemon { Some((pole, inward)) } else { None } }
-        }
-        4 => Shape::Spline { handle: r.count(), poles: [r.next(), r.next(), r.next(), r.next(), r.next(), r.next(), r.next(), r.next()] },
-        5 => Shape::Grid { handle: r.count(), sign: r.next() },
-        _ => panic!("unknown surface"),
-    };
-    mesh::Surface { shape, periodic, step, outside }
-}
-
-#[no_mangle]
-pub extern "C" fn positions() -> *const f64 {
-    unsafe { POSITIONS.as_ptr() }
-}
-
-#[no_mangle]
-pub extern "C" fn normals() -> *const f64 {
-    unsafe { NORMALS.as_ptr() }
 }
 
 // ---------- reading Fusion's exact geometry (brep.rs) ----------
@@ -1031,4 +934,285 @@ pub extern "C" fn wholes() -> *const u32 {
 #[no_mangle]
 pub extern "C" fn text() -> *const u8 {
     unsafe { TEXT.as_ptr() }
+}
+
+// ---------- meshing a part (part.rs) ----------
+
+fn read_opt_v3(r: &mut Reader) -> Option<V3> {
+    if r.next() != 0.0 {
+        Some(read_v3(r))
+    } else {
+        None
+    }
+}
+
+fn read_list(r: &mut Reader) -> Vec<f64> {
+    let n = r.count();
+    r.take(n)
+}
+
+fn read_curve_spline(r: &mut Reader) -> part::CurveSpline {
+    let degree = r.next();
+    let knots = read_list(r);
+    let control = read_list(r);
+    let rational = r.next() != 0.0;
+    let periodic = r.next() != 0.0;
+    part::CurveSpline { degree, knots, control, rational, periodic }
+}
+
+/// Meshes the part in the scratch buffer, laid out as onshape_brep.js's
+/// meshPart writes it. The triangles and normals go to `floats`, the face
+/// starts to `wholes`, and `result` gets their counts, each face's place
+/// among the part's faces, then how many were filled from their boundary.
+#[no_mangle]
+pub extern "C" fn mesh_part() {
+    use part::{CurveDesc, Edge, FreeForm, PartFace, SurfaceDesc};
+    let data = unsafe { &SCRATCH[..] };
+    let mut r = Reader { data, at: 0 };
+    let edge_count = r.count();
+    let mut edges = Vec::with_capacity(edge_count);
+    for _ in 0..edge_count {
+        if r.next() != 0.0 {
+            let n = r.count();
+            edges.push(Edge::Points((0..n).map(|_| read_v3(&mut r)).collect()));
+            continue;
+        }
+        let start = read_opt_v3(&mut r);
+        let end = read_opt_v3(&mut r);
+        let mid = read_opt_v3(&mut r);
+        let quarter = read_opt_v3(&mut r);
+        let sweep = r.next();
+        let curve = match r.next() as u32 {
+            1 => CurveDesc::Circle { origin: read_opt_v3(&mut r), normal: read_opt_v3(&mut r), radius: r.next() },
+            2 => CurveDesc::Ellipse { origin: read_opt_v3(&mut r), normal: read_opt_v3(&mut r), major_axis: read_opt_v3(&mut r), major_radius: r.next(), minor_radius: r.next() },
+            3 => CurveDesc::BCurve(if r.next() != 0.0 { Some(read_curve_spline(&mut r)) } else { None }),
+            4 => CurveDesc::Line,
+            _ => CurveDesc::None,
+        };
+        edges.push(Edge::Described { start, end, mid, quarter, curve, sweep });
+    }
+    let face_count = r.count();
+    let mut faces = Vec::with_capacity(face_count);
+    for id in 0..face_count {
+        let loop_count = r.count();
+        let mut loops = Vec::with_capacity(loop_count);
+        for _ in 0..loop_count {
+            let n = r.count();
+            loops.push((0..n).map(|_| (r.next(), r.next() != 0.0)).collect());
+        }
+        let surface = match r.next() as u32 {
+            0 => None,
+            1 => Some(SurfaceDesc::Plane { origin: read_opt_v3(&mut r), normal: read_opt_v3(&mut r) }),
+            2 => Some(SurfaceDesc::Cylinder { origin: read_opt_v3(&mut r), axis: read_opt_v3(&mut r), radius: r.next() }),
+            3 => Some(SurfaceDesc::Cone { origin: read_opt_v3(&mut r), axis: read_opt_v3(&mut r), radius: r.next(), half_angle: r.next() }),
+            4 => Some(SurfaceDesc::Sphere { origin: read_opt_v3(&mut r), radius: r.next() }),
+            5 => Some(SurfaceDesc::Torus { origin: read_opt_v3(&mut r), axis: read_opt_v3(&mut r), major_radius: r.next(), minor_radius: r.next() }),
+            6 => {
+                let profile = if r.next() != 0.0 { Some(read_curve_spline(&mut r)) } else { None };
+                Some(SurfaceDesc::Sweep { profile, direction: read_opt_v3(&mut r) })
+            }
+            _ => Some(SurfaceDesc::Other),
+        };
+        let spline = if r.next() != 0.0 {
+            let (du, dv, nu, nv) = (r.next(), r.next(), r.next(), r.next());
+            let rational = r.next() != 0.0;
+            let u_knots = read_list(&mut r);
+            let v_knots = read_list(&mut r);
+            let periodic = [r.next() != 0.0, r.next() != 0.0];
+            let points = read_list(&mut r);
+            Some(FreeForm { du, dv, nu, nv, rational, u_knots, v_knots, periodic, points })
+        } else {
+            None
+        };
+        let box_ = if r.next() != 0.0 { Some([r.next(), r.next(), r.next(), r.next(), r.next(), r.next()]) } else { None };
+        let area = r.next();
+        let outside = r.next();
+        let at = r.next();
+        let finished = if at >= 0.0 { Some(at as usize) } else { None };
+        faces.push(PartFace { id, loops, surface, spline, box_, area, outside, make: None, finished });
+    }
+    let finished = if r.next() != 0.0 {
+        let triangles = read_list(&mut r);
+        let normals = if r.next() != 0.0 { Some(read_list(&mut r)) } else { None };
+        let face_starts = read_list(&mut r);
+        Some(part::Finished { triangles, normals, face_starts })
+    } else {
+        None
+    };
+    let mesh = part::mesh_part(&faces, &edges, finished.as_ref());
+    unsafe {
+        RESULT = vec![mesh.triangles.len() as f64, mesh.normals.len() as f64, mesh.face_starts.len() as f64, mesh.face_ids.len() as f64];
+        RESULT.extend(mesh.face_ids.iter().map(|&k| k as f64));
+        RESULT.push(mesh.approximate as f64);
+        FLOATS = mesh.triangles;
+        FLOATS.extend_from_slice(&mesh.normals);
+        WHOLES = mesh.face_starts;
+    }
+}
+
+// ---------- reading SolidWorks parts' Parasolid history (ps.rs) ----------
+
+struct PsFile {
+    states: Vec<ps::State>,
+    names: ps::Names,
+}
+
+static mut PS_FILES: Vec<Option<Box<PsFile>>> = Vec::new();
+
+/// Reads the partition and deltas transmits and the base schema's text in
+/// `bytes`, in that order, of the lengths given (no deltas: 0). A handle
+/// with `result` holding the states' feature names as raw values (for
+/// each state how many lists, then each list's length and values), or -1
+/// with the reason in `text`.
+#[no_mangle]
+pub extern "C" fn ps_open(partition: usize, deltas: usize, schema: usize) -> i32 {
+    unsafe {
+        let bytes = std::mem::take(&mut BYTES);
+        TEXT = Vec::new();
+        let mut names = ps::new_names();
+        let text = String::from_utf8_lossy(&bytes[partition + deltas..partition + deltas + schema]).into_owned();
+        let base = ps::schema(&text, &mut names);
+        let read = ps::read_history(&bytes[..partition], if deltas > 0 { Some(&bytes[partition..partition + deltas]) } else { None }, &base, &mut names);
+        match read {
+            Err(e) => {
+                TEXT = e.0.as_bytes().to_vec();
+                -1
+            }
+            Ok(states) => {
+                RESULT = vec![states.len() as f64];
+                for state in &states {
+                    let lists = ps::unicode_values(&state.nodes, &mut names);
+                    RESULT.push(lists.len() as f64);
+                    for list in lists {
+                        RESULT.push(list.len() as f64);
+                        RESULT.extend_from_slice(&list);
+                    }
+                }
+                PS_FILES.push(Some(Box::new(PsFile { states, names })));
+                (PS_FILES.len() - 1) as i32
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn ps_close(handle: usize) {
+    unsafe {
+        if handle < PS_FILES.len() {
+            PS_FILES[handle] = None;
+        }
+    }
+}
+
+/// One state's bodies, meshed: how many (or -1 with the reason in `text`),
+/// with `result` holding for each body its body node, its counts of
+/// triangle floats, normal floats and face starts, how many faces were
+/// approximated, and its faces' nodes (count, then each); the triangles
+/// and normals in `floats` and the face starts in `wholes`, body by body.
+#[no_mangle]
+pub extern "C" fn ps_bodies(handle: usize, state: usize) -> i32 {
+    unsafe {
+        TEXT = Vec::new();
+        let Some(file) = PS_FILES.get_mut(handle).and_then(|f| f.as_mut()) else {
+            TEXT = b"no such file".to_vec();
+            return -1;
+        };
+        let Some(s) = file.states.get(state) else {
+            TEXT = b"no such state".to_vec();
+            return -1;
+        };
+        match ps::mesh_bodies(&s.nodes, &mut file.names) {
+            Err(e) => {
+                TEXT = e.0.as_bytes().to_vec();
+                -1
+            }
+            Ok(bodies) => {
+                RESULT = Vec::new();
+                FLOATS = Vec::new();
+                WHOLES = Vec::new();
+                for b in &bodies {
+                    RESULT.extend_from_slice(&[b.body, b.mesh.triangles.len() as f64, b.mesh.normals.len() as f64, b.mesh.face_starts.len() as f64, b.mesh.approximate as f64, b.face_nodes.len() as f64]);
+                    RESULT.extend_from_slice(&b.face_nodes);
+                    FLOATS.extend_from_slice(&b.mesh.triangles);
+                    FLOATS.extend_from_slice(&b.mesh.normals);
+                    WHOLES.extend_from_slice(&b.mesh.face_starts);
+                }
+                bodies.len() as i32
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn text_len() -> usize {
+    unsafe { TEXT.len() }
+}
+
+// ---------- bodies from triangles (bodies.rs) ----------
+
+fn put_body(b: bodies::Body) {
+    unsafe {
+        RESULT = vec![
+            (b.triangles.len()) as f64,
+            if b.normals.is_some() { 1.0 } else { 0.0 },
+            b.face_starts.len() as f64,
+            if b.edges.is_some() { 1.0 } else { 0.0 },
+            b.edges.as_ref().map(|e| e.len()).unwrap_or(0) as f64,
+            b.edge_starts.len() as f64,
+            b.order.len() as f64,
+        ];
+        RESULT.extend_from_slice(&b.face_starts);
+        RESULT.extend_from_slice(&b.edge_starts);
+        FLOATS = b.triangles;
+        if let Some(n) = b.normals {
+            FLOATS.extend_from_slice(&n);
+        }
+        if let Some(e) = b.edges {
+            FLOATS.extend_from_slice(&e);
+        }
+        WHOLES = b.order;
+    }
+}
+
+/// bodyFrom, from the scratch buffer: whether to work out edges, whether a
+/// matrix follows (1) and its twelve numbers, then the meshes' count and
+/// for each whether it has normals, its positions', corners' and faces'
+/// counts, each face's first and last triangle, then its positions,
+/// normals and corners. The body goes to `result`, `floats` and `wholes`
+/// as cad_kernels.js's bodyFrom reads it.
+#[no_mangle]
+pub extern "C" fn body_from() {
+    let data = unsafe { &SCRATCH[..] };
+    let mut r = Reader { data, at: 0 };
+    let with_edges = r.next() != 0.0;
+    let matrix = if r.next() != 0.0 {
+        let m = r.take(12);
+        let mut out = [0.0; 12];
+        out.copy_from_slice(&m);
+        Some(out)
+    } else {
+        None
+    };
+    let count = r.count();
+    let mut meshes = Vec::with_capacity(count);
+    for _ in 0..count {
+        let has_normal = r.next() != 0.0;
+        let (np, ni, nf) = (r.count(), r.count(), r.count());
+        let flat = r.take(nf * 2);
+        let faces = flat.chunks_exact(2).map(|f| (f[0], f[1])).collect();
+        let position = r.take(np).into_iter().map(|x| x as f32).collect();
+        let normal = if has_normal { Some(r.take(np).into_iter().map(|x| x as f32).collect()) } else { None };
+        let index = r.take(ni);
+        meshes.push(bodies::Mesh { position, normal, index, faces });
+    }
+    put_body(bodies::body_from(&meshes, matrix.as_ref(), with_edges));
+}
+
+/// meshBody, from the scratch buffer: the triangle soup's numbers (nine a
+/// triangle). The body goes out as body_from's does, with the triangles'
+/// order in `wholes`.
+#[no_mangle]
+pub extern "C" fn mesh_body(count: usize) {
+    let raw: Vec<f32> = unsafe { SCRATCH[..count].iter().map(|&x| x as f32).collect() };
+    put_body(bodies::mesh_body(&raw));
 }

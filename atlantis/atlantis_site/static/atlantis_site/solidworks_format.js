@@ -488,14 +488,13 @@ async function openPartHistory(partition) {
             // A browser that can't start one reads it here.
         }
     }
-    const { featureNames, partitionTransmits, readHistory } = await import('./parasolid_format.js');
-    const { meshBodies } = await import('./parasolid_brep.js');
+    const { partitionTransmits, readHistory } = await import('./parasolid_format.js');
     const transmits = await partitionTransmits(partition);
     if (!transmits.length) return null;
-    const states = readHistory(transmits[0], transmits[1]);
+    const history = readHistory(transmits[0], transmits[1]);
     return {
-        names: states.map((state) => featureNames(state.nodes)),
-        state: async (index) => meshBodies(states[index].nodes),
+        names: history.names,
+        state: async (index) => history.state(index),
     };
 }
 
