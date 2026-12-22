@@ -2224,6 +2224,9 @@ class Order(models.Model):
 	user_notes = models.CharField(max_length=100, blank=True)
 
 	address_id = models.CharField(max_length=20, blank=True)
+	# Whatever the fulfiller types in when they fulfill: a carrier tracking
+	# number, a link, a gift card code. Sent to the buyer with the DM.
+	tracking_number = models.CharField(max_length=500, blank=True, default="")
 	fulfilled_at = models.DateTimeField(null=True, blank=True)
 	created_at = models.DateTimeField(auto_now_add=True)
 	quantity = models.PositiveIntegerField(default=1)

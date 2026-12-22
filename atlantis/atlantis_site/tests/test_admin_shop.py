@@ -392,6 +392,28 @@ class UpdateOrderStatusTests(BaseTestCase):
 		self.assertTrue(AuditLog.objects.filter(action="update_order_status").exists())
 		self.slack_dm_mocks["shop"].assert_called_once()
 
+	def test_fulfill_sends_tracking_number_in_a_code_block(self):
+		self.client.post(
+			reverse("update_order_status", args=[self.order.id]),
+			{"action": "fulfilled", "tracking_number": "  1Z999 <ups> & co  "},
+		)
+		self.order.refresh_from_db()
+		self.assertEqual(self.order.tracking_number, "1Z999 <ups> & co")
+		dm = self.slack_dm_mocks["shop"].call_args.args[0]
+		self.assertIn("```1Z999 &lt;ups&gt; &amp; co```", dm)
+
+	def test_fulfill_without_tracking_number_sends_no_code_block(self):
+		self._update("fulfilled")
+		self.assertNotIn("```", self.slack_dm_mocks["shop"].call_args.args[0])
+
+	def test_tracking_number_ignored_on_deny(self):
+		self.client.post(
+			reverse("update_order_status", args=[self.order.id]),
+			{"action": "denied", "tracking_number": "1Z999"},
+		)
+		self.order.refresh_from_db()
+		self.assertEqual(self.order.tracking_number, "")
+
 	def test_deny_order(self):
 		self._update("denied")
 		self.order.refresh_from_db()
