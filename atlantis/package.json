@@ -3,6 +3,7 @@
   "private": true,
   "description": "JavaScript packages the site serves as static files",
   "dependencies": {
+    "@arcaege/caca": "latest",
     "@arcaege/unc": "latest"
   }
 }

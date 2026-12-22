@@ -1,11 +1,13 @@
-# unc reads the CAD files shown on the review pages. It is JavaScript and
-# WebAssembly that Django serves as static files, so Node only installs it.
+# unc reads the CAD files shown on the review pages and caca draws them. They
+# are JavaScript and WebAssembly that Django serves as static files, so Node
+# only installs them.
 FROM node:22-slim AS js
 WORKDIR /js
 COPY package.json .npmrc ./
-# Every build takes the newest unc. This file changes when a version comes out,
-# which stops Docker reusing the install it kept from the last build.
+# Every build takes the newest of both. These files change when a version comes
+# out, which stops Docker reusing the install it kept from the last build.
 ADD https://registry.npmjs.org/@arcaege/unc/latest /tmp/unc-latest.json
+ADD https://registry.npmjs.org/@arcaege/caca/latest /tmp/caca-latest.json
 RUN npm install --no-audit --no-fund
 
 FROM python:3.12-slim

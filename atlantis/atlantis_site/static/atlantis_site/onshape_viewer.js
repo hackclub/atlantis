@@ -1,11 +1,12 @@
-import { init as fusionViewer, showText } from './fusion_viewer.js';
+import { mount, showText } from '@arcaege/caca';
 import { uncFor } from './cad.js';
+import { icons } from './cad_icons.js';
 
 // The Onshape card on the review pages (root/_rv_onshape.html). The document
 // is read through the site by unc's Onshape plugin (onshape_plugin.js). Its
 // Part Studios and Assemblies are tabs along the bottom, as in Onshape; each
-// one opens in the viewer the Fusion card uses, with its browser, measuring,
-// properties and feature list.
+// one opens in the viewer the other CAD cards use, with its browser,
+// measuring, properties and feature list.
 
 const SVG = (inner) => `<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">${inner}</svg>`;
 // Fixed markup in the spirit of Onshape's own tab icons, never file data.
@@ -17,6 +18,9 @@ const TAB_ICONS = {
 const ONSHAPE = {
     name: 'Onshape',
     properties: true,
+    pane: 'Features',
+    up: 'Which axis points up (Onshape designs are Z up)',
+    timeline: 'Feature list',
     bodiesLabel: 'Parts',
     bodyWords: ['part', 'parts'],
     componentWord: 'instances',
@@ -24,6 +28,15 @@ const ONSHAPE = {
     noTimeline: 'No features in this tab.',
     history: (count) => (count ? `${count} feature${count === 1 ? '' : 's'}` : 'no features'),
     featureNote: (step) => (step.state ? `${step.state}. ` : '') + 'Read-only, as Onshape gave it.',
+    timelineButton: 'Show the feature list',
+    timelineButtonTitle: 'Read this Part Studio\'s features from Onshape',
+};
+const ASSEMBLY = {
+    ...ONSHAPE,
+    pane: 'Instances',
+    timeline: 'Mates',
+    noTimeline: 'No mates in this assembly.',
+    history: (count) => (count ? `${count} mate${count === 1 ? '' : 's'}` : 'no mates'),
 };
 
 function el(tag, className, text) {
@@ -40,7 +53,6 @@ export function init(card) {
     const summary = card.querySelector('[data-onshape-summary]');
     const strip = card.querySelector('[data-onshape-tabs]');
     const preview = card.querySelector('[data-onshape-preview]');
-    const template = card.querySelector('[data-onshape-viewer-template]');
     const connect = card.querySelector('[data-onshape-connect]');
     const foot = card.querySelector('[data-onshape-foot]');
     const status = (text) => { statusLine.hidden = !text; showText(statusLine, text); };
@@ -58,24 +70,19 @@ export function init(card) {
         current?.destroy();
         current = null;
         status('');
-        const host = el('div', 'rv-zip-viewer rv-onshape-viewer');
-        const head = el('div', 'rv-zip-viewer-head');
-        head.append(el('span', 'rv-zip-viewer-name', tab.name), el('span', 'rv-zip-viewer-summary', ''));
-        head.lastChild.dataset.fusionSummary = '';
-        host.append(head, template.content.cloneNode(true));
-        if (tab.type === 'ASSEMBLY') {
-            host.querySelector('[data-fusion-pane-title]').textContent = 'Instances';
-            host.querySelector('.rv-fusion-browser').setAttribute('aria-label', 'Instances');
-            host.querySelector('[data-fusion-timeline]').setAttribute('aria-label', 'Mates');
-        }
+        // The tab's name and what it holds, over the viewer.
+        const head = el('div', 'cad-file-head');
+        const tabSummary = el('span', 'cad-file-summary');
+        head.append(el('span', 'cad-file-name', tab.name), tabSummary);
+        const stage = el('div');
+        const host = el('div', 'cad-root');
+        host.append(head, stage);
         preview.replaceChildren(host);
         preview.hidden = false;
-        current = fusionViewer(host, {
-            ...ONSHAPE,
-            noTimeline: tab.type === 'ASSEMBLY' ? 'No mates in this assembly.' : ONSHAPE.noTimeline,
-            history: tab.type === 'ASSEMBLY'
-                ? (count) => (count ? `${count} mate${count === 1 ? '' : 's'}` : 'no mates')
-                : ONSHAPE.history,
+        current = mount(stage, {
+            app: tab.type === 'ASSEMBLY' ? ASSEMBLY : ONSHAPE,
+            icons,
+            onSummary: (text) => { tabSummary.textContent = text; },
             async open(options) {
                 const design = await entry.open(options);
                 // Said once the parts are placed, so their progress lines
@@ -87,8 +94,6 @@ export function init(card) {
                 }
                 return design;
             },
-            timelineButton: 'Show the feature list',
-            timelineButtonTitle: 'Read this Part Studio\'s features from Onshape',
         });
     }
 

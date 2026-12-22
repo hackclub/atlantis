@@ -11,8 +11,8 @@ markup are started as they come within 200px of the window, so a review page
 with a dozen collapsed journals opens no WebGL context until one is shown.
 
 The import map costs nothing until something imports "three", so it stays. unc
-reads the CAD files (atlantis_site/cad.js); it is a node package, served from
-node_modules (STATICFILES_DIRS in settings.py).
+reads the CAD files and caca draws them (atlantis_site/cad.js); both are node
+packages, served from node_modules (STATICFILES_DIRS in settings.py).
 {% endcomment %}
 {% load static %}
 <script type="importmap">
@@ -21,6 +21,7 @@ node_modules (STATICFILES_DIRS in settings.py).
             "three": "https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js",
             "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.164.1/examples/jsm/",
             "fzstd": "https://cdn.jsdelivr.net/npm/fzstd@0.1.1/esm/index.mjs",
+            "@arcaege/caca": "{% static 'caca/src/index.js' %}",
             "@arcaege/unc": "{% static 'unc/index.js' %}",
             "@arcaege/unc/kit": "{% static 'unc/kit.js' %}"
         }

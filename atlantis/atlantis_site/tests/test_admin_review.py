@@ -1354,7 +1354,7 @@ class ReviewPageEvidenceTests(BaseTestCase):
 					self.assertContains(response, 'data-card="zipfiles"')
 					self.assertContains(response, f'data-zip-url="{reverse("serve_media", args=[value])}"')
 					self.assertContains(response, "atlantis_site/zip_viewer.js")
-					self.assertContains(response, "data-zip-viewer-template")
+					self.assertContains(response, "data-zip-files")
 					# The designs inside are previewed in the pane, not in
 					# cards of their own.
 					self.assertNotContains(response, 'data-card="freecad"')
@@ -1369,8 +1369,8 @@ class ReviewPageEvidenceTests(BaseTestCase):
 				self.project.save()
 				response = self._page()
 				self.assertContains(response, f'data-card="{card}"')
-				self.assertContains(response, "data-fusion-stage", count=1)
-				self.assertContains(response, "data-fusion-pane-title", count=1)
+				self.assertContains(response, "data-cad-viewer", count=1)
+				self.assertContains(response, "caca/viewer.css", count=1)
 
 	def test_a_recording_nobody_described_says_so(self):
 		self.assertContains(self._page(), "No description from Lookout review")
