@@ -1,5 +1,5 @@
 import { init as fusionViewer, showText } from './fusion_viewer.js';
-import { meshPart } from './onshape_brep.js';
+import kernels from './cad_kernels.js';
 
 // The Onshape card on the review pages (root/_rv_onshape.html). An Onshape
 // link has no file to fetch, so this asks the site, which reads the document
@@ -375,7 +375,7 @@ export function init(card) {
                             const job = getJson(tab.rollbackUrl.replace(/\/0\/$/, `/${count}/`)).then((answer) => {
                                 let approximate = 0;
                                 const bodies = answer.bodies.map((part) => {
-                                    const mesh = meshPart(part.brep || {}, finished.get(part.id));
+                                    const mesh = kernels.meshPart(part.brep || {}, finished.get(part.id));
                                     approximate += mesh.approximate;
                                     const shape = { ...mesh, colors: null, ...edgesOf(mesh.triangles, mesh.faceStarts) };
                                     return { component: 0, body: bodyOf(part, shape, part.name || 'Part') };

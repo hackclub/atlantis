@@ -8,23 +8,23 @@
 // loading its imports drops the messages it is sent meanwhile, and the
 // first ask would never be answered. The handler is set at once instead,
 // and each message waits for them, in the order they came.
-const readers = Promise.all([import('./parasolid_format.js'), import('./parasolid_brep.js')]);
-let states = null;
+const reader = import('./parasolid_format.js');
+let history = null;
 
 onmessage = async ({ data }) => {
     const { id, kind } = data;
     try {
-        const [{ featureNames, partitionTransmits, readHistory }, { meshBodies }] = await readers;
+        const { partitionTransmits, readHistory } = await reader;
         if (kind === 'load') {
             const transmits = await partitionTransmits(new Uint8Array(data.bytes));
-            states = transmits.length ? readHistory(transmits[0], transmits[1]) : null;
-            postMessage({ id, names: states ? states.map((state) => featureNames(state.nodes)) : null });
+            history = transmits.length ? readHistory(transmits[0], transmits[1]) : null;
+            postMessage({ id, names: history ? history.names : null });
             return;
         }
         if (kind === 'state') {
-            if (!states?.[data.index]) throw new Error('no such state');
+            if (!history) throw new Error('no such state');
             const transfer = [];
-            const bodies = meshBodies(states[data.index].nodes).map(({ triangles, normals, faceStarts }) => {
+            const bodies = history.state(data.index).map(({ triangles, normals, faceStarts }) => {
                 transfer.push(triangles.buffer, normals.buffer, faceStarts.buffer);
                 return { triangles, normals, faceStarts };
             });

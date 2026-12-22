@@ -6,7 +6,8 @@
 // Both are in millimetres and the viewer works in Fusion's centimetres, so
 // coordinates are divided by ten on the way out.
 
-import { bodyFrom, chains } from './freecad_format.js';
+import { bodyFrom } from './freecad_format.js';
+import kernels from './cad_kernels.js';
 
 const TO_CM = [0.1, 0, 0, 0, 0, 0.1, 0, 0, 0, 0, 0.1, 0];
 
@@ -234,16 +235,6 @@ function stlColours(bytes, view, count) {
     return any ? colours : null;
 }
 
-// An STL has no faces, so flat regions are found by joining neighbouring
-// triangles that lie in one plane; that is what measuring picks as a face.
-// Edges are where neighbours meet at a sharp angle, or where the mesh is
-// open, chained so each one measures as one line or curve.
-const SHARP = Math.cos((30 * Math.PI) / 180);
-const FLAT = Math.cos((0.5 * Math.PI) / 180);
-// Past this many triangles the regions and edges take too long to work out
-// in a page, so the mesh is drawn as one face with no edges.
-const DETAIL_LIMIT = 400000;
-
 export function readStlFile(buffer) {
     const { raw, colours, solids } = stlTriangles(new Uint8Array(buffer));
     if (!raw.length) throw new Error('it has no triangles');
@@ -265,127 +256,24 @@ export function meshDesign(meshes, upAxis = 'z') {
     return { ...design(bodies), upAxis };
 }
 
+// An STL has no faces, so flat regions are found by joining neighbouring
+// triangles that lie in one plane; that is what measuring picks as a face.
+// Edges are where neighbours meet at a sharp angle, or where the mesh is
+// open, chained so each one measures as one line or curve. The WebAssembly
+// module works them out (cad_kernels/src/bodies.rs); past 400,000
+// triangles the mesh is drawn as one face with no edges.
 function meshBody(raw, name, colours = null) {
     const count = raw.length / 9;
-    const paint = (body, order) => {
-        if (!colours) return body;
-        const first = colours.subarray(0, 3).join();
-        let mixed = false;
-        for (let t = 1; t < count && !mixed; t++) mixed = colours.subarray(t * 3, t * 3 + 3).join() !== first;
-        if (!mixed) { body.color = Array.from(colours.subarray(0, 3)); return body; }
-        body.colors = new Float32Array(count * 9);
-        order.forEach((t, k) => { for (let c = 0; c < 3; c++) body.colors.set(colours.subarray(t * 3, t * 3 + 3), k * 9 + c * 3); });
-        return body;
-    };
-
-    const normals = new Float32Array(count * 3);
-    for (let t = 0; t < count; t++) {
-        const p = raw.subarray(t * 9, t * 9 + 9);
-        const ux = p[3] - p[0]; const uy = p[4] - p[1]; const uz = p[5] - p[2];
-        const vx = p[6] - p[0]; const vy = p[7] - p[1]; const vz = p[8] - p[2];
-        const nx = uy * vz - uz * vy; const ny = uz * vx - ux * vz; const nz = ux * vy - uy * vx;
-        const length = Math.hypot(nx, ny, nz) || 1;
-        normals.set([nx / length, ny / length, nz / length], t * 3);
-    }
-    const flatNormals = (triangles, order) => {
-        const out = new Float32Array(triangles.length);
-        order.forEach((t, k) => { for (let c = 0; c < 3; c++) out.set(normals.subarray(t * 3, t * 3 + 3), k * 9 + c * 3); });
-        return out;
-    };
-    if (count > DETAIL_LIMIT) {
-        const order = Array.from({ length: count }, (_, k) => k);
-        return paint({ name, triangles: raw, normals: flatNormals(raw, order), faceStarts: [0], edges: null, edgeStarts: [] }, order);
-    }
-
-    // Corners matched by position, to a millionth of the mesh's size, in a
-    // hash table of whole numbers (string keys were most of the time on a
-    // large mesh), and each side's triangles.
-    let min = Infinity;
-    let max = -Infinity;
-    for (const value of raw) { if (value < min) min = value; if (value > max) max = value; }
-    const step = Math.max(max - min, 1e-9) * 1e-6;
-    const total = count * 3;
-    const q = new Int32Array(total * 3);
-    for (let k = 0; k < total * 3; k++) q[k] = Math.round((raw[k] - min) / step);
-    let size = 1;
-    while (size < total * 2) size <<= 1;
-    const table = new Int32Array(size).fill(-1); // corner id per slot
-    const first = []; // a vertex of each corner, to compare against
-    const keys = new Int32Array(total);
-    for (let v = 0; v < total; v++) {
-        const x = q[v * 3]; const y = q[v * 3 + 1]; const z = q[v * 3 + 2];
-        let slot = (Math.imul(x, 73856093) ^ Math.imul(y, 19349663) ^ Math.imul(z, 83492791)) & (size - 1);
-        for (;;) {
-            const id = table[slot];
-            if (id < 0) { table[slot] = first.length; keys[v] = first.length; first.push(v); break; }
-            const w = first[id];
-            if (q[w * 3] === x && q[w * 3 + 1] === y && q[w * 3 + 2] === z) { keys[v] = id; break; }
-            slot = (slot + 1) & (size - 1);
-        }
-    }
-    const corners = first.length;
-    const sides = new Map();
-    for (let t = 0; t < count; t++) {
-        for (let c = 0; c < 3; c++) {
-            const a = keys[t * 3 + c];
-            const b = keys[t * 3 + ((c + 1) % 3)];
-            if (a === b) continue;
-            const key = a < b ? a * corners + b : b * corners + a;
-            let side = sides.get(key);
-            if (!side) { side = { triangles: [], a: t * 3 + c, b: t * 3 + ((c + 1) % 3), ka: a, kb: b }; sides.set(key, side); }
-            side.triangles.push(t);
-        }
-    }
-    const dot = (s, t) => normals[s * 3] * normals[t * 3] + normals[s * 3 + 1] * normals[t * 3 + 1] + normals[s * 3 + 2] * normals[t * 3 + 2];
-
-    // Flat regions, by flooding across sides whose triangles share a plane.
-    const neighbours = Array.from({ length: count }, () => []);
-    for (const side of sides.values()) {
-        if (side.triangles.length !== 2) continue;
-        const [s, t] = side.triangles;
-        if (dot(s, t) > FLAT) { neighbours[s].push(t); neighbours[t].push(s); }
-    }
-    const region = new Int32Array(count).fill(-1);
-    const order = [];
-    const faceStarts = [];
-    for (let seed = 0; seed < count; seed++) {
-        if (region[seed] >= 0) continue;
-        faceStarts.push(order.length);
-        const id = faceStarts.length - 1;
-        const stack = [seed];
-        region[seed] = id;
-        while (stack.length) {
-            const t = stack.pop();
-            order.push(t);
-            for (const n of neighbours[t]) if (region[n] < 0) { region[n] = id; stack.push(n); }
-        }
-    }
-    const triangles = new Float32Array(count * 9);
-    order.forEach((t, k) => triangles.set(raw.subarray(t * 9, t * 9 + 9), k * 9));
-
-    // Sharp and open sides, grouped by the regions they part, then chained.
-    const groups = new Map();
-    for (const side of sides.values()) {
-        const [s, t] = side.triangles;
-        const sharp = side.triangles.length !== 2 || (region[s] !== region[t] && dot(s, t) < SHARP);
-        if (!sharp) continue;
-        const key = side.triangles.map((x) => region[x]).sort((x, y) => x - y).join('|');
-        if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push(side);
-    }
-    const edges = [];
-    const edgeStarts = [];
-    const point = (v) => [raw[v * 3], raw[v * 3 + 1], raw[v * 3 + 2]];
-    for (const group of groups.values()) {
-        for (const chain of chains(group)) {
-            edgeStarts.push(edges.length / 6);
-            for (const [a, b] of chain) edges.push(...point(a), ...point(b));
-        }
-    }
-    return paint({
-        name, triangles, normals: flatNormals(triangles, order), faceStarts,
-        edges: new Float32Array(edges), edgeStarts,
-    }, order);
+    const { order, ...shape } = kernels.meshBody(raw);
+    const body = { name, ...shape };
+    if (!colours) return body;
+    const first = colours.subarray(0, 3).join();
+    let mixed = false;
+    for (let t = 1; t < count && !mixed; t++) mixed = colours.subarray(t * 3, t * 3 + 3).join() !== first;
+    if (!mixed) { body.color = Array.from(colours.subarray(0, 3)); return body; }
+    body.colors = new Float32Array(count * 9);
+    order.forEach((t, k) => { for (let c = 0; c < 3; c++) body.colors.set(colours.subarray(t * 3, t * 3 + 3), k * 9 + c * 3); });
+    return body;
 }
 
 // ---------- 3MF ----------
