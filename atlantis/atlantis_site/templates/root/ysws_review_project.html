@@ -21,8 +21,8 @@
 
 {% block shortcut_rows %}
     <dt><kbd>&#8984;</kbd>&thinsp;<kbd>P</kbd></dt><dd>Approve: sends the ship to fraud review</dd>
-    <dt><kbd>&#8984;</kbd>&thinsp;<kbd>E</kbd></dt><dd>Return to T1 (focuses Feedback when it's empty)</dd>
-    <dt><kbd>&#8984;</kbd>&thinsp;<kbd>K</kbd></dt><dd>Request changes: sends it back to the shipper, and their resubmission goes to T1 (focuses Feedback when it's empty)</dd>
+    <dt><kbd>&#8984;</kbd>&thinsp;<kbd>E</kbd></dt><dd>Return to T1 (focuses Feedback if empty)</dd>
+    <dt><kbd>&#8984;</kbd>&thinsp;<kbd>K</kbd></dt><dd>Request changes: shipper fixes and resubmits to T1 (focuses Feedback if empty)</dd>
     <dt><kbd>&#8984;</kbd>&thinsp;<kbd>&crarr;</kbd></dt><dd>Submit the current draft</dd>
     <dt><kbd>&#8984;</kbd>&thinsp;<kbd>J</kbd></dt><dd>Focus the Airtable justification</dd>
     <dt><kbd>&#8984;</kbd>&thinsp;<kbd>F</kbd></dt><dd>Focus Feedback</dd>
@@ -48,9 +48,9 @@
     <p class="rv-form-note">Approve sends it to T3. Changes send it back to the shipper, then T1.</p>
 
     <label class="rv-field">
-        <span class="rv-field-label">Airtable justification <em>(not shown to user)</em><kbd>&#8984;J</kbd></span>
+        <span class="rv-field-label">Airtable justification <em>(private)</em><kbd>&#8984;J</kbd></span>
         <textarea name="justification" id="rv-internal" data-mod-focus="j" rows="4" maxlength="1000"
-                  placeholder="Why the hours sent to HQ are what they are."></textarea>
+                  placeholder="Why HQ gets these hours."></textarea>
         <span class="rv-counter" data-counter-for="rv-internal" data-max="1000"></span>
     </label>
 
@@ -59,7 +59,7 @@
     <label class="rv-field">
         <span class="rv-field-label">Feedback <em>(shown to user)</em><kbd>&#8984;F</kbd></span>
         <textarea name="feedback" id="rv-feedback" data-mod-focus="f" rows="4" maxlength="{{ feedback_max }}" required
-                  placeholder="What the shipper is told about this decision."></textarea>
+                  placeholder="What the shipper will see."></textarea>
         <span class="rv-counter" data-counter-for="rv-feedback" data-max="{{ feedback_max }}"></span>
     </label>
 
@@ -74,7 +74,7 @@
                {% if carried_deductions %}value="{{ carried_deductions }}"{% endif %} data-payout-input>
     </label>
     {% if carried_deductions %}
-    <p class="rv-payout-note">Carried over from the last T2 pass: &minus;{{ carried_deductions }} min. Change it only if that call was wrong.</p>
+    <p class="rv-payout-note">Carried over from the last T2 pass (&minus;{{ carried_deductions }} min). Change only if it was wrong.</p>
     {% endif %}
 
     <div class="rv-payout" data-payout="deduct" data-payout-buckets="{{ payout_buckets }}"
@@ -84,7 +84,7 @@
             <span class="rv-payout-arrow">&rarr;</span>
             <span class="rv-payout-to" data-payout-out>{{ base_layers }} pearls</span>
         </div>
-        <p class="rv-payout-note">Before the T3 reviewer's pearl multiplier.</p>
+        <p class="rv-payout-note">Before T3's pearl multiplier.</p>
     </div>
 
     <div class="rv-verdicts">
@@ -102,7 +102,7 @@
         </button>
         <button type="submit" name="decision" value="C" class="rv-verdict rv-verdict-warn"
                 data-mod-key="k" data-requires="#rv-feedback"
-                data-confirm="Request changes? The shipper is pinged with your feedback, and once they resubmit it goes back to T1 review."
+                data-confirm="Request changes? The shipper gets your feedback, and their resubmission goes to T1."
                 {% if ship.project.locked %}disabled title="Can't review a locked project."{% endif %}>
             Request changes<kbd>&#8984;K</kbd>
         </button>

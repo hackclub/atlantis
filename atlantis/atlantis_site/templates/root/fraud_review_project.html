@@ -20,7 +20,7 @@
 {% endblock %}
 
 {% block shortcut_rows %}
-    <dt><kbd>&#8984;</kbd>&thinsp;<kbd>P</kbd></dt><dd>Approve: finalizes, pays pearls, sends the record to HQ (needs the checklist ticked)</dd>
+    <dt><kbd>&#8984;</kbd>&thinsp;<kbd>P</kbd></dt><dd>Approve: finalize, pay pearls, send to HQ (needs the checklist)</dd>
     <dt><kbd>&#8984;</kbd>&thinsp;<kbd>E</kbd></dt><dd>Return to T1</dd>
     <dt><kbd>&#8984;</kbd>&thinsp;<kbd>T</kbd></dt><dd>Return to T2</dd>
     <dt><kbd>&#8984;</kbd>&thinsp;<kbd>&crarr;</kbd></dt><dd>Submit the current draft</dd>
@@ -88,7 +88,7 @@
                     <p class="rv-airtable-state">{{ airtable_submission.notes|linebreaksbr }}</p>
                 {% endif %}
             {% else %}
-                <p class="rv-airtable-state">Not submitted yet. This is the generated text; what's sent is the copy you edit under Submit Review.</p>
+                <p class="rv-airtable-state">Not submitted yet. This is the generated text; edit what's sent under Submit review.</p>
             {% endif %}
             {% if t3_airtable_screenshot %}
                 <p class="rv-airtable-state">
@@ -106,7 +106,7 @@
             {% if override_justification %}
                 <pre class="rv-airtable-justification">{{ override_justification }}</pre>
             {% else %}
-                <p class="rv-empty">Nothing to justify: no T2 justification and no timelapses on this ship.</p>
+                <p class="rv-empty">Nothing to justify: no T2 justification or timelapses.</p>
             {% endif %}
         </div>
     </details>
@@ -128,10 +128,10 @@
     </dl>
 
     <label class="rv-field">
-        <span class="rv-field-label">Internal notes <em>(not shown to user)</em><kbd>&#8984;J</kbd></span>
+        <span class="rv-field-label">Internal notes <em>(private)</em><kbd>&#8984;J</kbd></span>
         <textarea name="internal_notes" id="rv-internal" data-mod-focus="j" rows="4" maxlength="1000"
-                  data-missing-message="Write internal notes first. Only an approval can go without them."
-                  placeholder="Why this is being finalized, returned, or paid at this rate. Optional when approving."></textarea>
+                  data-missing-message="Add internal notes first. Only approvals can skip them."
+                  placeholder="Why this decision and rate. Optional when approving."></textarea>
         <span class="rv-counter" data-counter-for="rv-internal" data-max="1000"></span>
     </label>
 
@@ -140,9 +140,9 @@
     page. An approval ignores it: the finalized DM carries no note.
     {% endcomment %}
     <label class="rv-field">
-        <span class="rv-field-label">Note to the shipper <em>(sent on a return only)</em></span>
+        <span class="rv-field-label">Note to shipper <em>(returns only)</em></span>
         <textarea name="feedback" id="rv-feedback" rows="3" maxlength="{{ feedback_max }}"
-                  placeholder="What they should know about why it's going back. Not sent when approving."></textarea>
+                  placeholder="Why it's going back."></textarea>
         <span class="rv-counter" data-counter-for="rv-feedback" data-max="{{ feedback_max }}"></span>
     </label>
 
@@ -155,7 +155,7 @@
         <span class="rv-field-label">Justification <em>(sent to HQ)</em></span>
         <textarea name="justification" id="rv-justification" rows="10" maxlength="{{ justification_max }}"
                   class="rv-justification-input"
-                  placeholder="Technical features, any deflation and why, and links anyone can check.">{{ generated_justification }}</textarea>
+                  placeholder="Features, reasons for any deflation, and links anyone can check.">{{ generated_justification }}</textarea>
         <span class="rv-counter" data-counter-for="rv-justification" data-max="{{ justification_max }}"></span>
     </label>
 
@@ -208,7 +208,7 @@
                 {% endfor %}
             </ul>
         {% endif %}
-        <p class="rv-payout-note">Scales the pearls only. The hours sent to Airtable are unchanged.</p>
+        <p class="rv-payout-note">Scales pearls only, not Airtable hours.</p>
     </div>
 
     {% comment %}
