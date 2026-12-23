@@ -23,7 +23,7 @@
         <form action="{% url 'add_internal_comment' ship.id %}" method="POST" class="rv-comment-form">
             {% csrf_token %}
             <textarea name="text" rows="2" maxlength="1000" required
-                      placeholder="Reviewer note: internal, takes no review action"></textarea>
+                      placeholder="Internal note (no review action)"></textarea>
             <button type="submit" class="rv-btn">Add note</button>
         </form>
 

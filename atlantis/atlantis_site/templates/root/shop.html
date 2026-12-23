@@ -10,7 +10,7 @@
     {% if categories %}
     <section class="category-order">
         <h3>Category order</h3>
-        <p class="category-order-hint">Shelves appear in the shop in this order. Drag a row, or use the arrows, then save.</p>
+        <p class="category-order-hint">Shelf order in the shop. Drag a row or use the arrows, then save.</p>
         <form action="{% url 'reorder_categories' %}" method="post">
             {% csrf_token %}
             <ol class="category-order-list" id="categoryOrderList">

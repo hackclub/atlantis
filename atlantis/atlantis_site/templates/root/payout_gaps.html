@@ -6,14 +6,14 @@
 {% block content %}
 <div class="content">
     <h1>Payout Gaps</h1>
-    <h3>Time no payout covers yet, and payouts that paid less than they should have</h3>
+    <h3>Unpaid time and underpaid payouts</h3>
     <p><a href="{% url 'payout_audit' %}">Back to the payout audit</a></p>
 
     <h2>Lapses not on any ship</h2>
     <p><small>
-        A lapse is only attached to a ship when its owner ships or resubmits, so these were written
-        after the project's last ship went out. They're paid once the owner ships again, which needs at
-        least {{ reship_minimum }} tracked minutes of them and an open shipping window.
+        Lapses attach to a ship only when the owner ships or resubmits, so these came after the last
+        ship. They're paid on the next ship, which needs {{ reship_minimum }}+ tracked minutes of them
+        and an open shipping window.
     </small></p>
     {% if unattached %}
     <div class="table-scroll">
@@ -49,9 +49,9 @@
 
     <h2>Underpaid payouts</h2>
     <p><small>
-        Pricing used to drop each week's minutes past the last six-minute mark and round a half pearl
-        to the even one. "Owed" prices the same recorded lines on exact minutes, rounded once to the
-        nearest pearl, a half up. Only standing approvals of finalized ships are checked.
+        Old pricing cut each week's minutes to six-minute steps and rounded half pearls to even.
+        "Owed" reprices the same lines on exact minutes, rounding once, halves up. Only standing
+        approvals of finalized ships are checked.
         {% if unchecked %}{{ unchecked }} approval{{ unchecked|pluralize }} had no recorded breakdown and can't be checked.{% endif %}
     </small></p>
     {% if underpaid %}

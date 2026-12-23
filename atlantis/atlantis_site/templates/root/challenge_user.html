@@ -79,12 +79,11 @@
 
     <h3>Shipped printer hours</h3>
     <p class="muted">
-        Every recording on their ships and whether it counts towards the
+        Each recording on their ships and whether it counts toward the
         {{ standing.weeks|length }}-week total. Only time recorded during the weeks counts,
-        less lapse review cuts (which they can't see) in any week where those come to more
-        than an hour; an hour or less is forgiven, as the streak forgives it. The panel then adds saver hours and
-        passed weeks, takes off removed hours, and stops at the total:
-        it says {{ standing.shipped_printer_display }} shipped,
+        minus lapse review cuts (hidden from them) in weeks where those top an hour. Like the
+        streak, an hour or less is forgiven. Then saver hours and passed weeks are added, removed hours taken off,
+        and the total caps it: {{ standing.shipped_printer_display }} shipped,
         {{ standing.finalized_printer_display }} finalized.
     </p>
     <table class="users-table">
@@ -123,12 +122,11 @@
 
     <h3>Week {{ final_week }} extension</h3>
     <p class="muted">
-        Extra days on week {{ final_week }} for this person only. Time they record in
-        those days counts towards it (pearls for it stay at the prep rate), it can't be
-        missed until it ends, and printers wait for them until then. Giving it after the
-        week has closed reopens it. Everyone else's ends {{ usual_final_deadline }}
-        Eastern. Any number of days; shipping and new projects stay open for them until the
-        end of the day after it, if that's later than everyone else's close. Set 0 to take it away.
+        Extra days on week {{ final_week }} for this person only. Time recorded then counts
+        toward the week (at the prep pearl rate), the week can't be missed, and printers wait
+        until it ends. Granting it after the week closed reopens it. Everyone else's ends
+        {{ usual_final_deadline }} Eastern. Shipping and new projects stay open for them until
+        the day after it ends, if that's later than the usual close. Set 0 to remove.
     </p>
     {% if extension %}
         <p>
@@ -152,11 +150,10 @@
 
     <h3>Prep weeks extension</h3>
     <p class="muted">
-        Extra days on the prep weeks after week {{ final_week }}, for this person only, counted
-        from everyone else's close ({{ usual_shipping_close }} Eastern). Shipping and new
-        projects stay open for them until then. Time they record in those days is prep time:
-        pearls at the prep rate, and it counts towards no week or printer. Giving it after the
-        prep weeks have ended reopens shipping for them. Set 0 to take it away.
+        Extra prep days after week {{ final_week }} for this person only, counted from the
+        usual close ({{ usual_shipping_close }} Eastern). Shipping and new projects stay open
+        for them until then. Time recorded then is prep time: prep-rate pearls, no week or
+        printer credit. Granting it after prep ends reopens shipping. Set 0 to remove.
     </p>
     {% if prep_extension %}
         <p>

@@ -35,7 +35,7 @@ T1_CHECKLIST = [
     {
         "key": "description",
         "label": "Good description on the Printables page",
-        "detail": "Detailed, and it actually describes this project rather than a sentence of filler.",
+        "detail": "Detailed and about this project, not a line of filler.",
     },
     {
         "key": "models_present",
@@ -77,12 +77,12 @@ T3_CHECKLIST = [
     {
         "key": "eligible",
         "label": "Eligible for the unified database",
-        "detail": "Not a school assignment, not paid Hack Club work, and not a duplicate of a project already submitted. An update counts only the new work.",
+        "detail": "Not schoolwork, paid Hack Club work, or a duplicate of an earlier submission. Updates count only new work.",
     },
     {
         "key": "original",
         "label": "Original work, no signs of fraud",
-        "detail": "Not copied or a lightly modified remix, and the journals and timelapses show real incremental work, not something manufactured after the fact.",
+        "detail": "Not copied or a light remix. Journals and timelapses show real, incremental work, not something faked after the fact.",
     },
     {
         "key": "code_url",
@@ -92,7 +92,7 @@ T3_CHECKLIST = [
     {
         "key": "reproducible",
         "label": "Someone else could rebuild it from the listing",
-        "detail": "Modifiable CAD (.STEP, .F3D, not just .STL), plus a BOM and wiring diagram if it has electronics, and any build steps beyond printing.",
+        "detail": "Editable CAD (.STEP, .F3D, not just .STL), any build steps beyond printing, and a BOM and wiring diagram for electronics.",
     },
     {
         "key": "playable_url",
@@ -112,12 +112,12 @@ T3_CHECKLIST = [
     {
         "key": "hours",
         "label": "Airtable time is hours you're confident are real",
-        "detail": "Proportional to the project's complexity. When in doubt, deflate; AI-generated work counts only the genuine effort around it.",
+        "detail": "Proportional to complexity. When in doubt, deflate. AI-generated work counts only the real effort around it.",
     },
     {
         "key": "justification",
         "label": "The justification would convince someone who wasn't here",
-        "detail": "Specific technical features, a reason for any deflation, and evidence anyone can go check. Not \"looks good\".",
+        "detail": "Specific features, a reason for any deflation, and evidence anyone can check. Not \"looks good\".",
     },
 ]
 
