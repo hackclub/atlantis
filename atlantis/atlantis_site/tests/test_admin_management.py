@@ -400,7 +400,7 @@ class AdminEditProjectTests(BaseTestCase):
 		self._edit()
 		self.project.refresh_from_db()
 		self.assertEqual(self.project.title, "Renamed")
-		self.assertEqual(self.project.printablesUrl, VALID_PRINTABLES_URL)
+		self.assertEqual(self.project.printablesUrl, "https://www.printables.com/model/12345")
 		self.assertEqual(self.project.editor_model_url, VALID_R2_URL)
 		self.assertFalse(self.project.deleted)
 

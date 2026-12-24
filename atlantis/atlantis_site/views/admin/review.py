@@ -21,7 +21,7 @@ from ...models import (
 )
 from ...checklists import T1_CHECKLIST, T3_CHECKLIST, ticked, unticked, unticked_message
 from ...submissions import build_generated_justification, build_override_justification, submit_ship
-from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, find_slack_message, slack_mention, record_audit, get_model_info, printables_files, printables_files_updated, printables_file_tree, printables_license_terms, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
+from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, find_slack_message, slack_mention, record_audit, get_model_info, printables_model_id, printables_files, printables_files_updated, printables_file_tree, printables_license_terms, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
 from ...challenge import brackets_for, draw_brackets, drawn_from_breakdown, release_brackets
 from .streak import record_decision
 from .queue import (
@@ -364,11 +364,11 @@ def printables_listing(ship):
     None when nothing is published or Printables can't be reached; the page
     says which, since a missing listing is itself something to review.
     """
-    url = ship.project.printablesUrl
-    if not url:
+    model_id = printables_model_id(ship.project.printablesUrl)
+    if not model_id:
         return None
     try:
-        model = get_model_info(url.split('/model/')[1].split('-')[0])
+        model = get_model_info(model_id)
     except Exception:
         return None
     license = model.get("license") or {}

@@ -1086,6 +1086,21 @@ class PrintablesListingTests(BaseTestCase):
 				self.assertContains(response, "Page last updated Mar 2, 2026")
 				self.assertContains(response, "Files last updated Jan 15, 2026")
 
+	def test_model_id_is_read_from_any_page_of_the_model(self):
+		# A link saved before links were normalised can point at a sub-page,
+		# such as the edit page, and still names the same model.
+		reviewer = grant_perms(make_user("rev"), "t1_review")
+		self.client.force_login(reviewer)
+		project = make_project(make_user("author"), shippable=True,
+			printablesUrl="https://www.printables.com/model/1939421/edit")
+		ship = make_ship(project, status=Ship.ShipStatus.T1_QUEUE, journal_minutes=(60,))
+		response = self.client.get(reverse("review_project", args=[ship.id]))
+		self.assertEqual(response.status_code, 200)
+		review_lookup = self.model_info_mocks[
+			self.MODEL_INFO_TARGETS.index("atlantis_site.views.admin.review.get_model_info")
+		]
+		review_lookup.assert_called_with("1939421")
+
 	def test_unreachable_printables_says_so(self):
 		reviewer = grant_perms(make_user("rev"), "t2_review")
 		self.client.force_login(reviewer)

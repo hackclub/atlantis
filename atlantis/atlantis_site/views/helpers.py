@@ -79,28 +79,51 @@ def staff_member_required(view_func):
 def check_perms(perms):
     return user_passes_test(lambda user: any(user.has_perm(p) for p in perms))
 
-def is_valid_printables_url(value):
-    """True when value is an https URL whose host really is printables.com.
+# A model's page and every page under it (/files, /edit, /comments, ...) start
+# /model/<id>, with the slug, when there is one, joined to the ID by a dash.
+# Twelve digits keeps the canonical form short and the ID a sane number.
+_PRINTABLES_MODEL_PATH = re.compile(r"/model/(\d{1,12})(?=[-/]|$)")
 
-    An allowlist on the parsed host rather than a regex on the URL: linear on
-    input it can't match, and it drops `https://printables.com@evil.com`,
-    where the lookalike is only the userinfo.
+PRINTABLES_URL_MESSAGE = (
+    "Printables URL must link to a model on printables.com, "
+    "like https://www.printables.com/model/12345-name."
+)
+
+def printables_model_id(value):
+    """The model ID in an https printables.com model link, or None.
+
+    Takes any page of a model, such as `/model/123-thing/files` or
+    `/model/123/edit`, and gives "123". The host is checked against an
+    allowlist after parsing rather than with a regex on the URL: that stays
+    linear on input it can't match, and it drops
+    `https://printables.com@evil.com`, where the lookalike is only the userinfo.
     """
     if not value or len(value) > MAX_URL_LENGTH:
-        return False
+        return None
     try:
         parsed = urlparse(value)
-    except ValueError:
-        return False
-    if parsed.scheme.lower() != "https":
-        return False
-    try:
         port = parsed.port
     except ValueError:
-        return False
-    if port not in (None, ALLOWED_URL_PORTS["https"]):
-        return False
-    return (parsed.hostname or "").lower() in PRINTABLES_HOSTS
+        return None
+    if parsed.scheme.lower() != "https" or port not in (None, ALLOWED_URL_PORTS["https"]):
+        return None
+    if (parsed.hostname or "").lower() not in PRINTABLES_HOSTS:
+        return None
+    match = _PRINTABLES_MODEL_PATH.match(parsed.path)
+    return str(int(match.group(1))) if match else None
+
+def normalize_printables_url(value):
+    """The one form a Printables model link is stored in, or None if it isn't one.
+
+    Only the ID: the slug follows the model's title, and Printables redirects
+    the bare ID to the current one.
+    """
+    model_id = printables_model_id(value)
+    return f"https://www.printables.com/model/{model_id}" if model_id else None
+
+def is_valid_printables_url(value):
+    """True when value links to a model on printables.com."""
+    return printables_model_id(value) is not None
 
 def layers_for_minutes(minutes, multiplier=PAYOUT_MULTIPLIER_DEFAULT):
     # PEARLS_PER_HOUR prorated over six-minute buckets, scaled by the T3
@@ -935,8 +958,12 @@ def _fetch_model_info(model_id: str) -> dict:
 
     if "errors" in data:
         raise ValueError(f"GraphQL API errors: {data['errors']}")
-    
-    return data["data"]["print"]
+
+    # An ID Printables has no model for comes back as a null print, not an error.
+    model = data["data"]["print"]
+    if not model:
+        raise ValueError(f"Printables has no model {model_id}")
+    return model
 
 # Printables sorts a model's files into these four lists by kind, and a file in
 # a folder sits in the same list as the rest, with its folder's name set.

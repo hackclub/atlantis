@@ -16,7 +16,7 @@ import os
 from ... import airtable, challenge, weeks
 from ...models import Journal, Permissions, Profile, Project, Ship, Timelapse
 from .shop import address_lookup
-from ..helpers import check_perms, staff_member_required, invite_to_autojoin_channels_in_background, is_valid_image_url, record_audit, is_valid_printables_url, is_valid_editor_model_url, format_minutes, INT_FIELD_MAX, INT_FIELD_MIN, field_max_length, too_long
+from ..helpers import check_perms, staff_member_required, invite_to_autojoin_channels_in_background, is_valid_image_url, record_audit, normalize_printables_url, PRINTABLES_URL_MESSAGE, is_valid_editor_model_url, format_minutes, INT_FIELD_MAX, INT_FIELD_MIN, field_max_length, too_long
 
 # Rows per page on the admin's user and project tables. Big enough that a
 # search usually lands on one page; small enough that the page isn't the
@@ -429,23 +429,21 @@ def admin_edit_project(request, project_id):
         messages.error(request, "Description too long (max 1000 chars)")
         return redirect("manage_projects")
     
-    if not is_valid_printables_url(printablesUrl) and printablesUrl:
-        messages.error(request, "Invalid printables URL")
-        return redirect("manage_projects")
+    if printablesUrl:
+        printablesUrl = normalize_printables_url(printablesUrl)
+        if not printablesUrl:
+            messages.error(request, PRINTABLES_URL_MESSAGE)
+            return redirect("manage_projects")
     
     if not is_valid_editor_model_url(editor_model_url) and editor_model_url:
         messages.error(request, "Invalid editor model URL")
         return redirect("manage_projects")
 
-    # Both URL validators vouch for strings wider than the columns that hold
-    # them, so the overflow would land as a DataError rather than a message.
-    for label, value, field in (
-        ("Printables URL", printablesUrl, "printablesUrl"),
-        ("Editor model URL", editor_model_url, "editor_model_url"),
-    ):
-        if too_long(value, Project, field):
-            messages.error(request, f"{label} too long (max {field_max_length(Project, field)} chars)")
-            return redirect("manage_projects")
+    # The editor model validator vouches for strings wider than the column that
+    # holds them, so the overflow would land as a DataError rather than a message.
+    if too_long(editor_model_url, Project, "editor_model_url"):
+        messages.error(request, f"Editor model URL too long (max {field_max_length(Project, 'editor_model_url')} chars)")
+        return redirect("manage_projects")
 
     project.title = title
     project.description = description
