@@ -1,11 +1,11 @@
 services:
   web:
-    # SOURCE_COMMIT becomes the Sentry release. Build with
-    # `SOURCE_COMMIT=$(git rev-parse HEAD) docker compose up --build -d`.
+    # GIT_SHA becomes the Sentry release. Build with
+    # `GIT_SHA=$(git rev-parse HEAD) docker compose up --build -d`.
     build:
       context: .
       args:
-        SOURCE_COMMIT: ${SOURCE_COMMIT:-}
+        GIT_SHA: ${GIT_SHA:-unknown}
     restart: unless-stopped
     expose:
       - "8000"
@@ -26,7 +26,7 @@ services:
     build:
       context: .
       args:
-        SOURCE_COMMIT: ${SOURCE_COMMIT:-}
+        GIT_SHA: ${GIT_SHA:-unknown}
     restart: unless-stopped
     env_file:
       - .env

@@ -26,10 +26,11 @@ load_dotenv(BASE_DIR / '.env')
 # is read by the SDK itself and defaults to "production".
 #
 #   SENTRY_DSN                          the project's DSN (never commit it)
-#   SENTRY_RELEASE                      release name for release health
-#                                       (default: SOURCE_COMMIT, the commit
-#                                       the image was built from, passed as a
-#                                       build arg; then the local git commit)
+#   SENTRY_RELEASE                      release name for release health. The
+#                                       Dockerfile sets it from the GIT_SHA
+#                                       build arg; "unknown" (no GIT_SHA) counts
+#                                       as unset, and then the SDK tries the
+#                                       local git commit
 #   SENTRY_TRACES_SAMPLE_RATE           share of requests traced (default: 1.0)
 #   SENTRY_PROFILE_SESSION_SAMPLE_RATE  share of processes profiled (default: 1.0)
 #   SENTRY_LOG_LEVEL                    lowest level sent as a Sentry log:
@@ -67,12 +68,18 @@ if SENTRY_DSN:
         SENTRY_LOG_LEVEL = "INFO"
     _sentry_log_level = logging.getLevelName(SENTRY_LOG_LEVEL)
 
+    # Release health needs a release: without one the SDK discards every
+    # session. "unknown" is the Dockerfile's placeholder for a build without
+    # GIT_SHA. It comes out of the environment too, because with release=None
+    # the SDK reads SENTRY_RELEASE itself before trying the local git checkout.
+    _sentry_release = os.environ.get("SENTRY_RELEASE", "").strip()
+    if _sentry_release in ("", "unknown"):
+        os.environ.pop("SENTRY_RELEASE", None)
+        _sentry_release = None
+
     sentry_sdk.init(
         dsn=SENTRY_DSN,
-        # Release health needs a release: without one the SDK discards every
-        # session. None lets the SDK try the local git checkout, which the
-        # image doesn't have.
-        release=os.environ.get("SENTRY_RELEASE") or os.environ.get("SOURCE_COMMIT") or None,
+        release=_sentry_release,
         # One session per request, which is what release health counts.
         auto_session_tracking=True,
         integrations=[
@@ -86,7 +93,7 @@ if SENTRY_DSN:
     if not sentry_sdk.get_client().options.get("release"):
         print(
             "Sentry has no release (set SENTRY_RELEASE or build with "
-            "SOURCE_COMMIT), so release health sessions are not sent",
+            "GIT_SHA), so release health sessions are not sent",
             file=sys.stderr,
         )
 
