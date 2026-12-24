@@ -20,6 +20,67 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # env
 load_dotenv(BASE_DIR / '.env')
 
+# Sentry: errors, logs, traces, profiles and metrics, from the web container and
+# the scheduled commands alike. Off unless SENTRY_DSN is set; leave it out of a
+# local .env, which tests load too, so neither sends anything. SENTRY_ENVIRONMENT
+# and SENTRY_RELEASE are read by the SDK itself; the environment defaults to
+# "production".
+#
+#   SENTRY_DSN                          the project's DSN (never commit it)
+#   SENTRY_TRACES_SAMPLE_RATE           share of requests traced (default: 1.0)
+#   SENTRY_PROFILE_SESSION_SAMPLE_RATE  share of processes profiled (default: 1.0)
+#   SENTRY_LOG_LEVEL                    lowest level sent as a Sentry log:
+#                                       DEBUG, INFO, WARNING, ERROR or CRITICAL
+#                                       (default: INFO; anything else falls
+#                                       back to INFO with a warning on stderr)
+#
+# Unhandled errors and sentry_sdk.metrics calls need nothing beyond init. Since
+# SDK 3.0, records from the standard logging module only reach Sentry through
+# LoggingIntegration: records at SENTRY_LOG_LEVEL and up become Sentry logs,
+# and ERROR and up (logger.exception in a background job, say) also open an
+# issue, whatever SENTRY_LOG_LEVEL says. Python drops records below a logger's
+# level before Sentry sees them, and the default is WARNING, so LOGGING below
+# sets the root logger to SENTRY_LOG_LEVEL, but never above WARNING, so a
+# stricter SENTRY_LOG_LEVEL neither stops issues opening nor hides warnings
+# from stderr. It adds no handler: what reaches stdout is unchanged. Profiling
+# runs while a request is traced.
+SENTRY_DSN = os.environ.get("SENTRY_DSN")
+if SENTRY_DSN:
+    import logging
+    import sys
+
+    import sentry_sdk
+    from sentry_sdk.integrations.django import DjangoIntegration
+    from sentry_sdk.integrations.logging import LoggingIntegration
+
+    SENTRY_LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+    SENTRY_LOG_LEVEL = os.environ.get("SENTRY_LOG_LEVEL", "INFO").strip().upper()
+    if SENTRY_LOG_LEVEL not in SENTRY_LOG_LEVELS:
+        print(
+            f"SENTRY_LOG_LEVEL={SENTRY_LOG_LEVEL!r} is not one of "
+            f"{', '.join(sorted(SENTRY_LOG_LEVELS))}; using INFO",
+            file=sys.stderr,
+        )
+        SENTRY_LOG_LEVEL = "INFO"
+    _sentry_log_level = logging.getLevelName(SENTRY_LOG_LEVEL)
+
+    sentry_sdk.init(
+        dsn=SENTRY_DSN,
+        integrations=[
+            DjangoIntegration(),
+            LoggingIntegration(level=_sentry_log_level, event_level=logging.ERROR),
+        ],
+        traces_sample_rate=float(os.environ.get("SENTRY_TRACES_SAMPLE_RATE", "1.0")),
+        profile_session_sample_rate=float(os.environ.get("SENTRY_PROFILE_SESSION_SAMPLE_RATE", "1.0")),
+        profile_lifecycle="trace",
+    )
+
+    LOGGING = {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "root": {"level": min(_sentry_log_level, logging.WARNING)},
+    }
+
 HCA_CLIENT_ID = os.environ.get("HCA_CLIENT_ID")
 HCA_CLIENT_SECRET = os.environ.get("HCA_CLIENT_SECRET")
 HCA_CALLBACK_URI = os.environ.get("HCA_CALLBACK_URI")

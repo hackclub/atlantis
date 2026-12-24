@@ -385,3 +385,10 @@ def review_counts(request):
         "totals": totals,
         "zone_name": weeks.zone().key,
     })
+
+
+@staff_member_required
+@check_perms(["atlantis_site.organizer"])
+def sentry_debug(request):
+    """Raises on purpose, so an organizer can check that errors reach Sentry."""
+    1 / 0
