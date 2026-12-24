@@ -12,6 +12,14 @@ RUN npm install --no-audit --no-fund
 
 FROM python:3.12-slim
 
+# The commit this image was built from, as the Sentry release. The image has no
+# .git to read it from, so the deploy passes it in as the GIT_SHA build arg
+# (see docker-compose.yml for local builds). "unknown" means it wasn't passed,
+# and settings.py treats it as no release. A SENTRY_RELEASE in .env still wins,
+# since env_file overrides the image's environment.
+ARG GIT_SHA=unknown
+ENV SENTRY_RELEASE=$GIT_SHA
+
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 

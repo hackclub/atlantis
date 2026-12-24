@@ -1,6 +1,11 @@
 services:
   web:
-    build: .
+    # GIT_SHA becomes the Sentry release. Build with
+    # `GIT_SHA=$(git rev-parse HEAD) docker compose up --build -d`.
+    build:
+      context: .
+      args:
+        GIT_SHA: ${GIT_SHA:-unknown}
     restart: unless-stopped
     expose:
       - "8000"
@@ -18,7 +23,10 @@ services:
   # web owns that, and scheduler.sh waits for it. See that file for why this
   # is a loop rather than cron.
   cron:
-    build: .
+    build:
+      context: .
+      args:
+        GIT_SHA: ${GIT_SHA:-unknown}
     restart: unless-stopped
     env_file:
       - .env

@@ -23,10 +23,14 @@ load_dotenv(BASE_DIR / '.env')
 # Sentry: errors, logs, traces, profiles and metrics, from the web container and
 # the scheduled commands alike. Off unless SENTRY_DSN is set; leave it out of a
 # local .env, which tests load too, so neither sends anything. SENTRY_ENVIRONMENT
-# and SENTRY_RELEASE are read by the SDK itself; the environment defaults to
-# "production".
+# is read by the SDK itself and defaults to "production".
 #
 #   SENTRY_DSN                          the project's DSN (never commit it)
+#   SENTRY_RELEASE                      release name for release health. The
+#                                       Dockerfile sets it from the GIT_SHA
+#                                       build arg; "unknown" (no GIT_SHA) counts
+#                                       as unset, and then the SDK tries the
+#                                       local git commit
 #   SENTRY_TRACES_SAMPLE_RATE           share of requests traced (default: 1.0)
 #   SENTRY_PROFILE_SESSION_SAMPLE_RATE  share of processes profiled (default: 1.0)
 #   SENTRY_LOG_LEVEL                    lowest level sent as a Sentry log:
@@ -64,8 +68,20 @@ if SENTRY_DSN:
         SENTRY_LOG_LEVEL = "INFO"
     _sentry_log_level = logging.getLevelName(SENTRY_LOG_LEVEL)
 
+    # Release health needs a release: without one the SDK discards every
+    # session. "unknown" is the Dockerfile's placeholder for a build without
+    # GIT_SHA. It comes out of the environment too, because with release=None
+    # the SDK reads SENTRY_RELEASE itself before trying the local git checkout.
+    _sentry_release = os.environ.get("SENTRY_RELEASE", "").strip()
+    if _sentry_release in ("", "unknown"):
+        os.environ.pop("SENTRY_RELEASE", None)
+        _sentry_release = None
+
     sentry_sdk.init(
         dsn=SENTRY_DSN,
+        release=_sentry_release,
+        # One session per request, which is what release health counts.
+        auto_session_tracking=True,
         integrations=[
             DjangoIntegration(),
             LoggingIntegration(level=_sentry_log_level, event_level=logging.ERROR),
@@ -74,6 +90,12 @@ if SENTRY_DSN:
         profile_session_sample_rate=float(os.environ.get("SENTRY_PROFILE_SESSION_SAMPLE_RATE", "1.0")),
         profile_lifecycle="trace",
     )
+    if not sentry_sdk.get_client().options.get("release"):
+        print(
+            "Sentry has no release (set SENTRY_RELEASE or build with "
+            "GIT_SHA), so release health sessions are not sent",
+            file=sys.stderr,
+        )
 
     LOGGING = {
         "version": 1,
