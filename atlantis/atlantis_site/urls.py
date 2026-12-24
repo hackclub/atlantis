@@ -96,6 +96,7 @@ urlpatterns = [
     path("root/ships/<int:ship_id>/comment/", add_internal_comment, name="add_internal_comment"),
     path("root/review-claim/<slug:queue_key>/<int:item_id>/beat", review_heartbeat, name="review_heartbeat"),
     path("root/audit_log/", audit_log, name="audit_log"),
+    path("root/sentry-debug/", sentry_debug, name="sentry_debug"),
     path("root/onshape/connect/", onshape_connect, name="onshape_connect"),
     path("root/onshape/disconnect/", onshape_disconnect, name="onshape_disconnect"),
     path("onshape/", onshape_pool, name="onshape_pool"),
