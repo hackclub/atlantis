@@ -1,6 +1,11 @@
 services:
   web:
-    build: .
+    # SOURCE_COMMIT becomes the Sentry release. Build with
+    # `SOURCE_COMMIT=$(git rev-parse HEAD) docker compose up --build -d`.
+    build:
+      context: .
+      args:
+        SOURCE_COMMIT: ${SOURCE_COMMIT:-}
     restart: unless-stopped
     expose:
       - "8000"
@@ -18,7 +23,10 @@ services:
   # web owns that, and scheduler.sh waits for it. See that file for why this
   # is a loop rather than cron.
   cron:
-    build: .
+    build:
+      context: .
+      args:
+        SOURCE_COMMIT: ${SOURCE_COMMIT:-}
     restart: unless-stopped
     env_file:
       - .env

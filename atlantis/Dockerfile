@@ -39,6 +39,13 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 COPY --from=js /js/node_modules ./node_modules
 
+# The commit this image was built from, which Sentry uses as the release when
+# SENTRY_RELEASE isn't set. The image has no .git to read it from, so it comes
+# in as a build arg (see docker-compose.yml). Declared after the slow layers so
+# a new commit doesn't rebuild them.
+ARG SOURCE_COMMIT=""
+ENV SOURCE_COMMIT=$SOURCE_COMMIT
+
 EXPOSE 8000
 
 CMD sh -c "python manage.py migrate && python manage.py collectstatic --noinput && gunicorn atlantis.wsgi:application --config gunicorn.conf.py"
