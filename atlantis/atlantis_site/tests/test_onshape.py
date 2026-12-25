@@ -285,9 +285,10 @@ class OnshapePreviewTests(BaseTestCase):
 		self.assertEqual(tab["bodies"][0]["name"], "Bracket")
 		self.assertEqual(len(meshes_asked), len(accounts))
 		self.assertEqual(sum(c.args[:1] == (key,) for c in get.call_args_list), 1)
-	def test_a_warm_assembly_reads_its_part_studios_in_one_query(self):
-		"""However many Part Studios an assembly uses, their cached parts cost
-		one cache query between them, not one each."""
+	def test_an_assembly_reads_and_writes_its_part_studios_in_one_query_each(self):
+		"""However many Part Studios an assembly uses, keeping their parts the
+		first time and reading them after cost one cache query each between
+		them, not one each."""
 		self.connect()
 		other = "9" * 24
 		two_sources = {**ASSEMBLY, "rootAssembly": {**ASSEMBLY["rootAssembly"], "instances": [
@@ -301,12 +302,14 @@ class OnshapePreviewTests(BaseTestCase):
 		def many(requests_):
 			return [two_sources if path.startswith("/assemblies/") else answer(path, params) for path, params in requests_]
 		url = reverse("onshape_tab", args=[self.project.id, ASM])
+		mesh_queries = lambda queries: [q["sql"] for q in queries.captured_queries if "onshape:mesh2" in q["sql"]]
 		with patch.object(onshape.Caller, "many", side_effect=many):
-			self.assertEqual(len(self.client.get(url).json()["occurrences"]), 2)
-			with CaptureQueriesContext(connection) as queries:
+			with CaptureQueriesContext(connection) as cold:
 				self.assertEqual(len(self.client.get(url).json()["occurrences"]), 2)
-		mesh_reads = [q["sql"] for q in queries.captured_queries if "onshape:mesh2" in q["sql"]]
-		self.assertEqual(len(mesh_reads), 1)
+			with CaptureQueriesContext(connection) as warm:
+				self.assertEqual(len(self.client.get(url).json()["occurrences"]), 2)
+		self.assertEqual([sql.split()[0] for sql in mesh_queries(cold)], ["SELECT", "INSERT"])
+		self.assertEqual(len(mesh_queries(warm)), 1)
 
 	def test_only_the_documents_own_tabs_are_read(self):
 		self.connect()

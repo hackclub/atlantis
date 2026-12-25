@@ -337,11 +337,13 @@ DATABASES = {
 # Backed by a Postgres table (created by migration 0041) so cache state — most
 # importantly the rate-limit windows in views.helpers.rate_limit — is shared
 # across all gunicorn workers rather than living per-process. A high MAX_ENTRIES
-# keeps active rate-limit windows from being culled early under load.
+# keeps active rate-limit windows from being culled early under load. The
+# backend is Django's own with a set_many that writes a batch in one query
+# (see atlantis_site.cache_backend).
 
 CACHES = {
     "default": {
-        "BACKEND": "django.core.cache.backends.db.DatabaseCache",
+        "BACKEND": "atlantis_site.cache_backend.DatabaseCache",
         "LOCATION": "atlantis_cache",
         "OPTIONS": {
             "MAX_ENTRIES": 10000,
