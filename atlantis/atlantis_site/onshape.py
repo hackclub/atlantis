@@ -1538,25 +1538,126 @@ def _joint(data, transforms, name_of):
 	}
 
 
+# A mate's limits, by the parameter each end is in: how far its second
+# connector may turn about (radians) and slide along (metres) the shared z
+# axis, counted from where the connectors meet. Revolute mates have the turn,
+# sliders the slide, cylindrical mates both.
+_LIMITS = {"turn": ("limitAxialZMin", "limitAxialZMax"), "slide": ("limitZMin", "limitZMax")}
+_LIMITED = {"revolute": ("turn",), "slider": ("slide",), "cylindrical": ("turn", "slide")}
+_UNITS = {"deg": math.pi / 180, "degree": math.pi / 180, "rad": 1.0, "radian": 1.0, "m": 1.0, "meter": 1.0,
+	"cm": 0.01, "centimeter": 0.01, "mm": 0.001, "millimeter": 0.001, "in": 0.0254, "inch": 0.0254,
+	"ft": 0.3048, "foot": 0.3048, "yd": 0.9144, "yard": 0.9144}
+
+
+def _quantity(expression):
+	"""A plain quantity such as "45 deg", "-0.25 in" or "0.0*deg", in radians
+	or metres; None for anything else (a variable, a sum)."""
+	match = re.fullmatch(r"\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?)\s*\*?\s*([a-z]+)\s*", str(expression or "").lower())
+	if not match or match.group(2) not in _UNITS:
+		return None
+	value = float(match.group(1)) * _UNITS[match.group(2)]
+	return value if math.isfinite(value) else None
+
+
+def _mate_limits(features):
+	"""Each mate's limits from the assembly's feature list, by feature id:
+	{"turn": [min, max], "slide": [min, max]}, an end None where it has none.
+	A limit set by a configuration or a variable is left out."""
+	out = {}
+	for feature in (features or {}).get("features") or [] if isinstance(features, dict) else []:
+		feature = feature.get("message", feature) if isinstance(feature, dict) else {}
+		if str(feature.get("featureType") or "") != "mate":
+			continue
+		parameters = {}
+		for parameter in feature.get("parameters") or []:
+			parameter = parameter.get("message", parameter) if isinstance(parameter, dict) else {}
+			if parameter.get("parameterId"):
+				parameters[parameter["parameterId"]] = parameter
+		enabled = parameters.get("limitsEnabled") or {}
+		if enabled.get("value") is not True:
+			continue
+
+		def end(pid):
+			parameter = parameters.get(pid) or {}
+			# Onshape names an end that isn't set ("No minimum") in nullValue.
+			if parameter.get("isNull") or parameter.get("nullValue"):
+				return None
+			return _quantity(parameter.get("expression"))
+
+		limits = {}
+		for kind, (low, high) in _LIMITS.items():
+			pair = [end(low), end(high)]
+			if pair != [None, None]:
+				limits[kind] = pair
+		if limits and feature.get("featureId"):
+			out[str(feature["featureId"])[:40]] = limits
+	return out
+
+
+def _add_limits(joints, limits, values):
+	"""Puts each joint's limits on it as the viewer counts them: from where
+	the parts are drawn, for its second side against its first. Onshape's
+	mate values say where the first connector is against the second, the
+	other way round, so each end is the drawn value less the limit."""
+	drawn = {}
+	for value in (values or {}).get("mateValues") or [] if isinstance(values, dict) else []:
+		if isinstance(value, dict) and value.get("featureId"):
+			drawn[str(value["featureId"])[:40]] = value
+	for joint in joints:
+		found = limits.get(joint.get("id"))
+		now = drawn.get(joint.get("id"))
+		if not found or not now:
+			continue
+		out = {}
+		for kind in _LIMITED.get(joint.get("type"), ()):
+			pair = found.get(kind)
+			current = now.get("rotationZ" if kind == "turn" else "translationZ")
+			if not pair or not isinstance(current, (int, float)) or not math.isfinite(current):
+				continue
+			low, high = pair
+			if low is not None and high is not None and low > high:
+				low, high = high, low
+			out[kind] = [None if high is None else current - high, None if low is None else current - low]
+		if out:
+			joint["limits"] = {"turn": out.get("turn"), "slide": out.get("slide")}
+
+
 def assembly(caller, ref, tab, tabs):
 	"""An Assembly tab: every part occurrence, placed, with the parts' meshes
 	from the Part Studios they come from. One call for the definition, kept
 	per version; then two for each Part Studio it uses that nobody has read
 	at that version yet, all at once. A Part Studio in this document is the
 	same entry its own tab uses, so opening both costs its calls once."""
-	key = f"onshape:asm3:{ref['did']}:{tab['id']}:{tab['microversion'] or ref['wvmid']}"
+	key = f"onshape:asm4:{ref['did']}:{tab['id']}:{tab['microversion'] or ref['wvmid']}"
 	structure = _remembered(key)
 	if structure is None:
 		base = f"{_wvm_path(ref['did'], ref['wvm'], ref['wvmid'])}/e/{tab['id']}"
+		# The definition, and the feature list for the mates' limits, which
+		# the definition leaves out.
+		definition, features = caller.many([
+			(f"/assemblies{base}", {"includeMateFeatures": "true", "excludeSuppressed": "true"}),
+			(f"/assemblies{base}/features", {}),
+		])
 		try:
-			definition = caller.get(f"/assemblies{base}", {"includeMateFeatures": "true", "excludeSuppressed": "true"})
+			if isinstance(definition, OnshapeError):
+				raise definition
 			if not isinstance(definition, dict):
 				raise OnshapeError("failed", "Onshape's assembly definition wasn't an object")
 		except OnshapeError as exc:
 			_remember_failure(key, exc)
 			raise
 		structure = _assembly_structure(definition, ref)
-		_remember(key, structure)
+		limits = {} if isinstance(features, OnshapeError) else _mate_limits(features)
+		# Where each limited mate is as drawn, to count its limits from.
+		# Onshape gives mate values for a workspace or a version only.
+		if any(j.get("id") in limits for j in structure["joints"]) and ref["wvm"] in ("w", "v"):
+			values = caller.many([(f"/assemblies{base}/matevalues", {})])[0]
+			if not isinstance(values, OnshapeError):
+				_add_limits(structure["joints"], limits, values)
+		# Not kept when the feature list was only late or refused for now, so
+		# the next read tries again for the limits.
+		if not (isinstance(features, OnshapeError) and features.kind in ("connect", "reconnect", "limited", "slow")):
+			_remember(key, structure)
 
 	versions = {t["id"]: t["microversion"] for t in tabs if t["type"] == PART_STUDIO}
 	keys = []
