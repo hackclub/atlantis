@@ -824,11 +824,18 @@ def _remember(key, value):
 	cache.set(key, value, FROZEN_TTL)
 
 
-def _remember_failure(key, exc):
-	# Who can open a document is per reviewer, so only failures that would
-	# be the same for anyone are remembered.
+def _failure(exc):
+	"""What to cache in place of a failure, or None to not remember it. Who
+	can open a document is per reviewer, so only failures that would be the
+	same for anyone are remembered."""
 	if exc.kind in ("missing", "failed"):
-		cache.set(key, {"error": exc.kind, "message": str(exc)}, FAILURE_TTL)
+		return {"error": exc.kind, "message": str(exc)}
+	return None
+
+
+def _remember_failure(key, exc):
+	if failure := _failure(exc):
+		cache.set(key, failure, FAILURE_TTL)
 
 
 def _fetch_meshes(caller, wanted):
@@ -852,27 +859,39 @@ def _fetch_meshes(caller, wanted):
 			found[key] = cached["bodies"]
 	requests_ = [request for _, source in missing for request in _mesh_requests(*source)]
 	results = caller.many(requests_)
-	for k, (key, _) in enumerate(missing):
-		faces, parts = results[2 * k], results[2 * k + 1]
-		for result in (faces, parts):
-			if isinstance(result, OnshapeError) and result.kind in ("connect", "reconnect", "limited"):
-				raise result
-		if isinstance(faces, OnshapeError):
-			_remember_failure(key, faces)
-			found[key] = []
-			if faces.kind == "slow":
+	# Written together at the end, as reads are: the database cache spends
+	# three queries on each separate write.
+	meshed, failed = {}, {}
+	try:
+		for k, (key, _) in enumerate(missing):
+			faces, parts = results[2 * k], results[2 * k + 1]
+			for result in (faces, parts):
+				if isinstance(result, OnshapeError) and result.kind in ("connect", "reconnect", "limited"):
+					raise result
+			if isinstance(faces, OnshapeError):
+				if failure := _failure(faces):
+					failed[key] = failure
+				found[key] = []
+				if faces.kind == "slow":
+					found["slow"].append(key)
+				continue
+			if isinstance(parts, OnshapeError) and parts.kind == "slow":
+				# The meshes came back but not the names: keep them for now,
+				# and don't remember them without names.
+				found[key] = _meshed_parts(faces, [])
 				found["slow"].append(key)
-			continue
-		if isinstance(parts, OnshapeError) and parts.kind == "slow":
-			# The meshes came back but not the names: keep them for now, and
-			# don't remember them without names.
-			found[key] = _meshed_parts(faces, [])
-			found["slow"].append(key)
-			continue
-		# A parts list that fails only costs the names and materials.
-		bodies = _meshed_parts(faces, parts if not isinstance(parts, OnshapeError) else [])
-		_remember(key, {"bodies": bodies})
-		found[key] = bodies
+				continue
+			# A parts list that fails only costs the names and materials.
+			bodies = _meshed_parts(faces, parts if not isinstance(parts, OnshapeError) else [])
+			meshed[key] = {"bodies": bodies}
+			found[key] = bodies
+	finally:
+		# Even when a failure about the connection cuts the loop short, the
+		# Part Studios read before it are kept.
+		if meshed:
+			cache.set_many(meshed, FROZEN_TTL)
+		if failed:
+			cache.set_many(failed, FAILURE_TTL)
 	return found
 
 
