@@ -2,6 +2,7 @@ import { createUnc, ready } from '@arcaege/unc';
 import { mount } from '@arcaege/caca';
 import { icons } from './cad_icons.js';
 import { onshape } from './onshape_plugin.js';
+import { cachedBuffer, fileName, remembering } from './prefetch.js';
 
 // The CAD cards on the review pages. The files are read by unc
 // (https://github.com/ArcaEge/unc) and drawn by caca's viewer
@@ -16,9 +17,17 @@ import { onshape } from './onshape_plugin.js';
 await ready();
 
 // unc for a card. `data-occt-base` on the card is where OpenCascade is served
-// from, for FreeCAD, STEP, IGES and BREP files.
-export function uncFor(card) {
-    return createUnc({ plugins: [onshape], ...(card.dataset.occtBase ? { occtBase: card.dataset.occtBase } : {}) });
+// from, for FreeCAD, STEP, IGES and BREP files. `remember` has unc look for
+// (and keep) OpenCascade's meshes on disk: on for a ship whose meshes were
+// made ahead (prefetch.js), which deletes them once they are done with.
+export function uncFor(card, remember = remembering()) {
+    return createUnc({ plugins: [onshape], remember, ...(card?.dataset.occtBase ? { occtBase: card.dataset.occtBase } : {}) });
+}
+
+// The card's file: the copy fetched ahead, when there is one, or its address.
+export async function sourceOf(url) {
+    const buffer = await cachedBuffer(url);
+    return buffer ? { source: buffer, name: fileName(url) } : { source: url };
 }
 
 // Shows a card's uploaded design (root/_rv_cad_viewer.html), read as `format`.
@@ -28,7 +37,10 @@ export function showCard(card, app, format) {
     return mount(card.querySelector('[data-cad-viewer]'), {
         app,
         icons,
-        open: (options) => uncFor(card).open(card.dataset.fusionUrl, { ...options, format }),
+        open: async (options) => {
+            const { source, name } = await sourceOf(card.dataset.fusionUrl);
+            return uncFor(card).open(source, { ...options, format, ...(name ? { name } : {}) });
+        },
         onSummary: (text) => { summary.textContent = text; },
     });
 }
