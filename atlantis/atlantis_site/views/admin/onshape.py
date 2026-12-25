@@ -217,8 +217,14 @@ def _tab_request(request, project_id, element_id, read):
 	ref = _project_document(project_id)
 	if not ref:
 		return JsonResponse({"ok": False, "error": "missing", "message": MESSAGES["missing"]}, status=404)
+	# with_pool runs `run` again as the next account when one can't read the
+	# tab, and the tab list it already has is the same for every account.
+	document = None
+
 	def run(caller):
-		document = onshape.document_tabs(caller, ref)
+		nonlocal document
+		if document is None:
+			document = onshape.document_tabs(caller, ref)
 		tab = next((t for t in document["tabs"] if t["id"] == element_id), None)
 		if not tab:
 			raise onshape.OnshapeError("missing", "No such tab in the document")

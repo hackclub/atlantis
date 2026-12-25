@@ -1574,6 +1574,10 @@ class TimelapseReview(models.Model):
 
 	@property
 	def removed_seconds(self):
+		# A page listing many reviews prefetches their removals; aggregate()
+		# would ignore that and ask again for each one.
+		if "removals" in getattr(self, "_prefetched_objects_cache", {}):
+			return sum(r.end_seconds - r.start_seconds for r in self.removals.all())
 		return self.removals.aggregate(
 			total=models.Sum(
 				models.F("end_seconds") - models.F("start_seconds"),

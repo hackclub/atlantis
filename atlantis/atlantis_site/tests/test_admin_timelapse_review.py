@@ -1,6 +1,7 @@
 from unittest.mock import patch
 
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from ..models import (
@@ -240,6 +241,27 @@ class TimelapseReviewQueueTests(BaseTestCase):
 			[row["id"] for row in response.context["all_reviews"]],
 			[reviewed.timelapse_review.id],
 		)
+
+	def test_signed_off_lapses_show_their_cuts_without_a_query_each(self):
+		make_journal(self.project)  # keeps the project on the desk
+		url = reverse("timelapse_review_project", args=[self.project.id])
+
+		def reviewed(minutes, cut):
+			journal = make_journal(self.project, time_spent=minutes)
+			session = journal.timelapses.get()
+			approve_timelapse(journal, reviewer=self.reviewer, removals=[(session, 0, cut)])
+
+		reviewed(60, 600)
+		self.client.get(url)  # warm the claim, session and caches
+		with CaptureQueriesContext(connection) as one:
+			self.client.get(url)
+		for minutes, cut in ((90, 1500), (120, 3900), (30, 60)):
+			reviewed(minutes, cut)
+		with CaptureQueriesContext(connection) as four:
+			body = self.client.get(url).content.decode()
+		for display in ("&minus;0h 10m", "&minus;0h 25m", "&minus;1h 5m", "&minus;0h 1m"):
+			self.assertIn(display, body)
+		self.assertEqual(len(four), len(one))
 
 	def test_a_fully_reviewed_project_leaves_the_queue(self):
 		approve_timelapse(make_journal(self.project), reviewer=self.reviewer)

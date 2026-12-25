@@ -218,6 +218,28 @@ class OnshapePreviewTests(BaseTestCase):
 		self.assertEqual(tab["occurrences"][0]["transform"][3], 0.1)
 		self.assertEqual(tab["features"][0]["name"], "Fastened 1")
 
+	def test_the_tab_list_is_read_once_when_the_pool_moves_on(self):
+		"""An account Onshape turns away mid-read hands the tab to the next
+		one, which works from the tab list already read."""
+		accounts = [pooled(f"pool{n}") for n in range(3)]
+		with patch.object(onshape.Caller, "many", side_effect=Answers()):
+			self.client.get(reverse("onshape_document", args=[self.project.id]))  # warm the tab list
+		meshes_asked = []
+
+		def many(requests_):
+			if any(path.endswith("/tessellatedfaces") for path, _ in requests_):
+				meshes_asked.append(1)
+				if len(meshes_asked) < len(accounts):
+					return [onshape.OnshapeError("limited", "used up") for _ in requests_]
+			return [answer(path, params) for path, params in requests_]
+
+		key = f"onshape:tabs:{DID}:w:{WID}"
+		with patch.object(onshape.Caller, "many", side_effect=many), \
+				patch.object(onshape.cache, "get", wraps=onshape.cache.get) as get:
+			tab = self.client.get(reverse("onshape_tab", args=[self.project.id, PS])).json()
+		self.assertEqual(tab["bodies"][0]["name"], "Bracket")
+		self.assertEqual(len(meshes_asked), len(accounts))
+		self.assertEqual(sum(c.args[:1] == (key,) for c in get.call_args_list), 1)
 	def test_a_warm_assembly_reads_its_part_studios_in_one_query(self):
 		"""However many Part Studios an assembly uses, their cached parts cost
 		one cache query between them, not one each."""
