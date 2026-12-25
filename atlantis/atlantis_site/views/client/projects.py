@@ -12,7 +12,7 @@ from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
 from django.urls import reverse
 from django.utils import timezone
-from django.http import FileResponse, Http404, JsonResponse
+from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.template.loader import render_to_string
 
 from botocore.exceptions import ClientError
@@ -1272,6 +1272,20 @@ def serve_media(request, key):
     if ".." in key or not key.startswith(ALLOWED_MEDIA_PREFIXES):
         raise Http404
 
+    content_type, _ = mimetypes.guess_type(key)
+    inline = content_type in INLINE_MEDIA_TYPES
+
+    if request.method == "HEAD":
+        # Asked for the size alone, as the review pages do before fetching a
+        # large file. Opening the object would download all of it.
+        try:
+            size = default_storage.size(key)
+        except (FileNotFoundError, OSError, ClientError):
+            raise Http404
+        response = HttpResponse(content_type=content_type if inline else "application/octet-stream")
+        response["Content-Length"] = str(size)
+        return media_headers(response)
+
     try:
         file = default_storage.open(key)
         # S3 opens lazily, so force the object to be fetched now: a missing or
@@ -1282,13 +1296,20 @@ def serve_media(request, key):
     except (FileNotFoundError, OSError, ClientError):
         raise Http404
 
-    content_type, _ = mimetypes.guess_type(key)
-    if content_type in INLINE_MEDIA_TYPES:
+    if inline:
         response = FileResponse(file, content_type=content_type)
     else:
         # A key ending in .html or .svg would otherwise render as a page on our
         # origin, in the session of whichever reviewer opened it.
         response = FileResponse(file, as_attachment=True, content_type="application/octet-stream")
+    return media_headers(response)
+
+
+def media_headers(response):
     # Even a mislabelled object can't run script or load anything.
     response["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    # Kept by this browser only, and briefly: every key is a fresh random name
+    # (random_storage_key) that is never written again, but nothing here
+    # needs it for longer than one review session.
+    response["Cache-Control"] = "private, max-age=3600"
     return response

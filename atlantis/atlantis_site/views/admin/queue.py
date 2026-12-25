@@ -1253,7 +1253,47 @@ def review_context(request, queue_key, item, claimable=True, waiting_since=None,
         "heartbeat_seconds": CLAIM_HEARTBEAT_SECONDS,
         "age_display": age_display(waiting_since or item.created_at),
         "age_bucket": age_bucket(waiting_since or item.created_at, queue.sla_days),
+        "prefetch": prefetch_context(queue_key, item, skip_ids, request.user, narrowing, claimable),
     }
+
+
+def prefetch_context(queue_key, item, skip_ids, user, narrowing, claimable):
+    """What root/_rv_prefetch.html tells prefetch.js: the ship on screen,
+    whose prefetched files the browser keeps while it is reviewed, and, only
+    while working the queue, the next ship and what to fetch for it. A page
+    opened to read, or a peek, isn't followed by Skip or a decision."""
+    if queue_key not in SHIP_STATUS_FOR:
+        return {}
+    context = {"item": f"ship-{item.id}"}
+    if claimable:
+        context.update(next_project_prefetch(queue_key, skip_ids + [item.id], user, narrowing))
+    return context
+
+
+def next_project_prefetch(queue_key, skip_ids, user, narrowing):
+    """What the page fetches ahead for the project Skip or a decision opens
+    next, so its CAD card has what it needs by the time the reviewer gets
+    there. `skip_ids` is the list Skip carries, the current item included.
+
+    The page keeps what it fetches in browser storage under the next ship's
+    key, and deletes it once that ship is decided or stops being next (see
+    prefetch.js).
+    """
+    if queue_key not in SHIP_STATUS_FOR:
+        return {}
+    ship_id = next_item_id(queue_key, skip_ids, user, narrowing=narrowing)
+    if ship_id is None:
+        return {}
+    project = Project.objects.filter(ships__id=ship_id).only("id", "editor_model_url").first()
+    if project is None:
+        return {}
+    if project.onshape_document:
+        return {"next": f"ship-{ship_id}", "onshape_url": reverse("onshape_document", args=[project.id])}
+    file_url = (
+        project.fusion_preview_url or project.freecad_preview_url
+        or project.solidworks_preview_url or project.zip_preview_url
+    )
+    return {"next": f"ship-{ship_id}", "file_url": file_url} if file_url else {}
 
 
 def dash_context(request, queue_key, rows, extra_stats=()):

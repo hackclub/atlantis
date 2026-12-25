@@ -1,0 +1,17 @@
+{% comment %}
+Fetches the next project's model ahead while this one is reviewed, and clears
+out what was fetched for ships that are done with (prefetch.js). On a desk it
+only clears out. Comes after the import map in _stl_loader.html, which meshing
+ahead needs.
+{% endcomment %}
+{% load static %}
+<div id="rv-prefetch" hidden
+     data-occt-base="https://cdn.jsdelivr.net/npm/occt-import-js@0.0.23/dist/"
+     {% if prefetch.item %}data-item="{{ prefetch.item }}"{% endif %}
+     {% if prefetch.next %}data-next="{{ prefetch.next }}"{% endif %}
+     {% if prefetch.onshape_url %}data-onshape="{{ prefetch.onshape_url }}"{% endif %}
+     {% if prefetch.file_url %}data-file="{{ prefetch.file_url }}"{% endif %}></div>
+<script type="module">
+    import { start } from "{% static 'atlantis_site/prefetch.js' %}";
+    start();
+</script>

@@ -1950,6 +1950,19 @@ class ServeMediaTests(BaseTestCase):
 				self.assertTrue(response["Content-Disposition"].startswith("attachment"))
 				self.assertIn("sandbox", response["Content-Security-Policy"])
 
+	def test_browser_may_keep_a_stored_object(self):
+		"""Keys are never rewritten, so the review pages can fetch ahead."""
+		key = self._store("editor_models/abc.f3d", b"x" * 1234)
+		url = reverse("serve_media", args=[key])
+		get = self.client.get(url)
+		self.assertEqual(get["Cache-Control"], "private, max-age=3600")
+		head = self.client.head(url)
+		self.assertEqual(head.status_code, 200)
+		self.assertEqual(head["Content-Length"], "1234")
+		self.assertEqual(head["Cache-Control"], get["Cache-Control"])
+		self.assertIn("sandbox", head["Content-Security-Policy"])
+		self.assertEqual(self.client.head(reverse("serve_media", args=["editor_models/nope.f3d"])).status_code, 404)
+
 	def test_requires_login(self):
 		self.client.logout()
 		response = self.client.get(reverse("serve_media", args=["images/abc.png"]))

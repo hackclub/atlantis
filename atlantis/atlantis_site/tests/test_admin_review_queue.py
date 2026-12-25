@@ -973,6 +973,37 @@ class ReviewContextTests(BaseTestCase):
 		)
 		self.assertEqual(response.context["skip_value"], "42")
 
+	def test_prefetch_names_the_next_project_s_model(self):
+		"""The page fetches ahead for what Skip would open, never for itself."""
+		onshape_link = "https://cad.onshape.com/documents/0123456789abcdef01234567/w/89abcdef0123456789abcdef"
+		current = ages(make_ship(make_project(make_user("first"), shippable=True, editor_model_url="editor_models/a.f3d")), days=6)
+		later = make_project(make_user("second"), shippable=True, editor_model_url=onshape_link)
+		ages(make_ship(later), days=2)
+		page = lambda: self.client.get(reverse("review_project", args=[current.id])).context["prefetch"]
+
+		next_ship = later.ships.get()
+		item = {"item": f"ship-{current.id}"}
+		self.assertEqual(page(), {**item, "next": f"ship-{next_ship.id}", "onshape_url": reverse("onshape_document", args=[later.id])})
+
+		later.editor_model_url = "editor_models/b.zip"
+		later.save()
+		self.assertEqual(page(), {**item, "next": f"ship-{next_ship.id}", "file_url": reverse("serve_media", args=["editor_models/b.zip"])})
+
+		# A link elsewhere has nothing the page can fetch.
+		later.editor_model_url = "https://example.com/b.f3d"
+		later.save()
+		self.assertEqual(page(), item)
+
+	def test_prefetch_follows_skip_not_position(self):
+		"""Skip opens the first unskipped ship, which can sit ahead of this one,
+		and nothing at all once the reviewer has passed over the rest."""
+		first = ages(make_ship(make_project(make_user("first"), shippable=True, editor_model_url="editor_models/a.f3d")), days=6)
+		last = make_ship(self.project)
+		url = reverse("review_project", args=[last.id])
+		item = {"item": f"ship-{last.id}"}
+		self.assertEqual(self.client.get(url).context["prefetch"], {**item, "next": f"ship-{first.id}", "file_url": reverse("serve_media", args=["editor_models/a.f3d"])})
+		self.assertEqual(self.client.get(url, {"skip": str(first.id)}).context["prefetch"], item)
+
 	def test_the_owner_snapshot_summarises_their_record(self):
 		author = make_user("prolific", layers=140)
 		project = make_project(author, shippable=True)
