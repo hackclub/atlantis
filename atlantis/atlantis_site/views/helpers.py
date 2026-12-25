@@ -14,7 +14,8 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from ..models import (
     AuditLog, InternalComment, Journal, Ship, T1, T2, T3, Timelapse, TimelapseRemoval,
     TimelapseReview,
-    PAYOUT_MULTIPLIER_DEFAULT, PEARLS_PER_HOUR, detect_editor, is_editor_model_file
+    ALLOWED_URL_PORTS, MAX_URL_LENGTH, PAYOUT_MULTIPLIER_DEFAULT, PEARLS_PER_HOUR,
+    detect_editor, is_editor_model_file, normalize_printables_url, printables_model_id
 )
 from ..hca import (
     AddressUnavailable, IdentityUnavailable, VERIFICATION_INELIGIBLE,
@@ -52,16 +53,6 @@ ALLOWED_IMAGE_FORMATS = {
     "WEBP": ".webp",
 }
 
-# Longest URL we will look at anywhere in here. Every URL column in models.py
-# is 2048 or smaller, so nothing legitimate is turned away, and it keeps
-# attacker-supplied strings from being walked at all.
-MAX_URL_LENGTH = 2048
-
-PRINTABLES_HOSTS = frozenset({"printables.com", "www.printables.com"})
-
-# The only ports _safe_head will connect to, per scheme.
-ALLOWED_URL_PORTS = {"http": 80, "https": 443}
-
 slack_client = WebClient(token=settings.SLACK_TOKEN, timeout=5)
 
 logger = logging.getLogger(__name__)
@@ -79,47 +70,10 @@ def staff_member_required(view_func):
 def check_perms(perms):
     return user_passes_test(lambda user: any(user.has_perm(p) for p in perms))
 
-# A model's page and every page under it (/files, /edit, /comments, ...) start
-# /model/<id>, with the slug, when there is one, joined to the ID by a dash.
-# Twelve digits keeps the canonical form short and the ID a sane number.
-_PRINTABLES_MODEL_PATH = re.compile(r"/model/(\d{1,12})(?=[-/]|$)")
-
 PRINTABLES_URL_MESSAGE = (
     "Printables URL must link to a model on printables.com, "
     "like https://www.printables.com/model/12345-name."
 )
-
-def printables_model_id(value):
-    """The model ID in an https printables.com model link, or None.
-
-    Takes any page of a model, such as `/model/123-thing/files` or
-    `/model/123/edit`, and gives "123". The host is checked against an
-    allowlist after parsing rather than with a regex on the URL: that stays
-    linear on input it can't match, and it drops
-    `https://printables.com@evil.com`, where the lookalike is only the userinfo.
-    """
-    if not value or len(value) > MAX_URL_LENGTH:
-        return None
-    try:
-        parsed = urlparse(value)
-        port = parsed.port
-    except ValueError:
-        return None
-    if parsed.scheme.lower() != "https" or port not in (None, ALLOWED_URL_PORTS["https"]):
-        return None
-    if (parsed.hostname or "").lower() not in PRINTABLES_HOSTS:
-        return None
-    match = _PRINTABLES_MODEL_PATH.match(parsed.path)
-    return str(int(match.group(1))) if match else None
-
-def normalize_printables_url(value):
-    """The one form a Printables model link is stored in, or None if it isn't one.
-
-    Only the ID: the slug follows the model's title, and Printables redirects
-    the bare ID to the current one.
-    """
-    model_id = printables_model_id(value)
-    return f"https://www.printables.com/model/{model_id}" if model_id else None
 
 def is_valid_printables_url(value):
     """True when value links to a model on printables.com."""

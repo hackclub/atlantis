@@ -121,7 +121,7 @@
         <div>
             <p class="rv-band-label">Printables</p>
             {% if ship.project.printablesUrl %}
-                <a class="rv-band-link" href="{{ ship.project.printablesUrl }}" target="_blank" rel="noreferrer noopener">{{ ship.project.printablesUrl }}</a>
+                <a class="rv-band-link" href="{{ ship.project.printables_canonical_url }}" target="_blank" rel="noreferrer noopener">{{ ship.project.printables_canonical_url }}</a>
                 {% if not printables %}
                     <span class="rv-band-sub is-no">Couldn't reach Printables for the license and files</span>
                 {% else %}

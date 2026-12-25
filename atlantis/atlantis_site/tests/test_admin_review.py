@@ -1101,6 +1101,28 @@ class PrintablesListingTests(BaseTestCase):
 		]
 		review_lookup.assert_called_with("1939421")
 
+	def test_link_is_shown_in_canonical_form(self):
+		# Links stored before saving normalised them are shown, and copied, as
+		# the model's own page on every review tier.
+		reviewer = grant_perms(make_user("rev"), "t1_review", "t2_review", "t3_review")
+		self.client.force_login(reviewer)
+		project = make_project(make_user("author"), shippable=True,
+			printablesUrl="http://printables.com/cs/model/1939421-cool-thing/files?x=1#top")
+		pages = (
+			("review_project", Ship.ShipStatus.T1_QUEUE),
+			("ysws_review_project", Ship.ShipStatus.T2_QUEUE),
+			("fraud_review_project", Ship.ShipStatus.T3_QUEUE),
+		)
+		for name, status in pages:
+			with self.subTest(name):
+				ship = make_ship(project, status=status, journal_minutes=(60,))
+				response = self.client.get(reverse(name, args=[ship.id]))
+				canonical = "https://www.printables.com/model/1939421-cool-thing"
+				self.assertContains(response, f'href="{canonical}"')
+				self.assertContains(response, f'data-copy="{canonical}"')
+				self.assertContains(response, f">{canonical}</a>")
+				self.assertNotContains(response, "/cs/model/")
+
 	def test_unreachable_printables_says_so(self):
 		reviewer = grant_perms(make_user("rev"), "t2_review")
 		self.client.force_login(reviewer)

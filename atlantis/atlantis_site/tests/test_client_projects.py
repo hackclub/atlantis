@@ -74,7 +74,7 @@ class CreateProjectTests(BaseTestCase):
 		project = Project.objects.get()
 		self.assertEqual(project.owner, self.user)
 		self.assertEqual(project.title, "New Project")
-		self.assertEqual(project.printablesUrl, "https://www.printables.com/model/12345")
+		self.assertEqual(project.printablesUrl, "https://www.printables.com/model/12345-cool-thing")
 		self.assertFalse(project.locked)
 
 	def test_strips_whitespace(self):
@@ -129,7 +129,7 @@ class EditProjectTests(BaseTestCase):
 		self._edit(printables_url="https://printables.com/model/12345-cool-thing/edit")
 		self.project.refresh_from_db()
 		self.assertEqual(self.project.title, "Updated")
-		self.assertEqual(self.project.printablesUrl, "https://www.printables.com/model/12345")
+		self.assertEqual(self.project.printablesUrl, "https://www.printables.com/model/12345-cool-thing")
 
 	def test_cannot_edit_other_users_project(self):
 		other_project = make_project(make_user("other"))
@@ -191,6 +191,19 @@ class ProjectDetailTests(BaseTestCase):
 		body = response.content.decode()
 		for name in ("ship_project", "edit_project", "create_journal", "start_timelapse"):
 			self.assertIn(reverse(name, args=[project.id]), body)
+
+	def test_printables_link_is_shown_in_canonical_form(self):
+		# A link stored before saving normalised it is linked, and offered for
+		# editing, as the model's own page; the projects list prefills the same.
+		project = make_project(self.user, shippable=True,
+			printablesUrl="https://printables.com/model/1939421-cool-thing/edit?x=1")
+		canonical = "https://www.printables.com/model/1939421-cool-thing"
+		detail = self._detail(project)
+		self.assertContains(detail, f'href="{canonical}"')
+		self.assertContains(detail, f'value="{canonical}"')
+		self.assertNotContains(detail, "/edit?x=1")
+		listing = self.client.get(reverse("projects"))
+		self.assertContains(listing, f'data-printables="{canonical}"')
 
 	def test_can_ship_when_all_requirements_met(self):
 		project = make_project(self.user, shippable=True)

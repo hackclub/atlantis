@@ -10,8 +10,8 @@
 {% block topbar_actions %}
     <a class="rv-btn" href="{% url 'user_profile' owner.user.id %}" target="_blank" rel="noreferrer noopener" data-key="u">See User<kbd>U</kbd></a>
     {% if ship.project.printablesUrl %}
-        <a class="rv-btn" href="{{ ship.project.printablesUrl }}" target="_blank" rel="noreferrer noopener" data-key="p">Printables<kbd>P</kbd></a>
-        <button type="button" class="rv-btn" data-copy="{{ ship.project.printablesUrl }}" data-key="c">Copy<kbd>C</kbd></button>
+        <a class="rv-btn" href="{{ ship.project.printables_canonical_url }}" target="_blank" rel="noreferrer noopener" data-key="p">Printables<kbd>P</kbd></a>
+        <button type="button" class="rv-btn" data-copy="{{ ship.project.printables_canonical_url }}" data-key="c">Copy<kbd>C</kbd></button>
     {% endif %}
     {% if ship.project.editor_model_url %}
         <a class="rv-btn" href="{{ ship.project.editor_model_display_url }}" target="_blank" rel="noreferrer noopener" data-key="m">Model<kbd>M</kbd></a>
