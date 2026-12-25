@@ -411,7 +411,10 @@ def _reviewed_lapses(project):
     reviewed = list(
         Journal.objects
         .filter(project=project, timelapse_review__isnull=False)
-        .select_related("timelapse_review", "timelapse_review__reviewer")
+        .select_related(
+            "timelapse_review", "timelapse_review__reviewer",
+            "timelapse_review__reviewer__hackclub_profile",
+        )
         .prefetch_related(
             "timelapses", "timelapse_review__removals",
             "timelapse_review__annotations",
