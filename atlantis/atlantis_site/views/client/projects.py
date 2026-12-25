@@ -502,7 +502,12 @@ def project_detail(request, project_id):
         raise PermissionDenied
 
     profile = user.hackclub_profile
-    ships = list(project.ships.order_by('-created_at'))
+    # The owner's copy shows each ship's latest feedback, so its reviews come
+    # back with it rather than costing three queries per ship.
+    ships = project.ships.order_by('-created_at')
+    if is_owner:
+        ships = ships.prefetch_related('t1_reviews', 't2_reviews', 't3_reviews')
+    ships = list(ships)
     # Oldest first: the book reads front to back, and the empty space for the
     # next lapse is at the end of the run.
     # Each page shows its lapse's tracked time, so the totals come back with
@@ -595,17 +600,13 @@ def project_detail(request, project_id):
             pass
     
     def get_latest_feedback(ship):
-        candidates = []
-        t1 = ship.t1_reviews.order_by('-reviewed_at').first()
-        if t1 and t1.feedback:
-            candidates.append((t1.reviewed_at, t1.feedback))
-        t2 = ship.t2_reviews.order_by('-reviewed_at').first()
-        if t2 and t2.feedback:
-            candidates.append((t2.reviewed_at, t2.feedback))
+        # Each tier's latest review, picked from the prefetched reviews.
         # Only returns carry a T3 note; an approval's is always blank.
-        t3 = ship.t3_reviews.order_by('-reviewed_at').first()
-        if t3 and t3.feedback:
-            candidates.append((t3.reviewed_at, t3.feedback))
+        candidates = []
+        for reviews in (ship.t1_reviews.all(), ship.t2_reviews.all(), ship.t3_reviews.all()):
+            latest = max(reviews, key=lambda review: review.reviewed_at, default=None)
+            if latest and latest.feedback:
+                candidates.append((latest.reviewed_at, latest.feedback))
         return max(candidates, key=lambda x: x[0])[1] if candidates else ""
 
     # What a reviewer wrote is for the person who shipped it — a visitor's
