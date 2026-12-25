@@ -47,7 +47,7 @@ class NavBadgeTests(BaseTestCase):
 		self.assertEqual(pending_count("t3"), 1)
 
 	def test_badge_is_absent_when_a_desk_is_empty(self):
-		self.assertEqual(nav_badge("t1"), "")
+		self.assertEqual(nav_badge({}, "t1"), "")
 		self.assertNotIn("nav-badge", self.rail())
 
 	def test_badge_renders_next_to_its_link(self):
@@ -83,7 +83,7 @@ class NavBadgeTests(BaseTestCase):
 		Order.objects.bulk_create(
 			[Order(owner=self.organizer, item=item, cost=1) for _ in range(100)]
 		)
-		self.assertIn('title="100 pending">99+<', nav_badge("fulfillment"))
+		self.assertIn('title="100 pending">99+<', nav_badge({}, "fulfillment"))
 
 	def test_a_reviewer_sees_only_the_desks_they_hold(self):
 		"""The rail renders badges inside the permission checks, so a T1-only
@@ -123,6 +123,21 @@ class NavBadgeCacheTests(BaseTestCase):
 		with patch.object(nav_badges, "pending_count") as count:
 			self.rail()
 		count.assert_not_called()
+
+	def test_a_warm_rail_reads_the_cache_once(self):
+		"""Five badges, one cache read between them, not one apiece."""
+		desk = reverse("ysws_review_dash")
+		self.client.get(desk)
+		with patch.object(nav_badges.cache, "get_many", wraps=nav_badges.cache.get_many) as get_many, \
+				patch.object(nav_badges.cache, "get", wraps=nav_badges.cache.get) as get:
+			self.assertContains(self.client.get(desk), "T2 review")
+		def badge_reads(mock, keys_of):
+			return [
+				call for call in mock.call_args_list
+				if any(str(key).startswith("nav-badge:") for key in keys_of(call))
+			]
+		self.assertEqual(len(badge_reads(get_many, lambda call: call.args[0])), 1)
+		self.assertEqual(badge_reads(get, lambda call: call.args[:1]), [])
 
 	def test_moving_on_from_a_decision_recounts(self):
 		ship = make_ship(self.project)

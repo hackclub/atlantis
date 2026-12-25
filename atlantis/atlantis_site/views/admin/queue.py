@@ -362,7 +362,7 @@ QUEUES = {
 # ------------------------------------------------------- pending counts
 
 # The admin rail's badges (templatetags/nav_badges.py) are cached this long, so
-# a page load costs five cache reads instead of five counts — the timelapse
+# a page load costs one cache read instead of five counts — the timelapse
 # desk's is a grouped aggregate over every lapse.
 PENDING_COUNT_TTL = 30
 # Every desk the rail counts, the shop's included, so one forget clears them
