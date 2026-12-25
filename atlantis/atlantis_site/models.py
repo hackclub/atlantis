@@ -894,6 +894,11 @@ class Journal(models.Model):
 
 	@property
 	def tracked_seconds(self):
+		# A page listing many journals sums their recordings in the same query
+		# as the journals (tracked_seconds_total), rather than once per journal
+		# here, every time the template reads a tracked_* figure.
+		if hasattr(self, "tracked_seconds_total"):
+			return self.tracked_seconds_total
 		return self.timelapses.aggregate(total=models.Sum("tracked_seconds"))["total"] or 0
 
 	@property
