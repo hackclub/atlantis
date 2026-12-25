@@ -5,9 +5,12 @@ that owns it being open, so what's tested here is that they can't drift from
 those pages: same queue, same exclusions, and nothing shown for an empty desk.
 """
 
+import time
 from unittest.mock import patch
 
 from django.core.cache import cache
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from ..models import Item, Order, Ship
@@ -124,32 +127,27 @@ class NavBadgeCacheTests(BaseTestCase):
 			self.rail()
 		count.assert_not_called()
 
-	def test_a_warm_rail_reads_the_cache_once(self):
-		"""Five badges, one cache read between them, not one apiece."""
-		desk = reverse("ysws_review_dash")
-		self.client.get(desk)
-		with patch.object(nav_badges.cache, "get_many", wraps=nav_badges.cache.get_many) as get_many, \
-				patch.object(nav_badges.cache, "get", wraps=nav_badges.cache.get) as get:
-			self.assertContains(self.client.get(desk), "T2 review")
-		def badge_reads(mock, keys_of):
-			return [
-				call for call in mock.call_args_list
-				if any(str(key).startswith("nav-badge:") for key in keys_of(call))
-			]
-		self.assertEqual(len(badge_reads(get_many, lambda call: call.args[0])), 1)
-		self.assertEqual(badge_reads(get, lambda call: call.args[:1]), [])
+	def cache_queries(self, url):
+		"""The queries a page load spends on the cache table."""
+		with CaptureQueriesContext(connection) as queries:
+			self.assertEqual(self.client.get(url).status_code, 200)
+		return [q["sql"] for q in queries.captured_queries if "atlantis_cache" in q["sql"]]
 
-	def test_the_warm_admin_home_reads_the_badge_cache_once(self):
-		"""The home's desk cards and the rail beside them share one read."""
-		self.rail()
-		with patch.object(nav_badges.cache, "get_many", wraps=nav_badges.cache.get_many) as get_many, \
-				patch.object(nav_badges.cache, "get", wraps=nav_badges.cache.get) as get:
-			self.rail()
-		badge_calls = [
-			call for call in get_many.call_args_list + get.call_args_list
-			if any(str(key).startswith("nav-badge:") for key in (call.args[0] if isinstance(call.args[0], list) else [call.args[0]]))
-		]
-		self.assertEqual(len(badge_calls), 1)
+	def test_a_cold_rail_writes_its_counts_once(self):
+		"""Every desk's count goes back in one write, not a write per badge."""
+		for url in (reverse("ysws_review_dash"), reverse("admin_dash")):
+			with self.subTest(url=url):
+				forget_pending_counts()
+				writes = [sql for sql in self.cache_queries(url) if sql.startswith("INSERT") and "nav-badge" in sql]
+				self.assertEqual(len(writes), 1)
+
+	def test_a_warm_rail_reads_the_cache_once(self):
+		"""Five badges, and the admin home's desks, one cache read between them."""
+		for url in (reverse("ysws_review_dash"), reverse("admin_dash")):
+			with self.subTest(url=url):
+				self.client.get(url)
+				reads = [sql for sql in self.cache_queries(url) if sql.startswith("SELECT") and "nav-badge" in sql]
+				self.assertEqual(len(reads), 1)
 
 	def test_moving_on_from_a_decision_recounts(self):
 		ship = make_ship(self.project)
@@ -231,6 +229,34 @@ class HomeHoursTests(BaseTestCase):
 		self.assertEqual(self.desk(response, "T2")["hours"], 2.0)
 		cards = {card["key"]: card for card in review_stats("t1")}
 		self.assertEqual(cards["hours_pending"]["value"], 0.0)
+
+	def test_a_cold_home_writes_every_desks_hours_once(self):
+		"""The hours beside each desk go back in one write, not one per desk."""
+		make_ship(self.project, journal_minutes=(60,))
+		make_ship(make_project(make_user("second"), shippable=True), status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(60,))
+		make_journal(self.project, time_spent=30)
+		self.home()
+		forget_pending_counts()
+		with CaptureQueriesContext(connection) as queries:
+			response = self.home()
+		writes = [q["sql"] for q in queries.captured_queries if q["sql"].startswith("INSERT") and "queue-hours" in q["sql"]]
+		self.assertEqual(len(writes), 1)
+		self.assertEqual(self.desk(response, "T2")["hours"], 1.0)
+
+	def test_hours_run_out_on_their_own_clock(self):
+		"""Another desk's hours rewriting the shared entry doesn't keep a
+		desk's older figure alive past the TTL."""
+		ship = make_ship(self.project, journal_minutes=(120,))
+		started = time.time()
+		with patch.object(queue.time, "time", return_value=started):
+			self.assertEqual(queue.cached_pending_hours("t1"), {"t1": 2.0})
+		Ship.objects.filter(pk=ship.pk).update(status=Ship.ShipStatus.T2_QUEUE)
+		later = started + queue.PENDING_COUNT_TTL - 1
+		with patch.object(queue.time, "time", return_value=later):
+			self.assertEqual(queue.cached_pending_hours("t2"), {"t2": 2.0})
+			self.assertEqual(queue.cached_pending_hours("t1"), {"t1": 2.0})
+		with patch.object(queue.time, "time", return_value=started + queue.PENDING_COUNT_TTL + 1):
+			self.assertEqual(queue.cached_pending_hours("t1"), {"t1": 0.0})
 
 	def test_a_warm_home_counts_no_hours(self):
 		make_ship(self.project)

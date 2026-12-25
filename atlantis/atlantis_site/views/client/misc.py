@@ -315,6 +315,9 @@ def user_profile(request, user_id):
 
     journals = Journal.objects.filter(project__in=projects).select_related("project").order_by("-created_at")
     journal_count = journals.count()
+    # Each listed journal shows its tracked time, so the totals come back with
+    # the journals instead of costing a query per journal.
+    journals = journals.annotate(tracked_seconds_total=Coalesce(Sum("timelapses__tracked_seconds"), 0))
     ship_count = Ship.objects.filter(project__in=projects).count()
     # Tracked, not approved: approved/removed seconds come from timelapse
     # review, which is internal and never shown back to the person it's about.
@@ -322,18 +325,12 @@ def user_profile(request, user_id):
         total=Sum("tracked_seconds")
     )["total"] or 0
 
-    # Each entry in the feed shows its tracked time, so the totals come back
-    # with the journals instead of costing a query per entry.
-    recent = journals.annotate(
-        tracked_seconds_total=Coalesce(Sum("timelapses__tracked_seconds"), 0)
-    )[:12]
-
     return render(request, "atlantis_site/user.html", {
         "profile": profile,
         "user_viewed": user_viewed,
         "viewed_profile": viewed_profile,
         "projects": projects,
-        "journals": recent,
+        "journals": journals[:12],
         "journal_count": journal_count,
         "ship_count": ship_count,
         "tracked_hours": tracked_seconds // 3600,

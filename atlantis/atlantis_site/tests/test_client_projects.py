@@ -231,6 +231,30 @@ class ProjectDetailTests(BaseTestCase):
 			self._detail(project)
 		self.assertEqual(len(four), len(one))
 
+	def test_more_reviewed_ships_cost_no_more_queries(self):
+		"""Each ship's latest feedback comes from one prefetch, not three
+		queries per ship."""
+		from ..models import T1, T2, T3
+		project = make_project(self.user, shippable=True)
+		reviewer = make_user("reviewer")
+
+		def reviewed_ship():
+			ship = make_ship(project, status=Ship.ShipStatus.REJECTED, journal_minutes=(10,))
+			T1.objects.create(ship=ship, reviewer=reviewer, feedback="t1", internal_notes="", approved=True)
+			T2.objects.create(ship=ship, reviewer=reviewer, feedback="t2", justification="")
+			T3.objects.create(ship=ship, reviewer=reviewer, payout_time=0, airtable_time=0, feedback="t3")
+
+		reviewed_ship()
+		self._detail(project)  # warm the session and caches
+		with CaptureQueriesContext(connection) as one:
+			self._detail(project)
+		for _ in range(3):
+			reviewed_ship()
+		with CaptureQueriesContext(connection) as four:
+			response = self._detail(project)
+		self.assertEqual(len(four), len(one))
+		self.assertEqual([ship.latest_feedback for ship in response.context["ships"]], ["t3"] * 4)
+
 	def test_can_ship_when_all_requirements_met(self):
 		project = make_project(self.user, shippable=True)
 		make_journal(project, time_spent=200)
@@ -1949,6 +1973,19 @@ class ServeMediaTests(BaseTestCase):
 				self.assertEqual(response["Content-Type"], "application/octet-stream")
 				self.assertTrue(response["Content-Disposition"].startswith("attachment"))
 				self.assertIn("sandbox", response["Content-Security-Policy"])
+
+	def test_browser_may_keep_a_stored_object(self):
+		"""Keys are never rewritten, so the review pages can fetch ahead."""
+		key = self._store("editor_models/abc.f3d", b"x" * 1234)
+		url = reverse("serve_media", args=[key])
+		get = self.client.get(url)
+		self.assertEqual(get["Cache-Control"], "private, max-age=3600")
+		head = self.client.head(url)
+		self.assertEqual(head.status_code, 200)
+		self.assertEqual(head["Content-Length"], "1234")
+		self.assertEqual(head["Cache-Control"], get["Cache-Control"])
+		self.assertIn("sandbox", head["Content-Security-Policy"])
+		self.assertEqual(self.client.head(reverse("serve_media", args=["editor_models/nope.f3d"])).status_code, 404)
 
 	def test_requires_login(self):
 		self.client.logout()

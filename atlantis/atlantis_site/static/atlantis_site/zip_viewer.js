@@ -1,5 +1,5 @@
 import { mountFiles, progressText, showText, sizeText } from '@arcaege/caca';
-import { uncFor } from './cad.js';
+import { sourceOf, uncFor } from './cad.js';
 import { icons } from './cad_icons.js';
 
 // The project files card on the review pages (root/_rv_zip.html), for a
@@ -20,10 +20,12 @@ export function init(card) {
     const unc = uncFor(card);
     const url = card.dataset.zipUrl;
     status('Checking the archive…');
-    unc.sizeOf(url)
-        .then((bytes) => {
+    // A copy fetched ahead (prefetch.js) is never over ASK_ABOVE.
+    sourceOf(url)
+        .then(({ source, name }) => Promise.all([source, name, source === url ? unc.sizeOf(url) : 0]))
+        .then(([source, name, bytes]) => {
             const onProgress = (event) => status(event.stage === 'reading' ? 'Reading the archive…' : progressText(event));
-            const fetchIt = () => unc.open(url, { format: 'zip', onProgress }).then((archive) => {
+            const fetchIt = () => unc.open(source, { format: 'zip', onProgress, ...(name ? { name } : {}) }).then((archive) => {
                 status('');
                 summary.textContent = mountFiles(card.querySelector('[data-zip-files]'), archive, { icons }).summary;
             });

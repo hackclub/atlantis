@@ -63,18 +63,19 @@ def review_sprint(now):
 
 
 def desks_for(request):
-    """What is waiting on each desk the requesting user can open, for the admin home.
+    """What is waiting on each desk the request's user can open, for the
+    admin home.
 
     The counts are the rail's own cached ones, so the home page and the badges
     beside it can't disagree and a warm page load counts nothing. The hours
     are the desk's own "hours pending" figure, cached and cleared alongside
     them (queue.cached_pending_hours); an empty desk isn't asked for any.
     """
+    user = request.user
     # Imported here: nav_badges imports this package (for QUEUES), so a
     # module-level import is circular whenever nav_badges loads first.
     from ...templatetags.nav_badges import cached_pending_count
 
-    user = request.user
     desks = []
     for key in PIPELINE:
         if not can_open_queue(user, key):
@@ -87,7 +88,9 @@ def desks_for(request):
             "accent": queue.accent,
             "count": count,
             "noun": queue.noun,
-            "hours": cached_pending_hours(key) if count else None,
+            # Filled in below, with one cache read for every desk.
+            "hours": None,
+            "key": key,
             "hours_title": (
                 "Recorded hours waiting for timelapse review" if key == "lookout"
                 else "Approved hours these ships would pay out"
@@ -100,6 +103,9 @@ def desks_for(request):
                 if count and _has_any(user, QUEUE_PERMS[key]) else None
             ),
         })
+    hours = cached_pending_hours(*(desk["key"] for desk in desks if desk["count"]))
+    for desk in desks:
+        desk["hours"] = hours.get(desk.pop("key"))
     if _has_any(user, FULFILLMENT_PERMS):
         desks.append({
             "short": "Shop",

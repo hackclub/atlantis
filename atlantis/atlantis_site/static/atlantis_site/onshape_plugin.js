@@ -1,4 +1,5 @@
 import { meshExactPart } from '@arcaege/unc/kit';
+import { cachedResponse } from './prefetch.js';
 
 // Onshape documents, as a plugin for unc (cad.js adds it). An Onshape link has
 // no file to fetch, so this asks the site, which reads the document through
@@ -38,6 +39,12 @@ function floats(base64) {
 const GIVE_UP_AFTER = 75000;
 
 async function getJson(url, signal = null) {
+    // The document and its first tab, when they were fetched ahead
+    // (prefetch.js): only answers that were whole are kept there.
+    const kept = await cachedResponse(url);
+    if (kept) {
+        try { return await kept.json(); } catch { /* fetched again below */ }
+    }
     const stop = new AbortController();
     const timer = setTimeout(() => stop.abort(), GIVE_UP_AFTER);
     signal?.addEventListener('abort', () => stop.abort(), { once: true });

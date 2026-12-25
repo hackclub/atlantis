@@ -71,26 +71,27 @@ class UserProfileTests(BaseTestCase):
 		titles = [p.title for p in self._profile(self.owner).context["projects"]]
 		self.assertNotIn("Deleted", titles)
 
-	def test_activity_feed_shows_each_entrys_time_without_a_query_each(self):
-		self.client.force_login(self.visitor)
-		two_recordings = make_journal(self.public_project, time_spent=30)
-		make_timelapse(self.public_project, journal=two_recordings, minutes=45)
-		self._profile(self.owner)  # warm the session and caches
-		with CaptureQueriesContext(connection) as one:
-			body = self._profile(self.owner).content.decode()
-		self.assertIn("1h 15m &middot;", body)
-		for minutes in (10, 125, 0):
-			make_journal(self.public_project, time_spent=minutes)
-		with CaptureQueriesContext(connection) as four:
-			body = self._profile(self.owner).content.decode()
-		for display in ("1h 15m &middot;", "0h 10m &middot;", "2h 5m &middot;", "0h 0m &middot;"):
-			self.assertIn(display, body)
-		self.assertEqual(len(four), len(one))
-
 	def test_logout_button_only_on_own_profile(self):
 		self.client.force_login(self.owner)
 		self.assertContains(self._profile(self.owner), reverse("logout"))
 		self.assertNotContains(self._profile(self.visitor), reverse("logout"))
+
+
+	def test_more_journals_cost_no_more_queries(self):
+		"""Each listed journal's tracked time comes back with the journals."""
+		self.client.force_login(self.owner)
+		make_journal(self.public_project, time_spent=30)
+		self._profile(self.owner)  # warm the session and caches
+		with CaptureQueriesContext(connection) as one:
+			self._profile(self.owner)
+		for minutes in (10, 20, 45):
+			make_journal(self.public_project, time_spent=minutes)
+		with CaptureQueriesContext(connection) as four:
+			response = self._profile(self.owner)
+		self.assertEqual(len(four), len(one))
+		self.assertEqual(
+			sorted(journal.tracked_minutes for journal in response.context["journals"]), [10, 20, 30, 45]
+		)
 
 
 class LookoutSyncErrorTests(BaseTestCase):

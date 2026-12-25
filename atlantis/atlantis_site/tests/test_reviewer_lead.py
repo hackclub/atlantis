@@ -314,7 +314,18 @@ class ReviewerLeadDeskTests(BaseTestCase):
 		self.client.post(reverse("t2_decision", args=[in_t2.id]), {"decision": T2.Decision.APPROVE})
 		in_t2.refresh_from_db()
 		self.assertEqual(in_t2.status, Ship.ShipStatus.T2_QUEUE)
-		self.assertEqual(self.client.get(reverse("fraud_review_dash")).status_code, 302)
+		in_t3 = make_ship(make_project(make_user("fourth"), shippable=True), status=Ship.ShipStatus.T3_QUEUE)
+		self.client.post(reverse("t3_decision", args=[in_t3.id]), {
+			"decision": T3.Decision.APPROVE, "payout_time": "60", "airtable_time": "60",
+		})
+		in_t3.refresh_from_db()
+		self.assertEqual(in_t3.status, Ship.ShipStatus.T3_QUEUE)
+		self.assertFalse(T3.objects.exists())
+		# Taking the next T3 ship is reviewing it: sent to log in, not to the ship.
+		self.assertNotIn(
+			reverse("fraud_review_project", args=[in_t3.id]),
+			self.client.get(reverse("fraud_review_next"))["Location"],
+		)
 		self.assertEqual(self.client.get(reverse("audit_log")).status_code, 302)
 
 	def test_desk_offers_rollback_to_a_lead(self):
@@ -352,6 +363,7 @@ class ReviewAuditTests(BaseTestCase):
 		self.actor = make_user("someone")
 		AuditLog.objects.create(actor=self.actor, action="t1_decision", target="Ship #1 (Boat)", ip_address="10.1.2.3")
 		AuditLog.objects.create(actor=self.actor, action="t1_rollback", target="Ship #1 (Boat)")
+		AuditLog.objects.create(actor=self.actor, action="t3_undo", target="Ship #2 (Raft)")
 		AuditLog.objects.create(actor=self.actor, action="view_order_address", target="Order #7")
 		AuditLog.objects.create(actor=self.actor, action="edit_user", target="User #3 (x)")
 
@@ -360,7 +372,7 @@ class ReviewAuditTests(BaseTestCase):
 		response = self.client.get(reverse("review_audit"))
 		self.assertEqual(response.status_code, 200)
 		actions = {log.action for log in response.context["logs"]}
-		self.assertEqual(actions, {"t1_decision", "t1_rollback"})
+		self.assertEqual(actions, {"t1_decision", "t1_rollback", "t3_undo"})
 		self.assertNotIn("view_order_address", list(response.context["actions"]))
 		self.assertNotContains(response, "Order #7")
 
@@ -381,5 +393,5 @@ class ReviewAuditTests(BaseTestCase):
 		self.client.force_login(grant_perms(make_user("org"), "organizer"))
 		self.assertEqual(self.client.get(reverse("review_audit")).status_code, 200)
 		response = self.client.get(reverse("audit_log"))
-		self.assertEqual(response.context["page"].paginator.count, 4)
+		self.assertEqual(response.context["page"].paginator.count, 5)
 		self.assertContains(response, "10.1.2.3")

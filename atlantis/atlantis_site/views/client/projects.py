@@ -12,7 +12,7 @@ from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
 from django.urls import reverse
 from django.utils import timezone
-from django.http import FileResponse, Http404, JsonResponse
+from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.template.loader import render_to_string
 
 from botocore.exceptions import ClientError
@@ -502,7 +502,12 @@ def project_detail(request, project_id):
         raise PermissionDenied
 
     profile = user.hackclub_profile
-    ships = list(project.ships.order_by('-created_at'))
+    # The owner's copy shows each ship's latest feedback, so its reviews come
+    # back with it rather than costing three queries per ship.
+    ships = project.ships.order_by('-created_at')
+    if is_owner:
+        ships = ships.prefetch_related('t1_reviews', 't2_reviews', 't3_reviews')
+    ships = list(ships)
     # Oldest first: the book reads front to back, and the empty space for the
     # next lapse is at the end of the run.
     # Each page shows its lapse's tracked time, so the totals come back with
@@ -595,17 +600,13 @@ def project_detail(request, project_id):
             pass
     
     def get_latest_feedback(ship):
-        candidates = []
-        t1 = ship.t1_reviews.order_by('-reviewed_at').first()
-        if t1 and t1.feedback:
-            candidates.append((t1.reviewed_at, t1.feedback))
-        t2 = ship.t2_reviews.order_by('-reviewed_at').first()
-        if t2 and t2.feedback:
-            candidates.append((t2.reviewed_at, t2.feedback))
+        # Each tier's latest review, picked from the prefetched reviews.
         # Only returns carry a T3 note; an approval's is always blank.
-        t3 = ship.t3_reviews.order_by('-reviewed_at').first()
-        if t3 and t3.feedback:
-            candidates.append((t3.reviewed_at, t3.feedback))
+        candidates = []
+        for reviews in (ship.t1_reviews.all(), ship.t2_reviews.all(), ship.t3_reviews.all()):
+            latest = max(reviews, key=lambda review: review.reviewed_at, default=None)
+            if latest and latest.feedback:
+                candidates.append((latest.reviewed_at, latest.feedback))
         return max(candidates, key=lambda x: x[0])[1] if candidates else ""
 
     # What a reviewer wrote is for the person who shipped it — a visitor's
@@ -1272,6 +1273,20 @@ def serve_media(request, key):
     if ".." in key or not key.startswith(ALLOWED_MEDIA_PREFIXES):
         raise Http404
 
+    content_type, _ = mimetypes.guess_type(key)
+    inline = content_type in INLINE_MEDIA_TYPES
+
+    if request.method == "HEAD":
+        # Asked for the size alone, as the review pages do before fetching a
+        # large file. Opening the object would download all of it.
+        try:
+            size = default_storage.size(key)
+        except (FileNotFoundError, OSError, ClientError):
+            raise Http404
+        response = HttpResponse(content_type=content_type if inline else "application/octet-stream")
+        response["Content-Length"] = str(size)
+        return media_headers(response)
+
     try:
         file = default_storage.open(key)
         # S3 opens lazily, so force the object to be fetched now: a missing or
@@ -1282,13 +1297,20 @@ def serve_media(request, key):
     except (FileNotFoundError, OSError, ClientError):
         raise Http404
 
-    content_type, _ = mimetypes.guess_type(key)
-    if content_type in INLINE_MEDIA_TYPES:
+    if inline:
         response = FileResponse(file, content_type=content_type)
     else:
         # A key ending in .html or .svg would otherwise render as a page on our
         # origin, in the session of whichever reviewer opened it.
         response = FileResponse(file, as_attachment=True, content_type="application/octet-stream")
+    return media_headers(response)
+
+
+def media_headers(response):
     # Even a mislabelled object can't run script or load anything.
     response["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    # Kept by this browser only, and briefly: every key is a fresh random name
+    # (random_storage_key) that is never written again, but nothing here
+    # needs it for longer than one review session.
+    response["Cache-Control"] = "private, max-age=3600"
     return response

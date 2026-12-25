@@ -25,6 +25,7 @@ REVIEW_AUDIT_ACTIONS = [
     "t2_decision",
     "t2_rollback",
     "t3_decision",
+    "t3_undo",
     "internal_comment",
     "lock_project",
     "unlock_project",

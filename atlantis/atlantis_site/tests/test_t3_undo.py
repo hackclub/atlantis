@@ -111,15 +111,45 @@ class T3UndoTests(BaseTestCase):
 		self.ship.refresh_from_db()
 		self.assertEqual(self.ship.status, Ship.ShipStatus.FINALIZED)
 
-	def test_needs_t3_permission(self):
+	def test_needs_t3_or_reviewer_lead_permission(self):
 		t3 = self._approve()
-		self.client.force_login(grant_perms(make_user("t1rev"), "t1_review"))
-		self.client.post(reverse("t3_undo", args=[t3.id]), {"reason": "x"})
-		self.ship.refresh_from_db()
-		self.assertEqual(self.ship.status, Ship.ShipStatus.FINALIZED)
+		for perm in ("t1_review", "t2_review", "baller", "timelapse_review"):
+			with self.subTest(perm=perm):
+				self.client.force_login(grant_perms(make_user(f"only_{perm}"), perm))
+				self.client.post(reverse("t3_undo", args=[t3.id]), {"reason": "x"})
+				self.ship.refresh_from_db()
+				self.assertEqual(self.ship.status, Ship.ShipStatus.FINALIZED)
 
 	def test_desk_offers_undo_on_approvals(self):
 		t3 = self._approve()
 		response = self.client.get(reverse("fraud_review_dash"))
 		self.assertContains(response, reverse("t3_undo", args=[t3.id]))
 		self.assertContains(response, "Undo a T3 approval")
+
+	def test_reviewer_lead_can_undo(self):
+		t3 = self._approve()
+		lead = grant_perms(make_user("lead"), "reviewer_lead")
+		self.client.force_login(lead)
+		self._undo(t3)
+		self.ship.refresh_from_db()
+		self.assertEqual(self.ship.status, Ship.ShipStatus.T3_QUEUE)
+		self.assertEqual(self._layers(), 10)
+		self.assertEqual(AuditLog.objects.get(action="t3_undo").actor, lead)
+
+	def test_reviewer_lead_reads_the_desk_and_page_with_undo_offered(self):
+		t3 = self._approve()
+		self.client.force_login(grant_perms(make_user("lead"), "reviewer_lead"))
+		response = self.client.get(reverse("fraud_review_dash"))
+		self.assertEqual(response.status_code, 200)
+		self.assertContains(response, reverse("t3_undo", args=[t3.id]))
+		page = self.client.get(reverse("fraud_review_project", args=[self.ship.id]))
+		self.assertEqual(page.status_code, 200)
+
+	def test_reviewer_lead_reading_a_queued_ship_holds_no_claim(self):
+		self.client.force_login(grant_perms(make_user("lead"), "reviewer_lead"))
+		page = self.client.get(reverse("fraud_review_project", args=[self.ship.id]))
+		self.assertFalse(page.context["claim_held"])
+		# So a T3 reviewer opening it next isn't told someone else has it.
+		self.client.force_login(self.reviewer)
+		page = self.client.get(reverse("fraud_review_project", args=[self.ship.id]))
+		self.assertIsNone(page.context["claim_conflict"])

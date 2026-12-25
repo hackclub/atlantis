@@ -21,6 +21,7 @@ is the status check inside each decision's transaction, and that has to stay
 the thing that's authoritative.
 """
 
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone as dt_timezone
 
@@ -365,17 +366,14 @@ QUEUES = {
 # a page load costs one cache read instead of five counts — the timelapse
 # desk's is a grouped aggregate over every lapse.
 PENDING_COUNT_TTL = 30
-# Every desk the rail counts, the shop's included, so one forget clears them
-# all: a T1 approval takes one off T1 and puts one on T2.
+# Every desk the rail counts, the shop's included. They share one cache entry,
+# so a page load reads them in one query and a recount writes them in one, and
+# one forget clears them all: a T1 approval takes one off T1 and puts one on T2.
 PENDING_COUNT_KEYS = (*QUEUES, "fulfillment")
-
-
-def pending_count_cache_key(key):
-    return f"nav-badge:{key}"
-
-
-def pending_hours_cache_key(key):
-    return f"queue-hours:{key}"
+PENDING_COUNTS_CACHE_KEY = "nav-badges"
+# Every desk's hours pending, in one entry for the same reason: the admin home
+# shows them all, and a write on the database cache is three queries.
+PENDING_HOURS_CACHE_KEY = "queue-hours"
 
 
 def forget_pending_counts():
@@ -387,8 +385,7 @@ def forget_pending_counts():
     each count go with them, so the two can't describe different queues.
     """
     cache.delete_many(
-        [pending_count_cache_key(key) for key in PENDING_COUNT_KEYS]
-        + [pending_hours_cache_key(key) for key in QUEUES]
+        [PENDING_COUNTS_CACHE_KEY, PENDING_HOURS_CACHE_KEY]
     )
 
 
@@ -414,18 +411,30 @@ def pending_hours(queue_key):
     return round(minutes / 60, 1)
 
 
-def cached_pending_hours(queue_key):
-    """pending_hours, kept as long as the count beside it and cleared with it.
+def cached_pending_hours(*queue_keys):
+    """{desk: pending_hours} for each desk asked for, kept as long as the count
+    beside it and cleared with it.
 
     The admin home and the desk's own hours card both read this, so they
-    agree with each other and with the count of what's waiting.
+    agree with each other and with the count of what's waiting. Every desk's
+    figure shares one cache entry, so the desks asked for cost one read and,
+    for any that have run out, one write. Each figure carries when it was
+    worked out, since a desk added later rewrites the entry and would
+    otherwise keep the others alive past the TTL; only the desks asked for
+    are worked out, so a desk page never pays for another desk's hours.
     """
-    key = pending_hours_cache_key(queue_key)
-    hours = cache.get(key)
-    if hours is None:
-        hours = pending_hours(queue_key)
-        cache.set(key, hours, PENDING_COUNT_TTL)
-    return hours
+    now = time.time()
+    stored = cache.get(PENDING_HOURS_CACHE_KEY) or {}
+    fresh = {
+        key: (hours, at) for key, (hours, at) in stored.items()
+        if now - at < PENDING_COUNT_TTL
+    }
+    missing = [key for key in queue_keys if key not in fresh]
+    if missing:
+        for key in missing:
+            fresh[key] = (pending_hours(key), now)
+        cache.set(PENDING_HOURS_CACHE_KEY, fresh, PENDING_COUNT_TTL)
+    return {key: fresh[key][0] for key in queue_keys}
 
 
 # ---------------------------------------------------------------- claims
@@ -1253,7 +1262,47 @@ def review_context(request, queue_key, item, claimable=True, waiting_since=None,
         "heartbeat_seconds": CLAIM_HEARTBEAT_SECONDS,
         "age_display": age_display(waiting_since or item.created_at),
         "age_bucket": age_bucket(waiting_since or item.created_at, queue.sla_days),
+        "prefetch": prefetch_context(queue_key, item, skip_ids, request.user, narrowing, claimable),
     }
+
+
+def prefetch_context(queue_key, item, skip_ids, user, narrowing, claimable):
+    """What root/_rv_prefetch.html tells prefetch.js: the ship on screen,
+    whose prefetched files the browser keeps while it is reviewed, and, only
+    while working the queue, the next ship and what to fetch for it. A page
+    opened to read, or a peek, isn't followed by Skip or a decision."""
+    if queue_key not in SHIP_STATUS_FOR:
+        return {}
+    context = {"item": f"ship-{item.id}"}
+    if claimable:
+        context.update(next_project_prefetch(queue_key, skip_ids + [item.id], user, narrowing))
+    return context
+
+
+def next_project_prefetch(queue_key, skip_ids, user, narrowing):
+    """What the page fetches ahead for the project Skip or a decision opens
+    next, so its CAD card has what it needs by the time the reviewer gets
+    there. `skip_ids` is the list Skip carries, the current item included.
+
+    The page keeps what it fetches in browser storage under the next ship's
+    key, and deletes it once that ship is decided or stops being next (see
+    prefetch.js).
+    """
+    if queue_key not in SHIP_STATUS_FOR:
+        return {}
+    ship_id = next_item_id(queue_key, skip_ids, user, narrowing=narrowing)
+    if ship_id is None:
+        return {}
+    project = Project.objects.filter(ships__id=ship_id).only("id", "editor_model_url").first()
+    if project is None:
+        return {}
+    if project.onshape_document:
+        return {"next": f"ship-{ship_id}", "onshape_url": reverse("onshape_document", args=[project.id])}
+    file_url = (
+        project.fusion_preview_url or project.freecad_preview_url
+        or project.solidworks_preview_url or project.zip_preview_url
+    )
+    return {"next": f"ship-{ship_id}", "file_url": file_url} if file_url else {}
 
 
 def dash_context(request, queue_key, rows, extra_stats=()):
@@ -1465,7 +1514,7 @@ def _tone(delta, better):
 def _stat_value(queue_key, key, window, as_of):
     """One metric over one window. `None` where there is nothing to measure."""
     if key == "hours_pending":
-        return {"value": cached_pending_hours(queue_key), "count": None}
+        return {"value": cached_pending_hours(queue_key)[queue_key], "count": None}
     if key == "turnaround":
         waits = _waited_seconds(queue_key, window, as_of)
         days = percentile(waits, 0.9)
@@ -1497,7 +1546,7 @@ def review_stats(queue_key):
         # badges' clock rather than the cards': a decision clears it, and the
         # desk can't show a different number from the admin home's.
         return [
-            {**card, "value": cached_pending_hours(queue_key)}
+            {**card, "value": cached_pending_hours(queue_key)[queue_key]}
             if card["key"] == "hours_pending" else card
             for card in cached
         ]
@@ -1735,11 +1784,12 @@ QUEUE_PERMS = {
 }
 
 # Who can open an item's review page, which is a little wider than who can hold
-# a claim on it: a reviewer lead reads T1 and T2 pages to roll decisions back.
+# a claim on it: a reviewer lead reads T1, T2 and T3 pages to roll decisions back.
 QUEUE_VIEW_PERMS = {
     **QUEUE_PERMS,
     "t1": QUEUE_PERMS["t1"] + ["atlantis_site.reviewer_lead"],
     "t2": QUEUE_PERMS["t2"] + ["atlantis_site.reviewer_lead"],
+    "t3": QUEUE_PERMS["t3"] + ["atlantis_site.reviewer_lead"],
 }
 
 
