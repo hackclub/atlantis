@@ -584,10 +584,9 @@ class T2DecisionTests(BaseTestCase):
 
 
 class T3ChecklistTests(BaseTestCase):
-	"""HQ's submission guidelines, confirmed before a ship goes to Airtable.
+	"""HQ's submission guidelines, shown beside the T3 verdict.
 
-	The page disables Approve until they're ticked; this is the same gate for a
-	post that didn't come from the page.
+	They guide the reviewer but don't gate Approve; what was ticked is audited.
 	"""
 
 	def setUp(self):
@@ -608,29 +607,21 @@ class T3ChecklistTests(BaseTestCase):
 		data.update(overrides)
 		return self.client.post(reverse("t3_decision", args=[self.ship.id]), data)
 
-	def test_approval_without_the_checklist_is_refused(self):
-		response = self._decide()
+	def test_approval_without_the_checklist_finalizes(self):
+		self._decide()
 		self.ship.refresh_from_db()
-		self.assertEqual(self.ship.status, Ship.ShipStatus.T3_QUEUE)
-		self.assertFalse(T3.objects.exists())
-		self.author.hackclub_profile.refresh_from_db()
-		self.assertEqual(self.author.hackclub_profile.layers, 10)
-		self.assertIn(
-			"Work through the review checklist before approving",
-			" ".join(message_texts(response)),
-		)
+		self.assertEqual(self.ship.status, Ship.ShipStatus.FINALIZED)
+		self.assertTrue(T3.objects.filter(decision=T3.Decision.APPROVE).exists())
+		log = AuditLog.objects.get(action="t3_decision")
+		self.assertEqual(log.metadata["checklist"], [])
 
-	def test_a_half_ticked_checklist_is_refused_and_names_the_rest(self):
+	def test_a_partly_ticked_checklist_approves_and_audits_only_the_ticks(self):
 		half = [item["key"] for item in T3_CHECKLIST[:4]]
-		response = self._decide(checklist=half)
-		self.assertFalse(T3.objects.exists())
-		text = " ".join(message_texts(response))
-		for item in T3_CHECKLIST[4:]:
-			self.assertIn(item["label"], text)
-
-	def test_an_unrecognised_tick_is_not_a_tick(self):
-		self._decide(checklist=["made_it_up"])
-		self.assertFalse(T3.objects.exists())
+		self._decide(checklist=[*half, "made_it_up"])
+		self.ship.refresh_from_db()
+		self.assertEqual(self.ship.status, Ship.ShipStatus.FINALIZED)
+		log = AuditLog.objects.get(action="t3_decision")
+		self.assertEqual(log.metadata["checklist"], half)
 
 	def test_a_full_checklist_approves(self):
 		self._decide(**t3_checklist())

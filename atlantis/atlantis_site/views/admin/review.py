@@ -1192,15 +1192,6 @@ def t3_decision(request, ship_id):
                 ship.status = Ship.ShipStatus.T2_QUEUE
                 message = "returned to T2 reviewers"
             case T3.Decision.APPROVE:
-                # Approving is what sends the record to HQ, so it is held to
-                # their submission guidelines; a return is never gated.
-                missing = unticked(T3_CHECKLIST, request)
-                if missing:
-                    messages.error(request, unticked_message(
-                        missing,
-                        "Work through the review checklist before approving; still unchecked:",
-                    ))
-                    return redirect("fraud_review_project", ship_id=ship_id)
                 # HQ's guidelines make the justification required, and a blank
                 # one here would quietly send the generated text instead.
                 if not justification:

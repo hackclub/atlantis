@@ -20,7 +20,7 @@
 {% endblock %}
 
 {% block shortcut_rows %}
-    <dt><kbd>&#8984;</kbd>&thinsp;<kbd>P</kbd></dt><dd>Approve: finalize, pay pearls, send to HQ (needs the checklist)</dd>
+    <dt><kbd>&#8984;</kbd>&thinsp;<kbd>P</kbd></dt><dd>Approve: finalize, pay pearls, send to HQ</dd>
     <dt><kbd>&#8984;</kbd>&thinsp;<kbd>E</kbd></dt><dd>Return to T1</dd>
     <dt><kbd>&#8984;</kbd>&thinsp;<kbd>T</kbd></dt><dd>Return to T2</dd>
     <dt><kbd>&#8984;</kbd>&thinsp;<kbd>&crarr;</kbd></dt><dd>Submit the current draft</dd>
@@ -213,8 +213,8 @@
 
     {% comment %}
     HQ's YSWS submission guidelines, as they apply to the record this approval
-    sends. Approve stays disabled until all of them are ticked and t3_decision
-    refuses an approval without them; returning to T1 or T2 is never gated.
+    sends. They are a guide, not a gate: Approve works with any of them left
+    unticked, and t3_decision records which ones were ticked in the audit log.
     Tick all (Alt+A, Option+A on a Mac, so it works from a text box) is for the
     reviewer who has already been through the files and doesn't want eight
     clicks to say so; Approve still asks before it posts.
@@ -253,7 +253,7 @@
 
     <div class="rv-verdicts rv-verdicts-three">
         <button type="submit" name="decision" value="A" class="rv-verdict rv-verdict-good"
-                data-mod-key="p" data-primary data-needs-checklist data-requires="#rv-justification"
+                data-mod-key="p" data-primary data-requires="#rv-justification"
                 data-requires-message="Write the justification first. It goes to HQ."
                 data-confirm="Finalize this ship? The pearls are paid and the record goes to HQ. This can't be undone."
                 {% if ship.project.locked %}disabled title="Can't review a locked project."{% endif %}>
