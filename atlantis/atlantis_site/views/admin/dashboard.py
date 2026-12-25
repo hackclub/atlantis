@@ -88,7 +88,9 @@ def desks_for(request):
             "accent": queue.accent,
             "count": count,
             "noun": queue.noun,
-            "hours": cached_pending_hours(key) if count else None,
+            # Filled in below, with one cache read for every desk.
+            "hours": None,
+            "key": key,
             "hours_title": (
                 "Recorded hours waiting for timelapse review" if key == "lookout"
                 else "Approved hours these ships would pay out"
@@ -101,6 +103,9 @@ def desks_for(request):
                 if count and _has_any(user, QUEUE_PERMS[key]) else None
             ),
         })
+    hours = cached_pending_hours(*(desk["key"] for desk in desks if desk["count"]))
+    for desk in desks:
+        desk["hours"] = hours.get(desk.pop("key"))
     if _has_any(user, FULFILLMENT_PERMS):
         desks.append({
             "short": "Shop",

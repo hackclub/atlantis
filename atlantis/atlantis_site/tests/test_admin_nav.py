@@ -5,6 +5,7 @@ that owns it being open, so what's tested here is that they can't drift from
 those pages: same queue, same exclusions, and nothing shown for an empty desk.
 """
 
+import time
 from unittest.mock import patch
 
 from django.core.cache import cache
@@ -228,6 +229,34 @@ class HomeHoursTests(BaseTestCase):
 		self.assertEqual(self.desk(response, "T2")["hours"], 2.0)
 		cards = {card["key"]: card for card in review_stats("t1")}
 		self.assertEqual(cards["hours_pending"]["value"], 0.0)
+
+	def test_a_cold_home_writes_every_desks_hours_once(self):
+		"""The hours beside each desk go back in one write, not one per desk."""
+		make_ship(self.project, journal_minutes=(60,))
+		make_ship(make_project(make_user("second"), shippable=True), status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(60,))
+		make_journal(self.project, time_spent=30)
+		self.home()
+		forget_pending_counts()
+		with CaptureQueriesContext(connection) as queries:
+			response = self.home()
+		writes = [q["sql"] for q in queries.captured_queries if q["sql"].startswith("INSERT") and "queue-hours" in q["sql"]]
+		self.assertEqual(len(writes), 1)
+		self.assertEqual(self.desk(response, "T2")["hours"], 1.0)
+
+	def test_hours_run_out_on_their_own_clock(self):
+		"""Another desk's hours rewriting the shared entry doesn't keep a
+		desk's older figure alive past the TTL."""
+		ship = make_ship(self.project, journal_minutes=(120,))
+		started = time.time()
+		with patch.object(queue.time, "time", return_value=started):
+			self.assertEqual(queue.cached_pending_hours("t1"), {"t1": 2.0})
+		Ship.objects.filter(pk=ship.pk).update(status=Ship.ShipStatus.T2_QUEUE)
+		later = started + queue.PENDING_COUNT_TTL - 1
+		with patch.object(queue.time, "time", return_value=later):
+			self.assertEqual(queue.cached_pending_hours("t2"), {"t2": 2.0})
+			self.assertEqual(queue.cached_pending_hours("t1"), {"t1": 2.0})
+		with patch.object(queue.time, "time", return_value=started + queue.PENDING_COUNT_TTL + 1):
+			self.assertEqual(queue.cached_pending_hours("t1"), {"t1": 0.0})
 
 	def test_a_warm_home_counts_no_hours(self):
 		make_ship(self.project)
