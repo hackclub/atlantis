@@ -1,10 +1,12 @@
 from unittest.mock import patch
 
 from django.core.cache import cache
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from .. import lookout
-from .base import BaseTestCase, grant_perms, make_lookout, make_project, make_timelapse, make_user
+from .base import BaseTestCase, grant_perms, make_journal, make_lookout, make_project, make_timelapse, make_user
 
 
 class IndexAndDashboardTests(BaseTestCase):
@@ -73,6 +75,23 @@ class UserProfileTests(BaseTestCase):
 		self.client.force_login(self.owner)
 		self.assertContains(self._profile(self.owner), reverse("logout"))
 		self.assertNotContains(self._profile(self.visitor), reverse("logout"))
+
+
+	def test_more_journals_cost_no_more_queries(self):
+		"""Each listed journal's tracked time comes back with the journals."""
+		self.client.force_login(self.owner)
+		make_journal(self.public_project, time_spent=30)
+		self._profile(self.owner)  # warm the session and caches
+		with CaptureQueriesContext(connection) as one:
+			self._profile(self.owner)
+		for minutes in (10, 20, 45):
+			make_journal(self.public_project, time_spent=minutes)
+		with CaptureQueriesContext(connection) as four:
+			response = self._profile(self.owner)
+		self.assertEqual(len(four), len(one))
+		self.assertEqual(
+			sorted(journal.tracked_minutes for journal in response.context["journals"]), [10, 20, 30, 45]
+		)
 
 
 class LookoutSyncErrorTests(BaseTestCase):
