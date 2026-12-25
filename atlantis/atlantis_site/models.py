@@ -1,5 +1,6 @@
 import functools
 import os
+import re
 from datetime import timedelta
 from decimal import Decimal
 from urllib.parse import quote, urlparse
@@ -134,6 +135,80 @@ def detect_editor(value):
 	if not value:
 		return None
 	return detect_editor_from_filename(urlparse(value).path) or detect_editor_from_link(value)
+
+
+# Longest URL we will look at anywhere. Every URL column in this file is 2048 or
+# smaller, so nothing legitimate is turned away, and it keeps attacker-supplied
+# strings from being walked at all.
+MAX_URL_LENGTH = 2048
+
+# The only ports we accept a link on, or that views.helpers._safe_head will
+# connect to, per scheme.
+ALLOWED_URL_PORTS = {"http": 80, "https": 443}
+
+PRINTABLES_HOSTS = frozenset({"printables.com", "www.printables.com"})
+
+# A model's page and every page under it (/files, /edit, /comments, ...) start
+# /model/<id>, with the slug, when there is one, joined to the ID by a dash. A
+# locale such as /cs or /pt-br may come first. Twelve digits keeps the
+# canonical form short and the ID a sane number.
+_PRINTABLES_MODEL_PATH = re.compile(
+	r"(?:/[a-z]{2}(?:-[a-z]{2})?)?/model/(\d{1,12})(?:-([^/]*))?(?:/|$)",
+	re.IGNORECASE,
+)
+_PRINTABLES_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_URL_SCHEME = re.compile(r"[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+
+def _parse_printables_url(value):
+	"""(model ID, slug or "") from a printables.com model link, or None.
+
+	Takes any page of a model over http or https, with or without www, a
+	scheme, or a locale, such as `printables.com/cs/model/123-thing/files?x#y`.
+	The host is checked against an allowlist after parsing rather than with a
+	regex on the URL: that stays linear on input it can't match, and it drops
+	`https://printables.com@evil.com`, where the lookalike is only the userinfo.
+	"""
+	value = (value or "").strip()
+	if not value or len(value) > MAX_URL_LENGTH:
+		return None
+	if not _URL_SCHEME.match(value):
+		value = "https://" + value
+	try:
+		parsed = urlparse(value)
+		port = parsed.port
+	except ValueError:
+		return None
+	scheme = parsed.scheme.lower()
+	if scheme not in ALLOWED_URL_PORTS or port not in (None, ALLOWED_URL_PORTS[scheme]):
+		return None
+	if (parsed.hostname or "").lower() not in PRINTABLES_HOSTS:
+		return None
+	match = _PRINTABLES_MODEL_PATH.match(parsed.path)
+	if not match:
+		return None
+	slug = (match.group(2) or "").lower()
+	return str(int(match.group(1))), slug if _PRINTABLES_SLUG.fullmatch(slug) else ""
+
+def printables_model_id(value):
+	"""The model ID in a printables.com model link, or None."""
+	parsed = _parse_printables_url(value)
+	return parsed[0] if parsed else None
+
+def normalize_printables_url(value):
+	"""The canonical form of a Printables model link, or None if it isn't one.
+
+	https://www.printables.com/model/<id>, followed by -<slug> when the link
+	had one. Locale, pages under the model, query and fragment are dropped.
+	"""
+	parsed = _parse_printables_url(value)
+	if not parsed:
+		return None
+	model_id, slug = parsed
+	url = f"https://www.printables.com/model/{model_id}"
+	# Adding the scheme and www can push a long slug past the column; the ID
+	# alone still opens the model.
+	with_slug = f"{url}-{slug}"
+	return with_slug if slug and len(with_slug) <= MAX_URL_LENGTH else url
 
 
 # Timecodes. Timelapse reviewers cut time out of a recording by naming a range
@@ -393,6 +468,15 @@ class Project(models.Model):
 
 	def __str__(self):
 		return f"{self.id}: {self.title}"
+
+	@property
+	def printables_canonical_url(self):
+		"""printablesUrl in canonical form, for the review pages and Airtable.
+
+		Links saved before saving normalized them can still be any page of a
+		model. One that isn't a Printables model link at all is kept as stored.
+		"""
+		return normalize_printables_url(self.printablesUrl) or self.printablesUrl
 
 	@property
 	def editor_name(self):

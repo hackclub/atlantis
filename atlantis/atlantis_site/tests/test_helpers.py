@@ -130,21 +130,68 @@ class UrlValidatorTests(TestCase):
 			"https://printables.com/model/1939421/": "1939421",
 			"https://www.printables.com/model/1939421?lang=cs#comments": "1939421",
 			"https://www.printables.com/model/0042-thing": "42",
+			"http://printables.com/model/1939421": "1939421",
+			"https://www.printables.com/cs/model/1939421-cool-thing/comments": "1939421",
 		}
 		for url, model_id in cases.items():
 			with self.subTest(url):
 				self.assertEqual(helpers.printables_model_id(url), model_id)
 
 	def test_normalize_printables_url(self):
-		self.assertEqual(
-			helpers.normalize_printables_url("HTTPS://printables.com:443/model/1939421-cool-thing/edit?x=1"),
-			"https://www.printables.com/model/1939421",
-		)
-		self.assertIsNone(helpers.normalize_printables_url("https://printables.com/"))
-		self.assertIsNone(helpers.normalize_printables_url("https://thingiverse.com/model/1"))
+		cases = {
+			# Already canonical, with and without a slug.
+			"https://www.printables.com/model/1939421": "https://www.printables.com/model/1939421",
+			"https://www.printables.com/model/12345-cool-thing": "https://www.printables.com/model/12345-cool-thing",
+			# Pages under the model, query strings and fragments are dropped.
+			"https://www.printables.com/model/1939421/edit": "https://www.printables.com/model/1939421",
+			"https://www.printables.com/model/12345-cool-thing/files": "https://www.printables.com/model/12345-cool-thing",
+			"https://www.printables.com/model/12345-cool-thing/comments?sort=new#c1": "https://www.printables.com/model/12345-cool-thing",
+			"https://www.printables.com/model/12345-cool-thing?lang=cs": "https://www.printables.com/model/12345-cool-thing",
+			"https://www.printables.com/model/12345-cool-thing#files": "https://www.printables.com/model/12345-cool-thing",
+			"https://www.printables.com/model/12345-cool-thing/": "https://www.printables.com/model/12345-cool-thing",
+			"https://www.printables.com/model/12345-/edit": "https://www.printables.com/model/12345",
+			# Host, scheme, port, case and whitespace variants.
+			"https://printables.com/model/12345-cool-thing": "https://www.printables.com/model/12345-cool-thing",
+			"http://www.printables.com/model/12345-cool-thing": "https://www.printables.com/model/12345-cool-thing",
+			"http://printables.com:80/model/12345/edit": "https://www.printables.com/model/12345",
+			"HTTPS://printables.com:443/model/1939421-Cool-Thing/edit?x=1": "https://www.printables.com/model/1939421-cool-thing",
+			"www.printables.com/model/12345-cool-thing/files": "https://www.printables.com/model/12345-cool-thing",
+			"printables.com/model/12345": "https://www.printables.com/model/12345",
+			"  https://www.printables.com/model/12345-cool-thing  ": "https://www.printables.com/model/12345-cool-thing",
+			# Locale prefixes.
+			"https://www.printables.com/cs/model/12345-cool-thing/files": "https://www.printables.com/model/12345-cool-thing",
+			"https://www.printables.com/pt-BR/model/12345": "https://www.printables.com/model/12345",
+			# Leading zeros in the ID, and a slug that isn't one Printables makes.
+			"https://www.printables.com/model/0042-thing": "https://www.printables.com/model/42-thing",
+			"https://www.printables.com/model/12345-a%22b": "https://www.printables.com/model/12345",
+		}
+		for url, canonical in cases.items():
+			with self.subTest(url):
+				self.assertEqual(helpers.normalize_printables_url(url), canonical)
+
+	def test_normalize_printables_url_refuses_other_links(self):
+		for url in (
+			"https://printables.com/",
+			"https://thingiverse.com/model/1",
+			"https://www.printables.com/search/model/12",
+			"https://www.printables.com/english/model/12",
+			"ftp://printables.com/model/1",
+			"javascript://printables.com/model/1",
+			"http://printables.com:443/model/1",
+			"",
+			None,
+		):
+			with self.subTest(url):
+				self.assertIsNone(helpers.normalize_printables_url(url))
+
+	def test_normalize_printables_url_fits_the_column(self):
+		# Adding https://www. to a link that is just under the limit must not
+		# push it over: the slug goes before the ID does.
+		url = "printables.com/model/12345-" + "a" * (helpers.MAX_URL_LENGTH - 27)
+		self.assertLessEqual(len(url), helpers.MAX_URL_LENGTH)
+		self.assertEqual(helpers.normalize_printables_url(url), "https://www.printables.com/model/12345")
 
 	def test_invalid_printables_urls(self):
-		self.assertFalse(is_valid_printables_url("http://printables.com/model/1"))
 		self.assertFalse(is_valid_printables_url("https://thingiverse.com/thing/1"))
 		self.assertFalse(is_valid_printables_url("https://evil.com/https://printables.com"))
 		self.assertFalse(is_valid_printables_url(""))

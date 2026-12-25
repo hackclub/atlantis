@@ -284,7 +284,7 @@ def build_fields(ship, notes=None):
 	t3 = approving_t3(ship)
 
 	fields = {
-		FIELDS["code"]: project.printablesUrl,
+		FIELDS["code"]: project.printables_canonical_url,
 		FIELDS["demo"]: download_url(project.editor_model_url),
 		FIELDS["first_name"]: first_name,
 		FIELDS["last_name"]: last_name,

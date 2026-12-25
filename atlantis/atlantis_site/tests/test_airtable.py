@@ -344,6 +344,13 @@ class BuildFieldsTests(BaseTestCase):
 		self.assertEqual(fields[FIELDS["birthday"]], "2009-04-17")
 		self.assertIn("Hours look right.", fields[FIELDS["override_justification"]])
 
+	def test_printables_link_is_sent_in_canonical_form(self):
+		self.project.printablesUrl = "https://printables.com/model/1939421-cool-thing/edit?x=1"
+		self.project.save()
+		self.assertEqual(
+			self._build()[FIELDS["code"]], "https://www.printables.com/model/1939421-cool-thing"
+		)
+
 	def test_screenshot_is_sent_as_an_attachment_url(self):
 		[attachment] = self._build()[FIELDS["screenshot"]]
 		self.assertIn("screenshot.png", attachment["url"])

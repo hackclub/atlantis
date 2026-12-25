@@ -306,6 +306,14 @@ class ManageProjectsTests(BaseTestCase):
 		response = self.client.get(reverse("manage_projects"))
 		self.assertEqual(len(response.context["projects"]), 2)
 
+	def test_edit_prefills_the_canonical_printables_link(self):
+		make_project(self.owner,
+			printablesUrl="http://www.printables.com/cs/model/1939421-cool-thing/files")
+		response = self.client.get(reverse("manage_projects"))
+		self.assertContains(
+			response, 'data-printables-url="https://www.printables.com/model/1939421-cool-thing"'
+		)
+
 	def test_search_by_title(self):
 		make_project(self.owner, title="Benchy Boat")
 		make_project(self.owner, title="Calibration Cube")
@@ -400,7 +408,7 @@ class AdminEditProjectTests(BaseTestCase):
 		self._edit()
 		self.project.refresh_from_db()
 		self.assertEqual(self.project.title, "Renamed")
-		self.assertEqual(self.project.printablesUrl, "https://www.printables.com/model/12345")
+		self.assertEqual(self.project.printablesUrl, "https://www.printables.com/model/12345-cool-thing")
 		self.assertEqual(self.project.editor_model_url, VALID_R2_URL)
 		self.assertFalse(self.project.deleted)
 

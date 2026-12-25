@@ -54,7 +54,7 @@
                     {% else %}
                         <div class="card-controls">
                             <div class="card-dropdown" aria-hidden="true">
-                                <button type="button" class="dropdown-item open-edit" data-project-id="{{ project.id }}" data-title="{{ project.title }}" data-description="{{ project.description }}" data-printables="{{ project.printablesUrl|default_if_none:"" }}" data-url="{% url 'edit_project' project.id %}">edit</button>
+                                <button type="button" class="dropdown-item open-edit" data-project-id="{{ project.id }}" data-title="{{ project.title }}" data-description="{{ project.description }}" data-printables="{{ project.printables_canonical_url|default_if_none:"" }}" data-url="{% url 'edit_project' project.id %}">edit</button>
                                 <button type="button" class="dropdown-item open-screenshot" data-project-id="{{ project.id }}" data-title="{{ project.title }}" data-url="{% url 'update_project_image' project.id %}">screenshot</button>
                             </div>
                             <button type="button" class="menu-toggle" aria-haspopup="true" aria-expanded="false" aria-label="Options for {{ project.title }}">&#8943;</button>
@@ -141,7 +141,7 @@
 
                 <label>
                     Printables URL
-                    <input id="editPrintables" name="printables_url" placeholder="https://www.printables.com/model/..." type="url" pattern="https:\/\/(?:www\.)?printables\.com\/model\/\d+(?:[\-\/].*)?" title="Please enter a link to your model on printables.com, like https://www.printables.com/model/12345-name">
+                    <input id="editPrintables" name="printables_url" placeholder="https://www.printables.com/model/..." type="url" pattern="https?:\/\/(?:www\.)?printables\.com\/(?:[a-zA-Z]{2}(?:-[a-zA-Z]{2})?\/)?model\/\d+(?:[\-\/?#].*)?" title="Please enter a link to your model on printables.com, like https://www.printables.com/model/12345-name">
                     <span class="field-hint">Optional while you're building, but required before you can ship.</span>
                 </label>
 

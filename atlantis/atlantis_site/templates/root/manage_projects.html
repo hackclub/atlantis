@@ -84,7 +84,7 @@
                             data-project-id="{{ project.id }}"
                             data-title="{{ project.title|default:'' }}"
                             data-description="{{ project.description|default:'' }}"
-                            data-printables-url="{{ project.printablesUrl|default:'' }}"
+                            data-printables-url="{{ project.printables_canonical_url|default:'' }}"
                             data-editor-model-url="{{ project.editor_model_url|default:'' }}"
                             data-deleted="{{ project.deleted|yesno:'1,0' }}"
                         >edit</button>
