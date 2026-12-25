@@ -276,6 +276,11 @@ async function designOf(data, progress) {
         kept.push({
             id: joint.id, name: joint.name, type: joint.type, label: joint.label,
             a: a.k, b: b.k, origin: cm(joint.origin), x: joint.x, z: joint.z,
+            // Turns in radians as they are; slides in centimetres.
+            limits: joint.limits ? {
+                turn: joint.limits.turn || null,
+                slide: joint.limits.slide ? joint.limits.slide.map((v) => (v === null ? null : v * 100)) : null,
+            } : null,
         });
     }
     // Gear, rack, screw and linear relations, by the joints they tie;

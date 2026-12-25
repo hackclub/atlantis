@@ -1,4 +1,5 @@
 import base64
+import math
 from unittest.mock import patch
 
 from django.core.cache import cache
@@ -217,6 +218,50 @@ class OnshapePreviewTests(BaseTestCase):
 		self.assertEqual(tab["occurrences"][0]["path"], ["Bracket <1>"])
 		self.assertEqual(tab["occurrences"][0]["transform"][3], 0.1)
 		self.assertEqual(tab["features"][0]["name"], "Fastened 1")
+
+	def test_mate_limits_are_counted_from_where_the_parts_are_drawn(self):
+		"""Onshape counts a mate's limits from where its connectors meet, and
+		its mate values from the first connector against the second; the
+		viewer counts from as drawn, for the second against the first."""
+		self.connect()
+		def limit(pid, expression, null=""):
+			return {"btType": "BTMParameterNullableQuantity-807", "parameterId": pid, "expression": expression, "isNull": False, "nullValue": null}
+		features = {"features": [
+			{"btType": "BTMMate-64", "featureType": "mate", "featureId": "M1", "name": "Revolute 1", "parameters": [
+				{"btType": "BTMParameterBoolean-144", "parameterId": "limitsEnabled", "value": True},
+				limit("limitAxialZMin", "-45 deg"), limit("limitAxialZMax", "90 deg"),
+				limit("limitZMin", "0 mm", "No minimum"), limit("limitZMax", "0 mm", "No maximum"),
+			]},
+			{"btType": "BTMMate-64", "featureType": "mate", "featureId": "M2", "name": "Revolute 2", "parameters": [
+				{"btType": "BTMParameterBoolean-144", "parameterId": "limitsEnabled", "value": True},
+				limit("limitAxialZMin", "0.0*deg", "No minimum"), limit("limitAxialZMax", "20 deg"),
+			]},
+		]}
+		values = {"mateValues": [{"featureId": "M1", "rotationZ": math.radians(30)}, {"featureId": "M2", "rotationZ": 0.0}]}
+
+		def many(requests_):
+			out = []
+			for path, params in requests_:
+				if path.endswith("/matevalues"):
+					out.append(values)
+				elif path.startswith("/assemblies/") and path.endswith("/features"):
+					out.append(features)
+				elif path.startswith("/assemblies/"):
+					out.append(GEARED)
+				else:
+					out.append(answer(path, params))
+			return out
+		with patch.object(onshape.Caller, "many", side_effect=many):
+			tab = self.client.get(reverse("onshape_tab", args=[self.project.id, ASM])).json()
+		joints = {j["name"]: j for j in tab["joints"]}
+		low, high = joints["Revolute 1"]["limits"]["turn"]
+		self.assertAlmostEqual(math.degrees(low), -60)
+		self.assertAlmostEqual(math.degrees(high), 75)
+		self.assertIsNone(joints["Revolute 1"]["limits"]["slide"])
+		low, high = joints["Revolute 2"]["limits"]["turn"]
+		self.assertAlmostEqual(math.degrees(low), -20)
+		self.assertIsNone(high)
+		self.assertNotIn("limits", joints["Fastened 1"])
 
 	def test_the_tab_list_is_read_once_when_the_pool_moves_on(self):
 		"""An account Onshape turns away mid-read hands the tab to the next
