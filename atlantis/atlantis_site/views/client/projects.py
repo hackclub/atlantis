@@ -32,7 +32,8 @@ from .lapse import account_for
 from ..admin.queue import review_links_for_project
 from .timelapse import _apply_session_payload
 from ..helpers import (
-    is_valid_printables_url, is_valid_editor_model_url, get_model_info, validate_file_size,
+    is_valid_printables_url, normalize_printables_url, printables_model_id, PRINTABLES_URL_MESSAGE,
+    is_valid_editor_model_url, get_model_info, validate_file_size,
     sniff_image_extension, random_storage_key,
     notify_followers, rate_limit, fetch_aware, wants_json, run_in_background, tracked_minutes_for_journals, format_minutes,
     can_bypass_ship_requirements, ship_block_reason, field_max_length, fit, too_long,
@@ -301,16 +302,11 @@ def create_project(request):
         messages.error(request, "Description too long (max 1000 chars)")
         return redirect("projects")
 
-    if printables_url and not is_valid_printables_url(printables_url):
-        messages.error(request, "Printables URL must be a valid printables.com link.")
-        return redirect("projects")
-
-    # The column is narrower than the 2048 characters is_valid_printables_url
-    # will vouch for, and Postgres answers the overflow with a DataError — a
-    # 500 on a link that is otherwise perfectly good.
-    if too_long(printables_url, Project, "printablesUrl"):
-        messages.error(request, f"Printables URL too long (max {field_max_length(Project, 'printablesUrl')} chars)")
-        return redirect("projects")
+    if printables_url:
+        printables_url = normalize_printables_url(printables_url)
+        if not printables_url:
+            messages.error(request, PRINTABLES_URL_MESSAGE)
+            return redirect("projects")
 
     project = Project.objects.create(
         owner = request.user,
@@ -354,16 +350,11 @@ def edit_project(request, project_id):
         messages.error(request, "Description too long (max 1000 chars)")
         return redirect("projects")
 
-    if printables_url and not is_valid_printables_url(printables_url):
-        messages.error(request, "Printables URL must be a valid printables.com link.")
-        return redirect("projects")
-
-    # The column is narrower than the 2048 characters is_valid_printables_url
-    # will vouch for, and Postgres answers the overflow with a DataError — a
-    # 500 on a link that is otherwise perfectly good.
-    if too_long(printables_url, Project, "printablesUrl"):
-        messages.error(request, f"Printables URL too long (max {field_max_length(Project, 'printablesUrl')} chars)")
-        return redirect("projects")
+    if printables_url:
+        printables_url = normalize_printables_url(printables_url)
+        if not printables_url:
+            messages.error(request, PRINTABLES_URL_MESSAGE)
+            return redirect("projects")
 
     project.title = title
     project.description = description
@@ -590,13 +581,13 @@ def project_detail(request, project_id):
     # The same answer as one sentence, for anywhere a list doesn't fit.
     ship_disabled_reason = " ".join(blocker["text"] for blocker in ship_blockers)
 
-    if project.printablesUrl:
+    printablesData = {"makesCount": 0}
+    printables_id = printables_model_id(project.printablesUrl)
+    if printables_id:
         try:
-            printablesData = get_model_info(project.printablesUrl.split('/model/')[1].split('-')[0])
-        except:
-            printablesData = {"makesCount": 0}
-    else:
-        printablesData = {"makesCount": 0}
+            printablesData = get_model_info(printables_id)
+        except Exception:
+            pass
     
     def get_latest_feedback(ship):
         candidates = []

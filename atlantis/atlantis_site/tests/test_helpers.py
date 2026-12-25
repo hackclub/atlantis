@@ -109,15 +109,39 @@ class EditorDetectionTests(TestCase):
 
 class UrlValidatorTests(TestCase):
 	def test_valid_printables_urls(self):
-		self.assertTrue(is_valid_printables_url("https://printables.com"))
 		self.assertTrue(is_valid_printables_url("https://www.printables.com/model/123-thing"))
 		self.assertTrue(is_valid_printables_url("HTTPS://WWW.PRINTABLES.COM/model/1"))
-
-	def test_valid_printables_urls_without_a_path(self):
-		# The host is what matters; a query or fragment on the bare domain is
-		# still printables.com.
-		self.assertTrue(is_valid_printables_url("https://printables.com?q=1"))
 		self.assertTrue(is_valid_printables_url("https://printables.com:443/model/1"))
+
+	def test_printables_url_must_name_a_model(self):
+		# Every view reads the model ID off the link, so one without it can't ship.
+		self.assertFalse(is_valid_printables_url("https://printables.com"))
+		self.assertFalse(is_valid_printables_url("https://printables.com?q=1"))
+		self.assertFalse(is_valid_printables_url("https://www.printables.com/@someone"))
+		self.assertFalse(is_valid_printables_url("https://www.printables.com/model/"))
+		self.assertFalse(is_valid_printables_url("https://www.printables.com/model/12abc"))
+		self.assertFalse(is_valid_printables_url("https://www.printables.com/search/model/12"))
+
+	def test_printables_model_id_from_any_page_of_a_model(self):
+		cases = {
+			"https://www.printables.com/model/1939421-cool-thing": "1939421",
+			"https://www.printables.com/model/1939421/edit": "1939421",
+			"https://www.printables.com/model/1939421-cool-thing/files": "1939421",
+			"https://printables.com/model/1939421/": "1939421",
+			"https://www.printables.com/model/1939421?lang=cs#comments": "1939421",
+			"https://www.printables.com/model/0042-thing": "42",
+		}
+		for url, model_id in cases.items():
+			with self.subTest(url):
+				self.assertEqual(helpers.printables_model_id(url), model_id)
+
+	def test_normalize_printables_url(self):
+		self.assertEqual(
+			helpers.normalize_printables_url("HTTPS://printables.com:443/model/1939421-cool-thing/edit?x=1"),
+			"https://www.printables.com/model/1939421",
+		)
+		self.assertIsNone(helpers.normalize_printables_url("https://printables.com/"))
+		self.assertIsNone(helpers.normalize_printables_url("https://thingiverse.com/model/1"))
 
 	def test_invalid_printables_urls(self):
 		self.assertFalse(is_valid_printables_url("http://printables.com/model/1"))
@@ -736,6 +760,13 @@ class GetModelInfoTests(TestCase):
 	@patch("atlantis_site.views.helpers.requests.post")
 	def test_raises_on_graphql_errors(self, mock_post):
 		mock_post.return_value.json.return_value = {"errors": [{"message": "bad"}], "data": None}
+		with self.assertRaises(ValueError):
+			helpers.get_model_info("1")
+
+	@patch("atlantis_site.views.helpers.requests.post")
+	def test_raises_when_printables_has_no_such_model(self, mock_post):
+		# Printables answers an unknown ID with a null print and no errors.
+		mock_post.return_value.json.return_value = {"data": {"print": None}}
 		with self.assertRaises(ValueError):
 			helpers.get_model_info("1")
 

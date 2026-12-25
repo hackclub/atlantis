@@ -13,6 +13,7 @@ from ..hca import AddressUnavailable, IdentityUnavailable
 from ..models import Journal, Timelapse, Project, Ship
 from ..checklists import SHIP_CHECKLIST
 from ..views.client.projects import EXPLORE_PER_PAGE, EXPLORE_SEED_KEY
+from ..views.helpers import PRINTABLES_URL_MESSAGE
 from .base import (
 	VALID_EDITOR_LINK,
 	VALID_PRINTABLES_URL,
@@ -73,7 +74,7 @@ class CreateProjectTests(BaseTestCase):
 		project = Project.objects.get()
 		self.assertEqual(project.owner, self.user)
 		self.assertEqual(project.title, "New Project")
-		self.assertEqual(project.printablesUrl, VALID_PRINTABLES_URL)
+		self.assertEqual(project.printablesUrl, "https://www.printables.com/model/12345")
 		self.assertFalse(project.locked)
 
 	def test_strips_whitespace(self):
@@ -107,7 +108,7 @@ class CreateProjectTests(BaseTestCase):
 	def test_invalid_printables_url_rejected(self):
 		response = self._create(printables_url="https://thingiverse.com/thing/1")
 		self.assertEqual(Project.objects.count(), 0)
-		self.assertIn("Printables URL must be a valid printables.com link.", message_texts(response))
+		self.assertIn(PRINTABLES_URL_MESSAGE, message_texts(response))
 
 
 class EditProjectTests(BaseTestCase):
@@ -124,10 +125,11 @@ class EditProjectTests(BaseTestCase):
 		return self.client.post(reverse("edit_project", args=[project.id]), data)
 
 	def test_edits_own_project(self):
-		self._edit(printables_url=VALID_PRINTABLES_URL)
+		# Any page of the model is stored as the model's own link.
+		self._edit(printables_url="https://printables.com/model/12345-cool-thing/edit")
 		self.project.refresh_from_db()
 		self.assertEqual(self.project.title, "Updated")
-		self.assertEqual(self.project.printablesUrl, VALID_PRINTABLES_URL)
+		self.assertEqual(self.project.printablesUrl, "https://www.printables.com/model/12345")
 
 	def test_cannot_edit_other_users_project(self):
 		other_project = make_project(make_user("other"))
