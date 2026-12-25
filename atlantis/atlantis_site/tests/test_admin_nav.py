@@ -139,6 +139,18 @@ class NavBadgeCacheTests(BaseTestCase):
 		self.assertEqual(len(badge_reads(get_many, lambda call: call.args[0])), 1)
 		self.assertEqual(badge_reads(get, lambda call: call.args[:1]), [])
 
+	def test_the_warm_admin_home_reads_the_badge_cache_once(self):
+		"""The home's desk cards and the rail beside them share one read."""
+		self.rail()
+		with patch.object(nav_badges.cache, "get_many", wraps=nav_badges.cache.get_many) as get_many, \
+				patch.object(nav_badges.cache, "get", wraps=nav_badges.cache.get) as get:
+			self.rail()
+		badge_calls = [
+			call for call in get_many.call_args_list + get.call_args_list
+			if any(str(key).startswith("nav-badge:") for key in (call.args[0] if isinstance(call.args[0], list) else [call.args[0]]))
+		]
+		self.assertEqual(len(badge_calls), 1)
+
 	def test_moving_on_from_a_decision_recounts(self):
 		ship = make_ship(self.project)
 		self.assertIn('title="1 pending"', self.rail())
