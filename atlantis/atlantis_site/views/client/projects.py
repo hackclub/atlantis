@@ -6,7 +6,7 @@ from django.core.cache import cache
 from django.core.files.storage import default_storage
 from django.db import IntegrityError, transaction
 from django.db.models import CharField, Exists, OuterRef, Q, Sum, Value
-from django.db.models.functions import MD5, Cast, Concat
+from django.db.models.functions import MD5, Cast, Coalesce, Concat
 from django.conf import settings
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
@@ -505,9 +505,14 @@ def project_detail(request, project_id):
     ships = list(project.ships.order_by('-created_at'))
     # Oldest first: the book reads front to back, and the empty space for the
     # next lapse is at the end of the run.
-    journals = project.journals.select_related('ship').order_by('id')
+    # Each page shows its lapse's tracked time, so the totals come back with
+    # the journals instead of costing a query per lapse.
+    journals = list(
+        project.journals.select_related('ship').order_by('id')
+        .annotate(tracked_seconds_total=Coalesce(Sum('timelapses__tracked_seconds'), 0))
+    )
 
-    time_spent = format_minutes(tracked_minutes_for_journals(journals))
+    time_spent = format_minutes(sum(journal.tracked_seconds for journal in journals) // 60)
 
     latest_ship = ships[0] if ships else None
     # A T1 reviewer asked for changes: the ship is waiting on its owner, and

@@ -23,7 +23,9 @@ from django.utils.html import format_html
 from django.utils.safestring import mark_safe
 
 from ..models import Order
-from ..views.admin.queue import PENDING_COUNT_TTL, QUEUES, pending_count_cache_key
+from ..views.admin.queue import (
+    PENDING_COUNT_KEYS, PENDING_COUNT_TTL, QUEUES, pending_count_cache_key,
+)
 
 register = template.Library()
 
@@ -43,24 +45,40 @@ def pending_count(key):
     return QUEUES[key].pending().count()
 
 
-def cached_pending_count(key):
-    """pending_count, as of at most PENDING_COUNT_TTL seconds ago."""
-    cache_key = pending_count_cache_key(key)
-    count = cache.get(cache_key)
-    if count is None:
-        count = pending_count(key)
-        cache.set(cache_key, count, PENDING_COUNT_TTL)
-    return count
+def cached_pending_count(key, request=None):
+    """pending_count, as of at most PENDING_COUNT_TTL seconds ago.
+
+    Given the request, the first call reads every desk's cached count in one
+    cache round trip and keeps them on the request, so the rail's badges cost
+    one read between them rather than one each. A desk that wasn't cached is
+    still counted only when something asks for it.
+    """
+    if request is None:
+        counts = {}
+    else:
+        counts = getattr(request, "_pending_counts", None)
+        if counts is None:
+            keys = {pending_count_cache_key(desk): desk for desk in PENDING_COUNT_KEYS}
+            counts = {keys[k]: v for k, v in cache.get_many(list(keys)).items()}
+            request._pending_counts = counts
+    if key not in counts:
+        cache_key = pending_count_cache_key(key)
+        count = cache.get(cache_key) if request is None else None
+        if count is None:
+            count = pending_count(key)
+            cache.set(cache_key, count, PENDING_COUNT_TTL)
+        counts[key] = count
+    return counts[key]
 
 
-@register.simple_tag
-def nav_badge(key):
+@register.simple_tag(takes_context=True)
+def nav_badge(context, key):
     """The rail's badge for one desk — nothing at all when it's empty.
 
     An empty queue is the state that needs no attention, and a rail of zeroes
     is five things to read past on the way to the one that isn't.
     """
-    count = cached_pending_count(key)
+    count = cached_pending_count(key, context.get("request"))
     if not count:
         return ""
     return format_html(

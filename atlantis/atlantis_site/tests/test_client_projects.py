@@ -3,7 +3,9 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from django.core.cache import cache
+from django.db import connection
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import escape
@@ -204,6 +206,30 @@ class ProjectDetailTests(BaseTestCase):
 		self.assertNotContains(detail, "/edit?x=1")
 		listing = self.client.get(reverse("projects"))
 		self.assertContains(listing, f'data-printables="{canonical}"')
+
+	def test_each_lapse_shows_its_own_tracked_time(self):
+		project = make_project(self.user)
+		two_recordings = make_journal(project, time_spent=30)
+		make_timelapse(project, journal=two_recordings, minutes=45)
+		make_journal(project, time_spent=0)
+		make_journal(project, time_spent=125)
+		response = self._detail(project)
+		body = response.content.decode()
+		for display in ("1h 15m &middot;", "0h 0m &middot;", "2h 5m &middot;"):
+			self.assertIn(display, body)
+		self.assertEqual(response.context["time_spent"], "3h 20m")
+
+	def test_more_lapses_cost_no_more_queries(self):
+		project = make_project(self.user)
+		make_journal(project, time_spent=30)
+		self._detail(project)  # warm the session and caches
+		with CaptureQueriesContext(connection) as one:
+			self._detail(project)
+		for minutes in (10, 20, 40):
+			make_journal(project, time_spent=minutes)
+		with CaptureQueriesContext(connection) as four:
+			self._detail(project)
+		self.assertEqual(len(four), len(one))
 
 	def test_can_ship_when_all_requirements_met(self):
 		project = make_project(self.user, shippable=True)
