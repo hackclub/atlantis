@@ -26,6 +26,6 @@ sentry-sdk==3.1.0
 six==1.17.0
 slack_sdk==3.42.0
 sqids==0.5.2
-sqlparse==0.6.0
+sqlparse==0.6.1
 urllib3==2.8.0
 whitenoise==6.12.0
