@@ -2,7 +2,9 @@ import base64
 from unittest.mock import patch
 
 from django.core.cache import cache
+from django.db import connection
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
@@ -215,6 +217,29 @@ class OnshapePreviewTests(BaseTestCase):
 		self.assertEqual(tab["occurrences"][0]["path"], ["Bracket <1>"])
 		self.assertEqual(tab["occurrences"][0]["transform"][3], 0.1)
 		self.assertEqual(tab["features"][0]["name"], "Fastened 1")
+
+	def test_a_warm_assembly_reads_its_part_studios_in_one_query(self):
+		"""However many Part Studios an assembly uses, their cached parts cost
+		one cache query between them, not one each."""
+		self.connect()
+		other = "9" * 24
+		two_sources = {**ASSEMBLY, "rootAssembly": {**ASSEMBLY["rootAssembly"], "instances": [
+			*ASSEMBLY["rootAssembly"]["instances"],
+			{"id": "I2", "name": "Lid <1>", "type": "Part", "partId": "JHD", "elementId": other,
+				"documentId": DID, "documentMicroversion": "d" * 24, "configuration": "default"},
+		], "occurrences": [
+			*ASSEMBLY["rootAssembly"]["occurrences"],
+			{"path": ["I2"], "transform": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]},
+		]}}
+		def many(requests_):
+			return [two_sources if path.startswith("/assemblies/") else answer(path, params) for path, params in requests_]
+		url = reverse("onshape_tab", args=[self.project.id, ASM])
+		with patch.object(onshape.Caller, "many", side_effect=many):
+			self.assertEqual(len(self.client.get(url).json()["occurrences"]), 2)
+			with CaptureQueriesContext(connection) as queries:
+				self.assertEqual(len(self.client.get(url).json()["occurrences"]), 2)
+		mesh_reads = [q["sql"] for q in queries.captured_queries if "onshape:mesh2" in q["sql"]]
+		self.assertEqual(len(mesh_reads), 1)
 
 	def test_only_the_documents_own_tabs_are_read(self):
 		self.connect()

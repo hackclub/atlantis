@@ -4,6 +4,7 @@ from django.contrib.auth import get_user_model
 from django.contrib import messages
 from django.db import transaction
 from django.db.models import Sum
+from django.db.models.functions import Coalesce
 from django.http import Http404
 from django.views.decorators.http import require_POST
 
@@ -314,6 +315,9 @@ def user_profile(request, user_id):
 
     journals = Journal.objects.filter(project__in=projects).select_related("project").order_by("-created_at")
     journal_count = journals.count()
+    # Each listed journal shows its tracked time, so the totals come back with
+    # the journals instead of costing a query per journal.
+    journals = journals.annotate(tracked_seconds_total=Coalesce(Sum("timelapses__tracked_seconds"), 0))
     ship_count = Ship.objects.filter(project__in=projects).count()
     # Tracked, not approved: approved/removed seconds come from timelapse
     # review, which is internal and never shown back to the person it's about.

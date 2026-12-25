@@ -839,16 +839,17 @@ def _fetch_meshes(caller, wanted):
 	Onshape was too slow with are in found["slow"]."""
 	found = {"slow": []}
 	missing = []
+	# One cache query for every source: an assembly can use dozens of Part
+	# Studios, and the database cache spends a query on each read.
+	remembered = cache.get_many(list(wanted))
 	for key, source in wanted.items():
-		try:
-			cached = _remembered(key)
-		except OnshapeError:
-			found[key] = []
-			continue
-		if cached is not None:
-			found[key] = cached["bodies"]
-		else:
+		cached = remembered.get(key)
+		if cached is None:
 			missing.append((key, source))
+		elif cached.get("error"):
+			found[key] = []
+		else:
+			found[key] = cached["bodies"]
 	requests_ = [request for _, source in missing for request in _mesh_requests(*source)]
 	results = caller.many(requests_)
 	for k, (key, _) in enumerate(missing):
