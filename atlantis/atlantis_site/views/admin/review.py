@@ -75,14 +75,20 @@ T2_DECIDE_PERMS = [
 
 T2_VIEW_PERMS = T2_DECIDE_PERMS + ["atlantis_site.reviewer_lead"]
 
+# The T3 desk and a ship's T3 page, read by a reviewer lead the same way again:
+# undoing an approval is made from the desk.
+T3_DECIDE_PERMS = ["atlantis_site.organizer", "atlantis_site.t3_review"]
+
+T3_VIEW_PERMS = T3_DECIDE_PERMS + ["atlantis_site.reviewer_lead"]
+
 ROLLBACK_PERMS = ["atlantis_site.reviewer_lead", "atlantis_site.organizer"]
 
 # Leaves room in the InternalComment the rollback writes for the line that says
 # whose review it was.
 ROLLBACK_REASON_MAX_LENGTH = 800
 # Undoing a finalization is the same call as making one, so it belongs to the
-# same people.
-T3_UNDO_PERMS = ["atlantis_site.organizer", "atlantis_site.t3_review"]
+# same people, and to a reviewer lead, who can roll back every tier.
+T3_UNDO_PERMS = T3_DECIDE_PERMS + ["atlantis_site.reviewer_lead"]
 
 COMMENT_PERMS = [
     "atlantis_site.t1_review",
@@ -970,7 +976,7 @@ def t2_rollback(request, t2_id):
     return safe_redirect_back(request)
 
 @staff_member_required
-@check_perms(["atlantis_site.organizer", "atlantis_site.t3_review"])
+@check_perms(T3_VIEW_PERMS)
 def fraud_review_dash(request):
     ships = decorate_rows("t3", QUEUES["t3"].pending())
     context = dash_context(request, "t3", ships)
@@ -1021,12 +1027,12 @@ def fraud_review_dash(request):
     })
 
 @staff_member_required
-@check_perms(["atlantis_site.organizer", "atlantis_site.t3_review"])
+@check_perms(T3_DECIDE_PERMS)
 def fraud_review_next(request):
     return go_to_next(request, "t3", parse_skip(request))
 
 @staff_member_required
-@check_perms(["atlantis_site.organizer", "atlantis_site.t3_review"])
+@check_perms(T3_VIEW_PERMS)
 def fraud_review_project(request, ship_id):
     ship = get_object_or_404(
         Ship.objects.select_related("project", "project__owner", "project__owner__hackclub_profile"),
@@ -1088,12 +1094,16 @@ def fraud_review_project(request, ship_id):
         "flag_reason_max": FLAG_REASON_MAX_LENGTH,
         "t3_checklist": T3_CHECKLIST,
         "t3_return": t3_return(ship),
-        **review_context(request, "t3", ship, claimable=ship.status == Ship.ShipStatus.T3_QUEUE),
+        # As on the T1 page: a lead reading it doesn't hold a claim.
+        **review_context(request, "t3", ship, claimable=(
+            ship.status == Ship.ShipStatus.T3_QUEUE
+            and any(request.user.has_perm(perm) for perm in T3_DECIDE_PERMS)
+        )),
     })
 
 @require_POST
 @staff_member_required
-@check_perms(["atlantis_site.organizer", "atlantis_site.t3_review"])
+@check_perms(T3_DECIDE_PERMS)
 def t3_decision(request, ship_id):
     reviewer = request.user
     decision = request.POST.get("decision", "").strip()
