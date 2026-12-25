@@ -4,6 +4,7 @@ from django.contrib.auth import get_user_model
 from django.contrib import messages
 from django.db import transaction
 from django.db.models import Sum
+from django.db.models.functions import Coalesce
 from django.http import Http404
 from django.views.decorators.http import require_POST
 
@@ -321,12 +322,18 @@ def user_profile(request, user_id):
         total=Sum("tracked_seconds")
     )["total"] or 0
 
+    # Each entry in the feed shows its tracked time, so the totals come back
+    # with the journals instead of costing a query per entry.
+    recent = journals.annotate(
+        tracked_seconds_total=Coalesce(Sum("timelapses__tracked_seconds"), 0)
+    )[:12]
+
     return render(request, "atlantis_site/user.html", {
         "profile": profile,
         "user_viewed": user_viewed,
         "viewed_profile": viewed_profile,
         "projects": projects,
-        "journals": journals[:12],
+        "journals": recent,
         "journal_count": journal_count,
         "ship_count": ship_count,
         "tracked_hours": tracked_seconds // 3600,

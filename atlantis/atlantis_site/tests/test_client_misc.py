@@ -1,10 +1,12 @@
 from unittest.mock import patch
 
 from django.core.cache import cache
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from .. import lookout
-from .base import BaseTestCase, grant_perms, make_lookout, make_project, make_timelapse, make_user
+from .base import BaseTestCase, grant_perms, make_journal, make_lookout, make_project, make_timelapse, make_user
 
 
 class IndexAndDashboardTests(BaseTestCase):
@@ -68,6 +70,22 @@ class UserProfileTests(BaseTestCase):
 		self.client.force_login(self.owner)
 		titles = [p.title for p in self._profile(self.owner).context["projects"]]
 		self.assertNotIn("Deleted", titles)
+
+	def test_activity_feed_shows_each_entrys_time_without_a_query_each(self):
+		self.client.force_login(self.visitor)
+		two_recordings = make_journal(self.public_project, time_spent=30)
+		make_timelapse(self.public_project, journal=two_recordings, minutes=45)
+		self._profile(self.owner)  # warm the session and caches
+		with CaptureQueriesContext(connection) as one:
+			body = self._profile(self.owner).content.decode()
+		self.assertIn("1h 15m &middot;", body)
+		for minutes in (10, 125, 0):
+			make_journal(self.public_project, time_spent=minutes)
+		with CaptureQueriesContext(connection) as four:
+			body = self._profile(self.owner).content.decode()
+		for display in ("1h 15m &middot;", "0h 10m &middot;", "2h 5m &middot;", "0h 0m &middot;"):
+			self.assertIn(display, body)
+		self.assertEqual(len(four), len(one))
 
 	def test_logout_button_only_on_own_profile(self):
 		self.client.force_login(self.owner)
