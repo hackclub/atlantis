@@ -879,63 +879,6 @@
         });
     }
 
-    // A thin scrollbar drawn over a sideways-scrolling row instead of under
-    // it, so the row is no taller for having one. It shows while the row is
-    // hovered or scrolling (the CSS), and its thumb can be dragged.
-    function setupOverlayScroll() {
-        document.querySelectorAll('[data-overlay-scroll]').forEach(function (box) {
-            var row = box.firstElementChild;
-            var thumb = document.createElement('span');
-            thumb.className = 'rv-overlay-thumb';
-            thumb.setAttribute('aria-hidden', 'true');
-            box.appendChild(thumb);
-            box.classList.add('has-overlay-scroll');
-
-            function place() {
-                var visible = row.clientWidth, total = row.scrollWidth;
-                thumb.hidden = total <= visible;
-                if (thumb.hidden) return;
-                var width = Math.max(24, visible * visible / total);
-                var left = row.scrollLeft / (total - visible) * (visible - width);
-                thumb.style.width = width + 'px';
-                thumb.style.transform = 'translateX(' + left + 'px)';
-            }
-
-            var idle;
-            row.addEventListener('scroll', function () {
-                place();
-                box.classList.add('is-scrolling');
-                clearTimeout(idle);
-                idle = setTimeout(function () { box.classList.remove('is-scrolling'); }, 800);
-            }, { passive: true });
-
-            thumb.addEventListener('pointerdown', function (event) {
-                event.preventDefault();
-                thumb.setPointerCapture(event.pointerId);
-                var startX = event.clientX, startLeft = row.scrollLeft;
-                var ratio = (row.scrollWidth - row.clientWidth) / (row.clientWidth - thumb.offsetWidth);
-                function move(e) { row.scrollLeft = startLeft + (e.clientX - startX) * ratio; }
-                function up() {
-                    thumb.removeEventListener('pointermove', move);
-                    thumb.removeEventListener('pointerup', up);
-                    thumb.removeEventListener('pointercancel', up);
-                }
-                thumb.addEventListener('pointermove', move);
-                thumb.addEventListener('pointerup', up);
-                thumb.addEventListener('pointercancel', up);
-            });
-
-            if ('ResizeObserver' in window) {
-                var observer = new ResizeObserver(place);
-                observer.observe(row);
-                Array.prototype.forEach.call(row.children, function (child) { observer.observe(child); });
-            } else {
-                window.addEventListener('resize', place);
-            }
-            place();
-        });
-    }
-
     function init() {
         // First, so everything after it reads the restored fields.
         setupDrafts();
@@ -953,7 +896,6 @@
         setupAutoSubmit();
         setupBars();
         setupLeaderboards();
-        setupOverlayScroll();
         document.addEventListener('keydown', onKeyDown);
         var help = document.querySelector('[data-shortcut-help]');
         var dialog = shortcutsDialog();
