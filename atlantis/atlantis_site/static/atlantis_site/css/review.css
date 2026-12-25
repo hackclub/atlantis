@@ -90,16 +90,23 @@
 }
 
 /* The subject keeps to one row and scrolls sideways when the bar is too
-   narrow for it, with the same thin scrollbar as the CAD viewer's timeline. */
+   narrow for it. Its scrollbar is the CAD viewer timeline's thin one, drawn
+   over the row by review.js so it takes no height of its own, and shown only
+   while the row is hovered or scrolling. Without the script the browser's own
+   thin scrollbar stays. */
 .root-page .rv-topbar-left {
     flex-wrap: nowrap;
 }
 
 .root-page .rv-topbar-subject {
+    position: relative;
+    min-width: 0;
+}
+
+.root-page .rv-topbar-subject-row {
     display: flex;
     align-items: center;
     gap: 8px;
-    min-width: 0;
     overflow-x: auto;
     overflow-y: hidden;
     overscroll-behavior-x: contain;
@@ -107,11 +114,37 @@
     scrollbar-color: var(--oc-line-2) transparent;
 }
 
-.root-page .rv-topbar-subject::-webkit-scrollbar { height: 6px; }
-.root-page .rv-topbar-subject::-webkit-scrollbar-thumb { border-radius: 3px; background: var(--oc-line-2); }
-
-.root-page .rv-topbar-subject > * {
+.root-page .rv-topbar-subject-row > * {
     flex-shrink: 0;
+}
+
+.root-page .has-overlay-scroll .rv-topbar-subject-row {
+    scrollbar-width: none;
+}
+
+.root-page .has-overlay-scroll .rv-topbar-subject-row::-webkit-scrollbar {
+    display: none;
+}
+
+.root-page .rv-overlay-thumb {
+    position: absolute;
+    bottom: -3px;
+    left: 0;
+    height: 6px;
+    border-radius: 3px;
+    background: var(--oc-line-2);
+    opacity: 0;
+    transition: opacity 0.2s;
+    touch-action: none;
+}
+
+.root-page .rv-overlay-thumb[hidden] {
+    display: none;
+}
+
+.root-page .has-overlay-scroll:hover .rv-overlay-thumb,
+.root-page .has-overlay-scroll.is-scrolling .rv-overlay-thumb {
+    opacity: 1;
 }
 
 .root-page .rv-sep {
