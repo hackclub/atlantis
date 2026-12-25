@@ -66,53 +66,75 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    flex-wrap: wrap;
     padding: 9px 16px;
     background: var(--oc-surface);
     border-bottom: 1px solid var(--oc-line);
 }
 
-/* Two groups: what you do with the queue on the left, what you open in
-   another tab on the right. The subject sits between them on one line rather
-   than stacked, so the bar stays one row deep at any width that matters. */
-.root-page .rv-topbar-left,
-.root-page .rv-topbar-right {
+/* One row at every width. Two groups: what you do with the queue on the left,
+   what you open in another tab on the right, and the subject between them.
+   The left group's controls never shrink. As the bar narrows the subject
+   shrinks and scrolls sideways first; once it is down to its minimum the
+   right group shrinks and scrolls too. Nothing wraps. Chrome and Safari hide these
+   scrollbars so the bar doesn't grow; Firefox keeps its own, which overlays
+   the row. */
+.root-page .rv-topbar-left {
+    display: contents;
+}
+
+.root-page .rv-topbar > *,
+.root-page .rv-topbar-left > *,
+.root-page .rv-topbar-subject > *,
+.root-page .rv-topbar-right > * {
+    flex-shrink: 0;
+}
+
+/* The subject's shrink factor dwarfs the right group's, so the right group
+   keeps its width until the subject is at its minimum, then takes the rest.
+   (A right-hand factor below 1 would stop it ever shrinking fully.) */
+.root-page .rv-topbar-left > .rv-topbar-subject {
+    flex: 0 1000 auto;
+}
+
+/* Keeps a sliver of the subject in view on narrow screens rather than
+   handing every pixel to the buttons. */
+.root-page .rv-topbar-subject {
+    min-width: min(160px, 15vw);
+}
+
+.root-page .rv-topbar > .rv-topbar-right {
     display: flex;
     align-items: center;
     gap: 8px;
-    flex-wrap: wrap;
-    min-width: 0;
+    flex: 0 1 auto;
+    margin-left: auto;
 }
 
 .root-page .rv-topbar-right {
-    margin-left: auto;
-    justify-content: flex-end;
+    min-width: 0;
 }
 
-/* The subject keeps to one row and scrolls sideways when the bar is too
-   narrow for it. Chrome and Safari hide its scrollbar so the row doesn't grow
-   when it overflows; Firefox keeps its own, which overlays the row. A side
-   with more to scroll to fades out (review.js marks which). */
-.root-page .rv-topbar-left {
-    flex-wrap: nowrap;
+.root-page .rv-topbar-subject,
+.root-page .rv-topbar-right {
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
 }
 
 .root-page .rv-topbar-subject {
     display: flex;
     align-items: center;
     gap: 8px;
-    min-width: 0;
-    overflow-x: auto;
-    overflow-y: hidden;
-    overscroll-behavior-x: contain;
 }
 
-.root-page .rv-topbar-subject::-webkit-scrollbar {
+.root-page .rv-topbar-subject::-webkit-scrollbar,
+.root-page .rv-topbar-right::-webkit-scrollbar {
     display: none;
 }
 
-.root-page .rv-topbar-subject.is-cut-start,
-.root-page .rv-topbar-subject.is-cut-end {
+/* A side with more to scroll to fades out (review.js marks which). */
+.root-page [data-scroll-fade].is-cut-start,
+.root-page [data-scroll-fade].is-cut-end {
     --fade-start: 0px;
     --fade-end: 0px;
     mask-image: linear-gradient(to right,
@@ -120,12 +142,8 @@
         #000 calc(100% - var(--fade-end)), transparent);
 }
 
-.root-page .rv-topbar-subject.is-cut-start { --fade-start: 28px; }
-.root-page .rv-topbar-subject.is-cut-end { --fade-end: 28px; }
-
-.root-page .rv-topbar-subject > * {
-    flex-shrink: 0;
-}
+.root-page [data-scroll-fade].is-cut-start { --fade-start: 28px; }
+.root-page [data-scroll-fade].is-cut-end { --fade-end: 28px; }
 
 .root-page .rv-sep {
     width: 1px;
