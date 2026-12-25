@@ -365,13 +365,11 @@ QUEUES = {
 # a page load costs one cache read instead of five counts — the timelapse
 # desk's is a grouped aggregate over every lapse.
 PENDING_COUNT_TTL = 30
-# Every desk the rail counts, the shop's included, so one forget clears them
-# all: a T1 approval takes one off T1 and puts one on T2.
+# Every desk the rail counts, the shop's included. They share one cache entry,
+# so a page load reads them in one query and a recount writes them in one, and
+# one forget clears them all: a T1 approval takes one off T1 and puts one on T2.
 PENDING_COUNT_KEYS = (*QUEUES, "fulfillment")
-
-
-def pending_count_cache_key(key):
-    return f"nav-badge:{key}"
+PENDING_COUNTS_CACHE_KEY = "nav-badges"
 
 
 def pending_hours_cache_key(key):
@@ -387,7 +385,7 @@ def forget_pending_counts():
     each count go with them, so the two can't describe different queues.
     """
     cache.delete_many(
-        [pending_count_cache_key(key) for key in PENDING_COUNT_KEYS]
+        [PENDING_COUNTS_CACHE_KEY]
         + [pending_hours_cache_key(key) for key in QUEUES]
     )
 

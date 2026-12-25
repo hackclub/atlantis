@@ -4,16 +4,18 @@ A reviewer arriving at /root asks one question first — which queue needs me? �
 and answering it used to mean opening all five pages. The badges put the answer
 in the sidebar, so the rail is the triage.
 
-Counted per link rather than all at once on purpose: the navbar only renders
-the desks a reviewer has permission for, so a T1-only reviewer never pays for
-the T3 count.
-
 The rail is on every admin page, so the counts are cached for half a minute
 (PENDING_COUNT_TTL). A count doesn't depend on who is asking — permissions only
-decide which badges are drawn — so there is one key per desk, shared by every
-reviewer. A decision clears them on its way to the next item (go_to_next), so
-the reviewer who made it never sees their own work still counted; somebody
-else's decision can take up to the TTL to show.
+decide which badges are drawn — so every desk's count sits in one cache entry
+shared by every reviewer. When it has run out, the next page load counts every
+desk and writes them back together: the database cache spends three queries on
+each write, so a key per desk made a cold rail cost fifteen. That means a
+reviewer who holds one desk can pay for every desk's count, at most once per
+TTL for everyone.
+
+A decision clears the counts on its way to the next item (go_to_next), so the
+reviewer who made it never sees their own work still counted; somebody else's
+decision can take up to the TTL to show.
 """
 
 from django import template
@@ -24,7 +26,7 @@ from django.utils.safestring import mark_safe
 
 from ..models import Order
 from ..views.admin.queue import (
-    PENDING_COUNT_KEYS, PENDING_COUNT_TTL, QUEUES, pending_count_cache_key,
+    PENDING_COUNT_KEYS, PENDING_COUNT_TTL, PENDING_COUNTS_CACHE_KEY, QUEUES,
 )
 
 register = template.Library()
@@ -48,26 +50,18 @@ def pending_count(key):
 def cached_pending_count(key, request=None):
     """pending_count, as of at most PENDING_COUNT_TTL seconds ago.
 
-    Given the request, the first call reads every desk's cached count in one
-    cache round trip and keeps them on the request, so the rail's badges cost
-    one read between them rather than one each. A desk that wasn't cached is
-    still counted only when something asks for it.
+    Every desk's count is read with one cache query and, given the request,
+    kept on it, so the rail's badges and the admin home's desks cost that one
+    query between them.
     """
-    if request is None:
-        counts = {}
-    else:
-        counts = getattr(request, "_pending_counts", None)
-        if counts is None:
-            keys = {pending_count_cache_key(desk): desk for desk in PENDING_COUNT_KEYS}
-            counts = {keys[k]: v for k, v in cache.get_many(list(keys)).items()}
+    counts = getattr(request, "_pending_counts", None)
+    if counts is None:
+        counts = cache.get(PENDING_COUNTS_CACHE_KEY)
+        if counts is None or set(counts) != set(PENDING_COUNT_KEYS):
+            counts = {desk: pending_count(desk) for desk in PENDING_COUNT_KEYS}
+            cache.set(PENDING_COUNTS_CACHE_KEY, counts, PENDING_COUNT_TTL)
+        if request is not None:
             request._pending_counts = counts
-    if key not in counts:
-        cache_key = pending_count_cache_key(key)
-        count = cache.get(cache_key) if request is None else None
-        if count is None:
-            count = pending_count(key)
-            cache.set(cache_key, count, PENDING_COUNT_TTL)
-        counts[key] = count
     return counts[key]
 
 

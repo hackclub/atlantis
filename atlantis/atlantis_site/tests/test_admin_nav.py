@@ -8,6 +8,8 @@ those pages: same queue, same exclusions, and nothing shown for an empty desk.
 from unittest.mock import patch
 
 from django.core.cache import cache
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from ..models import Item, Order, Ship
@@ -124,20 +126,27 @@ class NavBadgeCacheTests(BaseTestCase):
 			self.rail()
 		count.assert_not_called()
 
+	def cache_queries(self, url):
+		"""The queries a page load spends on the cache table."""
+		with CaptureQueriesContext(connection) as queries:
+			self.assertEqual(self.client.get(url).status_code, 200)
+		return [q["sql"] for q in queries.captured_queries if "atlantis_cache" in q["sql"]]
+
+	def test_a_cold_rail_writes_its_counts_once(self):
+		"""Every desk's count goes back in one write, not a write per badge."""
+		for url in (reverse("ysws_review_dash"), reverse("admin_dash")):
+			with self.subTest(url=url):
+				forget_pending_counts()
+				writes = [sql for sql in self.cache_queries(url) if sql.startswith("INSERT") and "nav-badge" in sql]
+				self.assertEqual(len(writes), 1)
+
 	def test_a_warm_rail_reads_the_cache_once(self):
-		"""Five badges, one cache read between them, not one apiece."""
-		desk = reverse("ysws_review_dash")
-		self.client.get(desk)
-		with patch.object(nav_badges.cache, "get_many", wraps=nav_badges.cache.get_many) as get_many, \
-				patch.object(nav_badges.cache, "get", wraps=nav_badges.cache.get) as get:
-			self.assertContains(self.client.get(desk), "T2 review")
-		def badge_reads(mock, keys_of):
-			return [
-				call for call in mock.call_args_list
-				if any(str(key).startswith("nav-badge:") for key in keys_of(call))
-			]
-		self.assertEqual(len(badge_reads(get_many, lambda call: call.args[0])), 1)
-		self.assertEqual(badge_reads(get, lambda call: call.args[:1]), [])
+		"""Five badges, and the admin home's desks, one cache read between them."""
+		for url in (reverse("ysws_review_dash"), reverse("admin_dash")):
+			with self.subTest(url=url):
+				self.client.get(url)
+				reads = [sql for sql in self.cache_queries(url) if sql.startswith("SELECT") and "nav-badge" in sql]
+				self.assertEqual(len(reads), 1)
 
 	def test_moving_on_from_a_decision_recounts(self):
 		ship = make_ship(self.project)

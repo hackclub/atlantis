@@ -62,14 +62,16 @@ def review_sprint(now):
     }
 
 
-def desks_for(user):
-    """What is waiting on each desk `user` can open, for the admin home.
+def desks_for(request):
+    """What is waiting on each desk the request's user can open, for the
+    admin home.
 
     The counts are the rail's own cached ones, so the home page and the badges
     beside it can't disagree and a warm page load counts nothing. The hours
     are the desk's own "hours pending" figure, cached and cleared alongside
     them (queue.cached_pending_hours); an empty desk isn't asked for any.
     """
+    user = request.user
     # Imported here: nav_badges imports this package (for QUEUES), so a
     # module-level import is circular whenever nav_badges loads first.
     from ...templatetags.nav_badges import cached_pending_count
@@ -79,7 +81,7 @@ def desks_for(user):
         if not can_open_queue(user, key):
             continue
         queue = QUEUES[key]
-        count = cached_pending_count(key)
+        count = cached_pending_count(key, request)
         desks.append({
             "short": queue.short,
             "label": queue.label,
@@ -104,7 +106,7 @@ def desks_for(user):
             "short": "Shop",
             "label": "Fulfillment",
             "accent": "good",
-            "count": cached_pending_count("fulfillment"),
+            "count": cached_pending_count("fulfillment", request),
             "noun": "order",
             # Orders aren't hours of anybody's work.
             "hours": None,
@@ -123,7 +125,7 @@ def admin_dash(request):
     ])
     return render(request, "root/home.html", {
         "review_sprint": review_sprint(timezone.now()) if show_sprint else None,
-        "desks": desks_for(user),
+        "desks": desks_for(request),
         # Only for whoever can make the reviews it counts.
         "daily": daily_streak(user) if can_keep_streak(user) else None,
     })
