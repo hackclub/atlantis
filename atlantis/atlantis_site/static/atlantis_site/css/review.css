@@ -90,7 +90,9 @@
 }
 
 /* The subject keeps to one row and scrolls sideways when the bar is too
-   narrow for it. */
+   narrow for it. Chrome and Safari hide its scrollbar so the row doesn't grow
+   when it overflows; Firefox keeps its own, which overlays the row. A side
+   with more to scroll to fades out (review.js marks which). */
 .root-page .rv-topbar-left {
     flex-wrap: nowrap;
 }
@@ -104,6 +106,22 @@
     overflow-y: hidden;
     overscroll-behavior-x: contain;
 }
+
+.root-page .rv-topbar-subject::-webkit-scrollbar {
+    display: none;
+}
+
+.root-page .rv-topbar-subject.is-cut-start,
+.root-page .rv-topbar-subject.is-cut-end {
+    --fade-start: 0px;
+    --fade-end: 0px;
+    mask-image: linear-gradient(to right,
+        transparent, #000 var(--fade-start),
+        #000 calc(100% - var(--fade-end)), transparent);
+}
+
+.root-page .rv-topbar-subject.is-cut-start { --fade-start: 28px; }
+.root-page .rv-topbar-subject.is-cut-end { --fade-end: 28px; }
 
 .root-page .rv-topbar-subject > * {
     flex-shrink: 0;

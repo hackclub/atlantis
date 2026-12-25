@@ -879,6 +879,27 @@
         });
     }
 
+    // A sideways-scrolling row fades out on each side that has more to
+    // scroll to (the CSS draws the fade from these two classes).
+    function setupScrollFades() {
+        document.querySelectorAll('[data-scroll-fade]').forEach(function (row) {
+            function mark() {
+                var left = row.scrollLeft, room = row.scrollWidth - row.clientWidth;
+                row.classList.toggle('is-cut-start', left > 1);
+                row.classList.toggle('is-cut-end', left < room - 1);
+            }
+            row.addEventListener('scroll', mark, { passive: true });
+            if ('ResizeObserver' in window) {
+                var observer = new ResizeObserver(mark);
+                observer.observe(row);
+                Array.prototype.forEach.call(row.children, function (child) { observer.observe(child); });
+            } else {
+                window.addEventListener('resize', mark);
+            }
+            mark();
+        });
+    }
+
     function init() {
         // First, so everything after it reads the restored fields.
         setupDrafts();
@@ -896,6 +917,7 @@
         setupAutoSubmit();
         setupBars();
         setupLeaderboards();
+        setupScrollFades();
         document.addEventListener('keydown', onKeyDown);
         var help = document.querySelector('[data-shortcut-help]');
         var dialog = shortcutsDialog();
