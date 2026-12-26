@@ -243,6 +243,22 @@ class HomeHoursTests(BaseTestCase):
 		self.assertEqual(len(writes), 1)
 		self.assertEqual(self.desk(response, "T2")["hours"], 1.0)
 
+	def test_a_cold_home_counts_every_ship_desk_in_one_pass(self):
+		"""The ship desks' hours come from one payable-minutes pass over all
+		their ships, not one per desk, and still land on the right desk."""
+		other = make_project(make_user("second"), shippable=True)
+		make_ship(self.project, status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(60,))
+		# A reship on the same project still covers the unpaid ship before it.
+		make_ship(self.project, journal_minutes=(30,))
+		make_ship(other, status=Ship.ShipStatus.T3_QUEUE, journal_minutes=(45,))
+		with CaptureQueriesContext(connection) as queries:
+			response = self.home()
+		removals = [q for q in queries.captured_queries if "atlantis_site_timelapseremoval" in q["sql"]]
+		self.assertEqual(len(removals), 1)
+		self.assertEqual(self.desk(response, "T1")["hours"], 1.5)
+		self.assertEqual(self.desk(response, "T2")["hours"], 1.0)
+		self.assertEqual(self.desk(response, "T3")["hours"], 0.8)
+
 	def test_hours_run_out_on_their_own_clock(self):
 		"""Another desk's hours rewriting the shared entry doesn't keep a
 		desk's older figure alive past the TTL."""
