@@ -13,6 +13,8 @@ from django.contrib.auth.models import Group, Permission
 from django.test import override_settings
 from django.core.cache import cache
 from django.core.management import call_command
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
@@ -681,6 +683,29 @@ class MetricsHoursTests(BaseTestCase):
 		self.assertEqual(rows[0]["label"], weeks.week_label(1))
 		self.assertNotIn("sub", rows[0])
 		self.assertEqual(rows[1]["sub"], "so far")
+
+	@override_settings(CHALLENGE_START_DATE="2026-09-21", CHALLENGE_WEEKS=8)
+	def test_ships_per_program_week_is_one_query_however_many_weeks_have_opened(self):
+		project = make_project(make_user("builder", slack_id="U1"))
+		for index in range(1, weeks.week_count() + 1):
+			self._ship_at(project, weeks.week_bounds(index)[0])
+
+		def ship_count_queries(now):
+			with CaptureQueriesContext(connection) as queries:
+				rows = build_metrics(now)["ships"]["per_week"]
+			counted = [
+				q["sql"] for q in queries.captured_queries
+				if 'FROM "atlantis_site_ship"' in q["sql"] and "COUNT(" in q["sql"]
+				and '"created_at" <' in q["sql"]
+			]
+			return rows, len(counted)
+
+		early_rows, early = ship_count_queries(weeks.week_bounds(2)[0] + timedelta(days=1))
+		late_rows, late = ship_count_queries(weeks.week_bounds(8)[0] + timedelta(days=1))
+
+		self.assertEqual([row["value"] for row in early_rows], [1, 1])
+		self.assertEqual([row["value"] for row in late_rows], [1] * 8)
+		self.assertEqual(early, late)
 
 
 @patch.dict(os.environ, DEFAULT_PFP_ENV)
