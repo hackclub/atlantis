@@ -1,3 +1,4 @@
+from authlib.integrations.base_client.errors import OAuthError
 from django.shortcuts import redirect
 from django.contrib.auth import login, logout, get_user_model
 from django.utils.http import url_has_allowed_host_and_scheme
@@ -47,8 +48,15 @@ def login_view(request):
     return response
 
 def auth_callback(request):
-    token = oauth.hackclub.authorize_access_token(request)
-    
+    try:
+        token = oauth.hackclub.authorize_access_token(request)
+    except OAuthError:
+        # No sign-in to finish: the callback was reloaded or reopened after
+        # its state was used up, reached without one (a HEAD, an OPTIONS, a
+        # bookmark), or HCA sent back an error such as access_denied. Each
+        # was a 500; send them where a fresh sign-in starts instead.
+        return redirect("dashboard" if request.user.is_authenticated else "/")
+
     userinfo = token.get("userinfo")
     
     if not userinfo:
