@@ -389,26 +389,44 @@ def forget_pending_counts():
     )
 
 
-def pending_hours(queue_key):
-    """Hours of work sitting on one desk right now, to a tenth.
+def pending_hours(*queue_keys):
+    """{desk: hours of work sitting on it right now, to a tenth}.
 
     A ship desk counts what each ship's payout would cover
     (payable_minutes_by_ship): a reship after a rejection carries only the
     entries written since, and would otherwise hide every hour the rejected
-    ship held. The timelapse desk counts the time recorded on the lapses
-    waiting there — nothing has been cut from them yet, since cutting is
-    what that desk does.
+    ship held. The ship desks asked for are counted together, in one
+    payable_minutes_by_ship pass over all their ships, since a ship's status
+    says which desk it is waiting on. The timelapse desk counts the time
+    recorded on the lapses waiting there — nothing has been cut from them
+    yet, since cutting is what that desk does.
     """
-    if queue_key == "lookout":
+    hours = {}
+    if "lookout" in queue_keys:
         seconds = (
             Timelapse.objects
             .filter(journal__project__deleted=False)
             .exclude(Exists(TimelapseReview.objects.filter(journal=OuterRef("journal"))))
             .aggregate(total=Sum("tracked_seconds"))["total"]
         ) or 0
-        return round(seconds / 3600, 1)
-    minutes = sum(payable_minutes_by_ship(QUEUES[queue_key].pending()).values())
-    return round(minutes / 60, 1)
+        hours["lookout"] = round(seconds / 3600, 1)
+    ship_keys = [key for key in queue_keys if key in SHIP_STATUS_FOR]
+    if ship_keys:
+        waiting = Q()
+        for key in ship_keys:
+            waiting |= Q(pk__in=QUEUES[key].pending().order_by().values("pk"))
+        desk_of = {status: key for key, status in SHIP_STATUS_FOR.items()}
+        ship_desk = {
+            ship_id: desk_of[status]
+            for ship_id, status in Ship.objects.filter(waiting).values_list("id", "status")
+        }
+        minutes = dict.fromkeys(ship_keys, 0)
+        for ship_id, ship_minutes in payable_minutes_by_ship(
+            Ship.objects.filter(pk__in=ship_desk)
+        ).items():
+            minutes[ship_desk[ship_id]] += ship_minutes
+        hours.update((key, round(total / 60, 1)) for key, total in minutes.items())
+    return hours
 
 
 def cached_pending_hours(*queue_keys):
@@ -431,8 +449,8 @@ def cached_pending_hours(*queue_keys):
     }
     missing = [key for key in queue_keys if key not in fresh]
     if missing:
-        for key in missing:
-            fresh[key] = (pending_hours(key), now)
+        for key, hours in pending_hours(*missing).items():
+            fresh[key] = (hours, now)
         cache.set(PENDING_HOURS_CACHE_KEY, fresh, PENDING_COUNT_TTL)
     return {key: fresh[key][0] for key in queue_keys}
 
