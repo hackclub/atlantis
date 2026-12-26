@@ -926,12 +926,25 @@ def build_metrics(now):
     pending_journals = Journal.objects.filter(timelapse_review__isnull=True)
     reviewed_window = Journal.objects.filter(timelapse_review__reviewed_at__gte=last_30)
 
-    minutes_today = tracked_minutes_for_journals(journals_today)
-    minutes_window = tracked_minutes_for_journals(journals_window)
-    minutes_last_7 = tracked_minutes_for_journals(journals_last_7)
-    minutes_this_week = tracked_minutes_for_journals(journals_this_week)
-    minutes_challenge = tracked_minutes_for_journals(journals_challenge)
-    total_time_minutes = tracked_minutes_for_journals(Journal.objects.all())
+    # The time windows above, and all time, summed in one query rather than
+    # one per window. Each total is floored to minutes on its own, as
+    # tracked_minutes_for_journals would.
+    window_seconds = Timelapse.objects.filter(journal__isnull=False).aggregate(
+        today=Sum("tracked_seconds", filter=Q(journal__created_at__gte=today_start)),
+        window=Sum("tracked_seconds", filter=Q(journal__created_at__gte=last_30)),
+        last_7=Sum("tracked_seconds", filter=Q(journal__created_at__gte=last_7)),
+        this_week=Sum("tracked_seconds", filter=Q(journal__created_at__gte=week_start)),
+        challenge=Sum("tracked_seconds", filter=Q(
+            journal__created_at__gte=weeks.starts_at(), journal__created_at__lt=weeks.ends_at()
+        )),
+        all_time=Sum("tracked_seconds"),
+    )
+    minutes_today = (window_seconds["today"] or 0) // 60
+    minutes_window = (window_seconds["window"] or 0) // 60
+    minutes_last_7 = (window_seconds["last_7"] or 0) // 60
+    minutes_this_week = (window_seconds["this_week"] or 0) // 60
+    minutes_challenge = (window_seconds["challenge"] or 0) // 60
+    total_time_minutes = (window_seconds["all_time"] or 0) // 60
     pending_minutes = tracked_minutes_for_journals(pending_journals)
     approved_minutes_window = approved_minutes_for_journals(reviewed_window)
 

@@ -272,6 +272,27 @@ class MetricsHoursTests(BaseTestCase):
 		# Two of the reviewed lapse's hours survived the half-hour cut.
 		self.assertEqual(hours["approved_window"], 1.5)
 
+	def test_hours_windows_each_count_their_own_lapses_in_one_query(self):
+		project = make_project(make_user("builder", slack_id="U1"))
+		now = timezone.now()
+		for minutes, age in ((60, timedelta()), (120, timedelta(days=3)), (240, timedelta(days=10)), (480, timedelta(days=40))):
+			journal = make_journal(project, time_spent=minutes)
+			Journal.objects.filter(pk=journal.pk).update(created_at=now - age)
+
+		with CaptureQueriesContext(connection) as queries:
+			hours = build_metrics(now)["hours"]
+
+		self.assertEqual(hours["today"], 1.0)
+		self.assertEqual(hours["last_7"], 3.0)
+		self.assertEqual(hours["window"], 7.0)
+		self.assertEqual(hours["all_time"], 15.0)
+		windowed_sums = [
+			q["sql"] for q in queries.captured_queries
+			if 'SUM("atlantis_site_timelapse"."tracked_seconds")' in q["sql"]
+			and '"created_at" >=' in q["sql"] and "GROUP BY" not in q["sql"]
+		]
+		self.assertEqual(len(windowed_sums), 1)
+
 	def test_averages_are_per_day_per_builder_and_per_lapse(self):
 		for name in ("one", "two"):
 			project = make_project(make_user(f"builder-{name}", slack_id=f"U{name}"))
