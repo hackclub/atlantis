@@ -512,8 +512,8 @@
         </form>
         {% endif %}
         <div class="chart-grid">
-            {% include "root/_metric_chart.html" with title="T1 approvals then approved at T2" rows=reviews.next_tier_approval.t1 fill_class="good" empty="No T1 approvals in this range" %}
-            {% include "root/_metric_chart.html" with title="T2 approvals then approved at T3" rows=reviews.next_tier_approval.t2 fill_class="good" empty="No T2 approvals in this range" %}
+            {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t1" title="T1 approvals then approved at T2" rows=reviews.next_tier_approval.t1 empty="No T1 approvals in this range" %}
+            {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t2" title="T2 approvals then approved at T3" rows=reviews.next_tier_approval.t2 empty="No T2 approvals in this range" %}
         </div>
     </section>
 
@@ -704,6 +704,49 @@
                     i, filter.value === 'all' || (filter.value === 'ballers') === d.baller,
                 ));
                 chart.update();
+            });
+        });
+
+        // The approval-rate charts: one horizontal bar per reviewer, its
+        // counts printed under the name so a small sample shows at a glance.
+        const good = css.getPropertyValue('--mviz-good').trim();
+        document.querySelectorAll('.rate-chart').forEach((box) => {
+            const source = box.querySelector('script[type="application/json"]');
+            const canvas = box.querySelector('canvas');
+            if (!source || !canvas) return;
+            const rows = JSON.parse(source.textContent);
+            new Chart(canvas, {
+                type: 'bar',
+                data: {
+                    labels: rows.map((r) => [r.label, (r.rate === null ? '—' : r.rate + '%') + ' · ' + r.sub]),
+                    datasets: [{
+                        label: 'Approved at the next desk',
+                        data: rows.map((r) => r.rate),
+                        backgroundColor: good,
+                        borderRadius: 4,
+                        maxBarThickness: 22,
+                    }],
+                },
+                options: {
+                    indexAxis: 'y',
+                    maintainAspectRatio: false,
+                    scales: {
+                        x: { min: 0, max: 100, grid: { color: grid }, ticks: { callback: (v) => v + '%' } },
+                        y: { grid: { display: false } },
+                    },
+                    plugins: {
+                        legend: { display: false },
+                        tooltip: {
+                            callbacks: {
+                                title: (items) => rows[items[0].dataIndex].label,
+                                label: (item) => {
+                                    const r = rows[item.dataIndex];
+                                    return (r.rate === null ? 'Nothing decided yet' : r.rate + '% approved') + ' (' + r.sub + ')';
+                                },
+                            },
+                        },
+                    },
+                },
             });
         });
     })();

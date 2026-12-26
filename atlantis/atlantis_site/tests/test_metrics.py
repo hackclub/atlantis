@@ -1241,24 +1241,24 @@ class ReviewTrendTests(BaseTestCase):
 		charts = build_metrics(day(8, 12))["reviews"]["next_tier_approval"]
 
 		summary = {
-			desk: [(row["label"], row["value"], row["sub"]) for row in rows]
+			desk: [(row["label"], row["rate"], row["sub"]) for row in rows]
 			for desk, rows in charts.items()
 		}
 		self.assertEqual(summary, {
 			"t1": [
-				("ta", "50.0%", "2 of 4 · 1 waiting"),
-				("tb", "100.0%", "1 of 1"),
-				("tc", "—", "0 of 0 · 1 waiting"),
+				("ta", 50.0, "2 of 4 · 1 waiting"),
+				("tb", 100.0, "1 of 1"),
+				("tc", None, "0 of 0 · 1 waiting"),
 			],
 			"t2": [
-				("sb", "100.0%", "1 of 1"),
-				("sa", "0.0%", "0 of 1 · 2 waiting"),
+				("sb", 100.0, "1 of 1"),
+				("sa", 0.0, "0 of 1 · 2 waiting"),
 			],
 		})
 
 		viewer = grant_perms(make_user("watcher", slack_id="U0WATCH"), "metrics")
 		self.client.force_login(viewer)
-		self.assertContains(self.client.get(reverse("metrics")), "2 of 4 · 1 waiting")
+		self.assertContains(self.client.get(reverse("metrics")), '"label": "ta", "sub": "2 of 4 \\u00b7 1 waiting", "rate": 50.0')
 
 		# From Nov 3 (Eastern): earlier approvals drop out, but the decisions
 		# that judge the later ones still count whenever they came.
