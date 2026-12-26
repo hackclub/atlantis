@@ -717,6 +717,24 @@
             const rows = JSON.parse(source.textContent);
             const ink = css.getPropertyValue('--mviz-ink-2').trim();
             const text = (r) => (r.rate === null ? '' : r.rate + '% · ') + r.sub;
+            // The stats column right of the plot: rate, "x of y", waiting,
+            // each part right-aligned in its own slot so they line up.
+            const font = '10px ' + Chart.defaults.font.family;
+            const parts = rows.map((r) => [
+                r.rate === null ? '' : r.rate + '%',
+                String(r.approved), 'of', String(r.decided),
+                r.waiting ? r.waiting + ' waiting' : '',
+            ]);
+            const gap = 10;
+            let slots = [];
+            const measure = (ctx) => {
+                ctx.save();
+                ctx.font = font;
+                slots = [0, 1, 2, 3, 4].map((k) => Math.max(...parts.map((p) => ctx.measureText(p[k]).width)));
+                ctx.restore();
+                // rate | approved of decided | waiting
+                return gap + slots[0] + gap + slots[1] + 4 + slots[2] + 4 + slots[3] + (slots[4] ? gap + slots[4] : 0);
+            };
             new Chart(canvas, {
                 type: 'bar',
                 data: {
@@ -749,21 +767,30 @@
                         },
                     },
                 },
-                // The rate and counts in small text after each bar, or inside
-                // its end when the bar leaves no room after it.
                 plugins: [{
+                    beforeLayout(chart) {
+                        chart.options.layout.padding.right = measure(chart.ctx) + 4;
+                    },
                     afterDatasetsDraw(chart) {
                         const { ctx, chartArea } = chart;
                         ctx.save();
-                        ctx.font = '10px ' + Chart.defaults.font.family;
+                        ctx.font = font;
                         ctx.textBaseline = 'middle';
+                        ctx.fillStyle = ink;
+                        const rateEnd = chartArea.right + gap + slots[0];
+                        const approvedEnd = rateEnd + gap + slots[1];
+                        const ofStart = approvedEnd + 4;
+                        const decidedEnd = ofStart + slots[2] + 4 + slots[3];
+                        const waitingEnd = decidedEnd + gap + slots[4];
                         chart.getDatasetMeta(0).data.forEach((bar, i) => {
-                            const label = text(rows[i]);
-                            const end = rows[i].rate === null ? chartArea.left : bar.x;
-                            const inside = end + 6 + ctx.measureText(label).width > chartArea.right;
-                            ctx.fillStyle = inside ? '#0b0b0b' : ink;
-                            ctx.textAlign = inside ? 'right' : 'left';
-                            ctx.fillText(label, inside ? end - 6 : end + 6, bar.y);
+                            const [rate, approved, of, decided, waiting] = parts[i];
+                            ctx.textAlign = 'right';
+                            ctx.fillText(rate, rateEnd, bar.y);
+                            ctx.fillText(approved, approvedEnd, bar.y);
+                            ctx.fillText(decided, decidedEnd, bar.y);
+                            if (waiting) ctx.fillText(waiting, waitingEnd, bar.y);
+                            ctx.textAlign = 'left';
+                            ctx.fillText(of, ofStart, bar.y);
                         });
                         ctx.restore();
                     },
