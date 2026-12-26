@@ -139,6 +139,19 @@ class MetricsActivityTests(BaseTestCase):
 		self.assertEqual(self._role_count(context, "t3_review"), 0)
 		self.assertEqual(self._role_count(context, "organizer"), 1)
 
+	def test_permission_grants_are_read_once_per_page(self):
+		grant_perms(make_user("reviewer"), "t1_review", "baller")
+
+		with CaptureQueriesContext(connection) as queries:
+			build_metrics(timezone.now())
+
+		grant_reads = [
+			q["sql"] for q in queries.captured_queries
+			if '"groups__permissions__codename"' in q["sql"] or '"user_permissions__codename"' in q["sql"]
+		]
+		# One query for grants through a group, one for direct grants.
+		self.assertEqual(len(grant_reads), 2)
+
 	def test_role_cards_link_organizers_to_the_users_page(self):
 		response = self.client.get(reverse("metrics"))
 		self.assertContains(response, f'href="{reverse("users")}?role=baller"')

@@ -195,27 +195,28 @@ def _permission_holders():
     )
 
 
-def _role_counts():
+def _role_counts(holders):
     """How many people hold each of the custom permissions, in the order the
-    model lists them."""
-    counts = Counter(codename for _, codename in _permission_holders())
+    model lists them. `holders` is what _permission_holders returned."""
+    counts = Counter(codename for _, codename in holders)
     return [
         {"codename": codename, "name": codename.replace("_", " "), "description": description, "count": counts[codename]}
         for codename, description in Permissions._meta.permissions
     ]
 
 
-def _behind_on_quota(now):
+def _behind_on_quota(now, holders):
     """The reviewers who haven't done their weekly minimum yet, as chart rows.
 
     Each reviewer owes the minimum for the highest desk they've unlocked and
     only that one: T2 beats T1 beats timelapse. Ballers owe nothing, and nor do
     organizers, who hold every permission without sitting on any desk. The week
-    is the same one the "this week" reviewer boards count over.
+    is the same one the "this week" reviewer boards count over. `holders` is
+    what _permission_holders returned.
     """
     week_start, _ = weeks.current_week_bounds(now)
     codenames_by_user = {}
-    for user_id, codename in _permission_holders():
+    for user_id, codename in holders:
         codenames_by_user.setdefault(user_id, set()).add(codename)
 
     desk_for = {}
@@ -663,7 +664,7 @@ def _queue_history(now, today):
 REVIEW_DESKS = [("t1", T1, T1_DECIDE_PERMS), ("t2", T2, T2_DECIDE_PERMS)]
 
 
-def _desk_reviews(now, today):
+def _desk_reviews(now, today, holders):
     """T1 and T2 reviews written each day, one stacked chart per desk with a
     band per reviewer who may review at that desk and has written one there.
 
@@ -671,10 +672,11 @@ def _desk_reviews(now, today):
     show everyone, ballers only, or everyone else. Each reviewer keeps one
     colour across both charts, and the busiest overall sits at the bottom of
     each. Who may review, and who is a baller, is read as it stands now: the
-    roles have no history of their own.
+    roles have no history of their own. `holders` is what _permission_holders
+    returned.
     """
     codenames_by_user = defaultdict(set)
-    for user_id, codename in _permission_holders():
+    for user_id, codename in holders:
         codenames_by_user[user_id].add(codename)
     ballers = {uid for uid, codenames in codenames_by_user.items() if "baller" in codenames}
 
@@ -1390,7 +1392,10 @@ def build_metrics(now):
 
     # What share of each desk's reviews over the last TREND_DAYS were written
     # by whoever holds the baller role now (the role has no history of its own).
-    ballers = {uid for uid, codename in _permission_holders() if codename == "baller"}
+    # Read once for the whole page: the baller share, the quota chart, the
+    # desk charts and the role counts all work from the same grants.
+    holders = _permission_holders()
+    ballers = {uid for uid, codename in holders if codename == "baller"}
     # The headline covers TREND_DAYS; the "_week" figure covers the last 7.
     baller_share = {"days": TREND_DAYS}
     for key, model in (("t1", T1), ("t2", T2)):
@@ -1424,8 +1429,8 @@ def build_metrics(now):
         "top_t1": reviewer_leaderboard("t1_reviews"),
         "top_t2": reviewer_leaderboard("t2_reviews"),
         "top_t3": reviewer_leaderboard("t3_reviews"),
-        "behind_on_quota": _behind_on_quota(now),
-        "desk_reviews": _desk_reviews(now, today),
+        "behind_on_quota": _behind_on_quota(now, holders),
+        "desk_reviews": _desk_reviews(now, today, holders),
         "next_tier_approval": _next_tier_approval(now),
         "avg_reviews_to_pass_t3": avg_reviews_to_pass_t3,
         "avg_reviews_to_pass_t3_projects": avg_reviews_to_pass_t3_projects,
@@ -1515,7 +1520,7 @@ def build_metrics(now):
         "layers_owed": layers_owed,
         "users_on_loan": on_loan["n"],
         "top_holders": top_holders,
-        "roles": _role_counts(),
+        "roles": _role_counts(holders),
     }
 
     total_audit = AuditLog.objects.count()
