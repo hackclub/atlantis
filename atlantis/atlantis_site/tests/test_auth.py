@@ -76,6 +76,27 @@ class LogoutViewTests(TestCase):
 		self.assertEqual(self.client.get(reverse("dashboard")).status_code, 302)
 
 
+class CallbackWithoutSignInTests(TestCase):
+	"""The real authlib client, unmocked: a callback with no pending sign-in in
+	the session raised MismatchingStateError, and an error from HCA raised
+	OAuthError, each a 500 (Sentry ATLANTIS-BACKEND-8 and -A)."""
+
+	def test_stale_state_goes_to_the_front_page(self):
+		for method in ("get", "head", "options"):
+			response = getattr(self.client, method)(
+				reverse("auth_callback") + "?code=used&state=stale")
+			self.assertRedirects(response, "/", fetch_redirect_response=False)
+
+	def test_reopened_callback_sends_a_signed_in_user_to_the_dashboard(self):
+		self.client.force_login(make_user())
+		response = self.client.get(reverse("auth_callback"), {"code": "used", "state": "stale"})
+		self.assertRedirects(response, reverse("dashboard"), fetch_redirect_response=False)
+
+	def test_denied_sign_in_goes_to_the_front_page(self):
+		response = self.client.get(reverse("auth_callback"), {"error": "access_denied"})
+		self.assertRedirects(response, "/", fetch_redirect_response=False)
+
+
 # Plain static storage, as BaseTestCase uses: the dashboard this logs into
 # resolves {% static %} URLs, and the manifest storage would make that depend on
 # whatever collectstatic last left in STATIC_ROOT on this machine.
