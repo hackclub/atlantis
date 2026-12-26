@@ -999,16 +999,25 @@ def build_metrics(now):
         created_at__gte=weeks.starts_at(), created_at__lt=weeks.ends_at()
     )
     # One bar per program week, by when the ship was made. Weeks that haven't
-    # opened yet are left off rather than drawn as zeros.
+    # opened yet are left off rather than drawn as zeros. Every week is
+    # counted in one query, each over its own bounds, since an extended week
+    # can run into the next.
     live_week = weeks.current_week(now)
+    opened_weeks = [
+        (index, opens, closes)
+        for index in range(1, weeks.week_count() + 1)
+        for opens, closes in [weeks.week_bounds(index)]
+        if opens <= now
+    ]
+    week_ship_counts = Ship.objects.aggregate(**{
+        f"week_{index}": Count("id", filter=Q(created_at__gte=opens, created_at__lt=closes))
+        for index, opens, closes in opened_weeks
+    }) if opened_weeks else {}
     ships_per_week = []
-    for index in range(1, weeks.week_count() + 1):
-        opens, closes = weeks.week_bounds(index)
-        if opens > now:
-            break
+    for index, _opens, _closes in opened_weeks:
         row = {
             "label": weeks.week_label(index),
-            "value": Ship.objects.filter(created_at__gte=opens, created_at__lt=closes).count(),
+            "value": week_ship_counts[f"week_{index}"],
         }
         if index == live_week:
             row["sub"] = "so far"
