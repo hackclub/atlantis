@@ -730,7 +730,7 @@ def _desk_reviews(now, today, holders):
 
 def _next_tier_approval(now, since=None):
     """How often each reviewer's approvals are approved by the desk above:
-    T1 approvals at T2, and T2 approvals at T3, one bar-chart row per reviewer.
+    T1 approvals at T2, and T2 approvals at T3, one bar per reviewer.
     `since` counts only approvals given from then on; the decisions that judge
     them are read whenever they came.
 
@@ -785,20 +785,19 @@ def _next_tier_approval(now, since=None):
         rows = []
         for uid, counts in tallies[tier].items():
             approved, decided = counts["approved"], counts["approved"] + counts["not_approved"]
-            rate = _pct(approved, decided)
             sub = f"{approved} of {decided}"
             if counts["waiting"]:
                 sub += f" · {counts['waiting']} waiting"
             rows.append({
                 "label": names[uid],
-                "value": f"{rate}%" if decided else "—",
                 "sub": sub,
-                "bar": rate,
+                # None draws no bar: nothing decided is not 0% approved.
+                "rate": _pct(approved, decided) if decided else None,
                 "approved": approved,
                 "decided": decided,
                 "waiting": counts["waiting"],
             })
-        rows.sort(key=lambda row: (-row["decided"], -row["bar"], row["label"].lower()))
+        rows.sort(key=lambda row: (-row["decided"], -(row["rate"] or 0), row["label"].lower()))
         charts[key] = rows
     return charts
 
