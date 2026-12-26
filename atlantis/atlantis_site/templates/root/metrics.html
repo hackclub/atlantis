@@ -715,38 +715,59 @@
             const canvas = box.querySelector('canvas');
             if (!source || !canvas) return;
             const rows = JSON.parse(source.textContent);
+            const ink = css.getPropertyValue('--mviz-ink-2').trim();
+            const text = (r) => (r.rate === null ? '' : r.rate + '% · ') + r.sub;
             new Chart(canvas, {
                 type: 'bar',
                 data: {
-                    labels: rows.map((r) => [r.label, (r.rate === null ? '—' : r.rate + '%') + ' · ' + r.sub]),
+                    labels: rows.map((r) => r.label),
                     datasets: [{
-                        label: 'Approved at the next desk',
                         data: rows.map((r) => r.rate),
                         backgroundColor: good,
-                        borderRadius: 4,
-                        maxBarThickness: 22,
+                        borderRadius: 3,
+                        barThickness: 12,
                     }],
                 },
                 options: {
                     indexAxis: 'y',
                     maintainAspectRatio: false,
+                    layout: { padding: { left: 12, right: 4 } },
                     scales: {
-                        x: { min: 0, max: 100, grid: { color: grid }, ticks: { callback: (v) => v + '%' } },
-                        y: { grid: { display: false } },
+                        x: { min: 0, max: 100, grid: { color: grid }, ticks: { font: { size: 10 }, callback: (v) => v + '%' } },
+                        y: { grid: { display: false }, ticks: { font: { size: 11 }, callback(v) {
+                            const name = this.getLabelForValue(v);
+                            return name.length > 16 ? name.slice(0, 15) + '…' : name;
+                        } } },
                     },
                     plugins: {
                         legend: { display: false },
                         tooltip: {
                             callbacks: {
                                 title: (items) => rows[items[0].dataIndex].label,
-                                label: (item) => {
-                                    const r = rows[item.dataIndex];
-                                    return (r.rate === null ? 'Nothing decided yet' : r.rate + '% approved') + ' (' + r.sub + ')';
-                                },
+                                label: (item) => text(rows[item.dataIndex]),
                             },
                         },
                     },
                 },
+                // The rate and counts in small text after each bar, or inside
+                // its end when the bar leaves no room after it.
+                plugins: [{
+                    afterDatasetsDraw(chart) {
+                        const { ctx, chartArea } = chart;
+                        ctx.save();
+                        ctx.font = '10px ' + Chart.defaults.font.family;
+                        ctx.textBaseline = 'middle';
+                        chart.getDatasetMeta(0).data.forEach((bar, i) => {
+                            const label = text(rows[i]);
+                            const end = rows[i].rate === null ? chartArea.left : bar.x;
+                            const inside = end + 6 + ctx.measureText(label).width > chartArea.right;
+                            ctx.fillStyle = inside ? '#0b0b0b' : ink;
+                            ctx.textAlign = inside ? 'right' : 'left';
+                            ctx.fillText(label, inside ? end - 6 : end + 6, bar.y);
+                        });
+                        ctx.restore();
+                    },
+                }],
             });
         });
     })();
