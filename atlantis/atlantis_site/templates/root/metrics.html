@@ -503,10 +503,17 @@
             {% include "root/_metric_chart.html" with title="Reviewers behind on this week's minimum" rows=reviews.behind_on_quota fill_class="warn" wide=True empty="Every reviewer has hit their minimum this week" %}
         </div>
 
-        <p class="metrics-generated">How often the next desk approves what each reviewer approved, judged by its first decision on that ship. "8 of 10" means 8 of the 10 it has decided so far were approved; waiting ones aren't counted yet. Largest samples first.</p>
+        {% if not snapshot %}
+        <form method="get" class="metrics-picker" id="approval-rate" action="#approval-rate">
+            <label for="approvals-since">Approval rates from</label>
+            <input type="date" name="approvals_since" id="approvals-since" value="{{ approvals_since }}">
+            <button type="submit">Go</button>
+            {% if approvals_since %}<a href="{% url 'metrics' %}#approval-rate">All time</a>{% endif %}
+        </form>
+        {% endif %}
         <div class="chart-grid">
-            {% include "root/_metric_chart.html" with title="T1 approvals then approved at T2" rows=reviews.next_tier_approval.t1 fill_class="good" empty="Nobody has approved a ship at T1 yet" %}
-            {% include "root/_metric_chart.html" with title="T2 approvals then approved at T3" rows=reviews.next_tier_approval.t2 fill_class="good" empty="Nobody has approved a ship at T2 yet" %}
+            {% include "root/_metric_chart.html" with title="T1 approvals then approved at T2" rows=reviews.next_tier_approval.t1 fill_class="good" empty="No T1 approvals in this range" %}
+            {% include "root/_metric_chart.html" with title="T2 approvals then approved at T3" rows=reviews.next_tier_approval.t2 fill_class="good" empty="No T2 approvals in this range" %}
         </div>
     </section>
 

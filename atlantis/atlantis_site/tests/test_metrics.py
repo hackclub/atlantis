@@ -1293,3 +1293,16 @@ class ReviewTrendTests(BaseTestCase):
 		viewer = grant_perms(make_user("watcher", slack_id="U0WATCH"), "metrics")
 		self.client.force_login(viewer)
 		self.assertContains(self.client.get(reverse("metrics")), "2 of 4 · 1 waiting")
+
+		# From Nov 3 (Eastern): earlier approvals drop out, but the decisions
+		# that judge the later ones still count whenever they came.
+		response = self.client.get(reverse("metrics"), {"approvals_since": "2026-11-03"})
+		rows = response.context["reviews"]["next_tier_approval"]
+		self.assertEqual(
+			{desk: [(row["label"], row["sub"]) for row in desk_rows] for desk, desk_rows in rows.items()},
+			{
+				"t1": [("ta", "2 of 2 · 1 waiting"), ("tc", "0 of 0 · 1 waiting")],
+				"t2": [("sa", "0 of 0 · 2 waiting")],
+			},
+		)
+		self.assertContains(response, 'name="approvals_since" id="approvals-since" value="2026-11-03"')
