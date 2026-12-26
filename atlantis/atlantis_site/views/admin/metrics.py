@@ -726,6 +726,79 @@ def _desk_reviews(now, today):
     return charts
 
 
+def _next_tier_approval(now):
+    """How often each reviewer's approvals are approved by the desk above:
+    T1 approvals at T2, and T2 approvals at T3, one bar-chart row per reviewer.
+
+    An approval is judged by the next desk's first decision on the same ship
+    after it: an approval there counts as approved, any other decision (a
+    return or a request for changes) as not. An approval the next desk hasn't
+    decided yet is waiting, and stays out of the percentage. One followed by
+    another review at its own desk before the next desk decided is left out
+    entirely, since nothing judged it. A rolled-back review is deleted, so it
+    neither counts nor judges.
+
+    Each row carries the counts as well as the percentage, so a reviewer with
+    three decided approvals can't pass for one with thirty; the rows are
+    sorted by how many have been decided, largest sample first.
+    """
+    reviews_by_ship = defaultdict(list)  # ship id -> [(when, tier, reviewer id, approved)]
+    for when, ship_id, reviewer_id, approved in T1.objects.filter(reviewed_at__lte=now).values_list(
+        "reviewed_at", "ship_id", "reviewer_id", "approved",
+    ):
+        reviews_by_ship[ship_id].append((when, 1, reviewer_id, approved))
+    for tier, model in ((2, T2), (3, T3)):
+        for when, ship_id, reviewer_id, decision in model.objects.filter(reviewed_at__lte=now).values_list(
+            "reviewed_at", "ship_id", "reviewer_id", "decision",
+        ):
+            reviews_by_ship[ship_id].append((when, tier, reviewer_id, decision == model.Decision.APPROVE))
+
+    tallies = {1: defaultdict(Counter), 2: defaultdict(Counter)}  # tier -> reviewer id -> outcome counts
+    for reviews in reviews_by_ship.values():
+        reviews.sort(key=lambda review: review[:2])
+        for index, (_when, tier, reviewer_id, approved) in enumerate(reviews):
+            if tier == 3 or not approved:
+                continue
+            outcome = "waiting"
+            for _later, later_tier, _reviewer, later_approved in reviews[index + 1:]:
+                if later_tier == tier + 1:
+                    outcome = "approved" if later_approved else "not_approved"
+                    break
+                if later_tier == tier:
+                    outcome = None
+                    break
+            if outcome:
+                tallies[tier][reviewer_id][outcome] += 1
+
+    names = {
+        user.pk: display_name(user)
+        for user in get_user_model().objects.filter(
+            pk__in={uid for by_reviewer in tallies.values() for uid in by_reviewer}
+        ).select_related("hackclub_profile")
+    }
+    charts = {}
+    for key, tier in (("t1", 1), ("t2", 2)):
+        rows = []
+        for uid, counts in tallies[tier].items():
+            approved, decided = counts["approved"], counts["approved"] + counts["not_approved"]
+            rate = _pct(approved, decided)
+            sub = f"{approved} of {decided}"
+            if counts["waiting"]:
+                sub += f" · {counts['waiting']} waiting"
+            rows.append({
+                "label": names[uid],
+                "value": f"{rate}%" if decided else "—",
+                "sub": sub,
+                "bar": rate,
+                "approved": approved,
+                "decided": decided,
+                "waiting": counts["waiting"],
+            })
+        rows.sort(key=lambda row: (-row["decided"], -row["bar"], row["label"].lower()))
+        charts[key] = rows
+    return charts
+
+
 @timezone.override(settings.CHALLENGE_TIMEZONE)
 def build_metrics(now):
     """Every figure on the metrics page, as it reads at `now`.
@@ -1353,6 +1426,7 @@ def build_metrics(now):
         "top_t3": reviewer_leaderboard("t3_reviews"),
         "behind_on_quota": _behind_on_quota(now),
         "desk_reviews": _desk_reviews(now, today),
+        "next_tier_approval": _next_tier_approval(now),
         "avg_reviews_to_pass_t3": avg_reviews_to_pass_t3,
         "avg_reviews_to_pass_t3_projects": avg_reviews_to_pass_t3_projects,
     }
