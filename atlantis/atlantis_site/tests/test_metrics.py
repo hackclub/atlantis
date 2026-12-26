@@ -1199,3 +1199,63 @@ class ReviewTrendTests(BaseTestCase):
 		)
 		# One colour per reviewer across the desks.
 		self.assertNotEqual(charts["t1"]["datasets"][1]["color"], charts["t2"]["datasets"][0]["color"])
+
+	def test_each_approval_is_judged_by_the_next_desks_first_decision_on_it(self):
+		t1_a, t1_b, t1_c = (make_user(name, slack_id=f"U0{name.upper()}") for name in ("ta", "tb", "tc"))
+		t2_a, t2_b = (make_user(name, slack_id=f"U0{name.upper()}") for name in ("sa", "sb"))
+		day = lambda d, h: datetime(2026, 11, d, h, tzinfo=EASTERN)
+
+		# Returned to T1, so ta's approval fails; tb passes it again and T2
+		# approves. T3 sends sa's approval back to T2, and sb's one sticks.
+		ship = self._ship(day(1, 9))
+		self._t1(ship, day(1, 10), t1_a, approved=True)
+		self._t2(ship, day(1, 11), t2_a, decision=T2.Decision.RETURN_T1)
+		self._t1(ship, day(1, 12), t1_b, approved=True)
+		self._t2(ship, day(1, 13), t2_a)
+		review = T3.objects.create(ship=ship, reviewer=t2_b, payout_time=60, airtable_time=60, decision=T3.Decision.RETURN_T2)
+		T3.objects.filter(pk=review.pk).update(reviewed_at=day(1, 14))
+		self._t2(ship, day(1, 15), t2_b)
+		self._t3(ship, day(1, 16), t2_b)
+		# Changes requested at T2 is not an approval.
+		ship = self._ship(day(2, 9))
+		self._t1(ship, day(2, 10), t1_a, approved=True)
+		self._t2(ship, day(2, 11), t2_a, decision=T2.Decision.CHANGES)
+		# Approved at T2, still waiting on T3.
+		ship = self._ship(day(3, 9))
+		self._t1(ship, day(3, 10), t1_a, approved=True)
+		self._t2(ship, day(3, 11), t2_a)
+		# Still waiting on T2.
+		ship = self._ship(day(4, 9))
+		self._t1(ship, day(4, 10), t1_a, approved=True)
+		# Approved at T1 twice before T2 decided: T2 judged the later one only.
+		ship = self._ship(day(5, 9))
+		self._t1(ship, day(5, 10), t1_b, approved=True)
+		self._t1(ship, day(5, 11), t1_a, approved=True)
+		self._t2(ship, day(5, 12), t2_a)
+		# Rejections aren't approvals to judge.
+		ship = self._ship(day(6, 9))
+		self._t1(ship, day(6, 10), t1_b, approved=False)
+		# Nothing decided yet: listed, but with no rate.
+		self._t1(self._ship(day(7, 9)), day(7, 10), t1_c, approved=True)
+
+		charts = build_metrics(day(8, 12))["reviews"]["next_tier_approval"]
+
+		summary = {
+			desk: [(row["label"], row["value"], row["sub"]) for row in rows]
+			for desk, rows in charts.items()
+		}
+		self.assertEqual(summary, {
+			"t1": [
+				("ta", "50.0%", "2 of 4 · 1 waiting"),
+				("tb", "100.0%", "1 of 1"),
+				("tc", "—", "0 of 0 · 1 waiting"),
+			],
+			"t2": [
+				("sb", "100.0%", "1 of 1"),
+				("sa", "0.0%", "0 of 1 · 2 waiting"),
+			],
+		})
+
+		viewer = grant_perms(make_user("watcher", slack_id="U0WATCH"), "metrics")
+		self.client.force_login(viewer)
+		self.assertContains(self.client.get(reverse("metrics")), "2 of 4 · 1 waiting")
