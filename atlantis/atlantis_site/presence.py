@@ -51,15 +51,17 @@ def record_seen(user):
     from .models import ActiveDay, Profile
 
     key = _cache_key(user.pk)
-    if cache.get(key):
-        return False
-    # Set before writing, not after: a burst of concurrent requests from one
-    # user should produce one write, and the window is worth losing if the
-    # write below fails — the next one is a minute away.
-    cache.set(key, True, WRITE_EVERY)
-
     now = timezone.now()
     try:
+        # The cache lives in the database too (a read can delete expired
+        # rows), so it is inside the try along with the writes below.
+        if cache.get(key):
+            return False
+        # Set before writing, not after: a burst of concurrent requests from
+        # one user should produce one write, and the window is worth losing if
+        # the write below fails — the next one is a minute away.
+        cache.set(key, True, WRITE_EVERY)
+
         # .update() rather than save(): this runs alongside whatever the
         # request itself did to the profile, and touching one column can't
         # clobber it.

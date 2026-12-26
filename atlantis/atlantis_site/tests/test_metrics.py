@@ -13,7 +13,7 @@ from django.contrib.auth.models import Group, Permission
 from django.test import override_settings
 from django.core.cache import cache
 from django.core.management import call_command
-from django.db import connection
+from django.db import InternalError, connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
@@ -81,6 +81,19 @@ class PresenceTests(BaseTestCase):
 			self.assertTrue(record_seen(user))
 
 		self.assertEqual(Profile.objects.get(user=user).last_seen, later)
+
+	def test_a_database_that_refuses_the_presence_cache_does_not_break_the_page(self):
+		user = make_user("builder")
+		self.client.force_login(user)
+		refused = InternalError("cannot execute DELETE in a read-only transaction")
+
+		with patch("atlantis_site.presence.cache.get", side_effect=refused):
+			response = self.client.get(reverse("dashboard"))
+		self.assertEqual(response.status_code, 200)
+
+		with patch("atlantis_site.presence.cache.set", side_effect=refused):
+			response = self.client.get(reverse("dashboard"))
+		self.assertEqual(response.status_code, 200)
 
 	def test_a_second_day_adds_a_row_and_a_repeat_day_does_not(self):
 		user = make_user("builder")
