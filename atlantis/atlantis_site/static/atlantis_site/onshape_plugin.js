@@ -39,7 +39,7 @@ function floats(base64) {
 const GIVE_UP_AFTER = 75000;
 
 async function getJson(url, signal = null) {
-    // The document and its first tab, when they were fetched ahead
+    // The document and its tabs, when they were fetched ahead
     // (prefetch.js): only answers that were whole are kept there.
     const kept = await cachedResponse(url);
     if (kept) {
