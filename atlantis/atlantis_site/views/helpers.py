@@ -4,7 +4,8 @@ from django.conf import settings
 from django.contrib import messages
 from django.core.cache import cache
 from django.db import connections
-from django.db.models import Count, Exists, F, IntegerField, OuterRef, Q, Sum
+from django.db.models import Count, Exists, F, IntegerField, OuterRef, Q, Subquery, Sum
+from django.db.models.functions import Coalesce
 from django.contrib.auth import get_user_model
 from django.http import HttpResponseRedirect, JsonResponse
 from django.shortcuts import redirect
@@ -144,18 +145,21 @@ def approved_minutes_by_project(project_ids):
 def payable_ships_for_ship(ship):
     """The ships whose journals this ship's payout covers: itself and every
     ship on its project since the last finalized one. See
-    payable_journals_for_ship."""
+    payable_journals_for_ship.
+
+    The last finalized ship is found inside the same query, not ahead of it,
+    so a page that asks for several figures about one payout doesn't look it
+    up again for each.
+    """
     last_paid_id = (
-        ship.project.ships
-        .filter(status=Ship.ShipStatus.FINALIZED, id__lt=ship.id)
+        Ship.objects
+        .filter(project_id=ship.project_id, status=Ship.ShipStatus.FINALIZED, id__lt=ship.id)
         .order_by("-id")
-        .values_list("id", flat=True)
-        .first()
+        .values("id")[:1]
     )
-    ships = Ship.objects.filter(project=ship.project, id__lte=ship.id)
-    if last_paid_id is not None:
-        ships = ships.filter(id__gt=last_paid_id)
-    return ships
+    return Ship.objects.filter(project_id=ship.project_id, id__lte=ship.id).filter(
+        id__gt=Coalesce(Subquery(last_paid_id), 0)
+    )
 
 def carried_deductions_for_ship(ship):
     """The minutes the last T2 pass over this payout's work deducted.
