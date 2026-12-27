@@ -123,7 +123,7 @@ class NavBadgeCacheTests(BaseTestCase):
 
 	def test_a_warm_rail_counts_nothing(self):
 		self.rail()
-		with patch.object(nav_badges, "pending_count") as count:
+		with patch.object(nav_badges, "pending_counts") as count:
 			self.rail()
 		count.assert_not_called()
 
