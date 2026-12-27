@@ -7,6 +7,8 @@ part that turns four separate pages into one queue a reviewer works through.
 
 from datetime import timedelta
 
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
@@ -646,6 +648,25 @@ class FilteredSessionTests(BaseTestCase):
 			f"{reverse('review_next')}?skip={self.flagged_second.id}&filter=flagged",
 		)
 		self.assertEqual(response.context["queue_dash_url"], f"{reverse('review_dash')}?filter=flagged")
+
+	def test_the_filtered_table_is_built_once_per_review_page(self):
+		"""The page places the ship in the table and fetches ahead for the
+		next row of it; both read the same table, built from one set of
+		queries rather than one per use."""
+		project = self.flagged_second.project
+		project.editor_model_url = "https://cad.onshape.com/documents/0123456789abcdef01234567/w/89abcdef0123456789abcdef"
+		project.save()
+		with CaptureQueriesContext(connection) as queries:
+			response = self.client.get(
+				reverse("review_project", args=[self.flagged_first.id]), {"filter": "flagged"}
+			)
+		self.assertEqual(response.context["queue_position"], 1)
+		self.assertEqual(response.context["prefetch"]["next"], f"ship-{self.flagged_second.id}")
+		table_hours = [
+			q["sql"] for q in queries
+			if 'SUM("atlantis_site_timelapse"."tracked_seconds")' in q["sql"]
+		]
+		self.assertEqual(len(table_hours), 1)
 
 	def test_the_sort_is_walked_in_its_order(self):
 		# Newest in the queue, but the most hours of anything in it.
