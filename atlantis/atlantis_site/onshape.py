@@ -43,7 +43,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import timedelta
 from email.utils import formatdate
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 import requests
 from django.conf import settings
@@ -1240,10 +1240,10 @@ def part_studio_history(caller, ref, tab):
 	"""A Part Studio's feature list and its sketches' curves: two calls made
 	at the same time, only when a reviewer opens the timeline, kept per
 	version like everything else. One with construction planes takes a third,
-	for where they lie. Sketches and planes are a nicety, so a failed read
-	leaves them out (saying so for sketches) rather than failing the feature
-	list."""
-	key = f"onshape:history:3:{ref['did']}:{tab['id']}:{tab['microversion'] or ref['wvmid']}"
+	for where they lie, and a sketch with splines or ellipses takes one for
+	their points. Sketches and planes are a nicety, so a failed read leaves
+	them out (saying so for sketches) rather than failing the feature list."""
+	key = f"onshape:history:4:{ref['did']}:{tab['id']}:{tab['microversion'] or ref['wvmid']}"
 	cached = _remembered(key)
 	if cached is not None:
 		return cached
@@ -1257,20 +1257,30 @@ def part_studio_history(caller, ref, tab):
 		raise features_answer
 	sketches_failed = isinstance(sketches_answer, OnshapeError)
 	planes = _plane_ids(features_answer)
-	planes_answer = None
+	asked = []
 	if planes:
 		script = _PLANES_SCRIPT % ", ".join(f'"{fid}"' for fid, _ in planes)
-		[planes_answer] = caller.many([(f"/partstudios{base}/featurescript", {"rollbackBarIndex": "-1"}, {"script": script, "queries": {}})])
+		asked.append((f"/partstudios{base}/featurescript", {"rollbackBarIndex": "-1"}, {"script": script, "queries": {}}))
+	loose = [] if sketches_failed else _loose_sketches(sketches_answer)
+	asked += [(f"/partstudios{base}/sketches/{quote(fid, safe='')}/tessellatedentities", {}) for fid in loose]
+	answers = caller.many(asked)
+	planes_answer = answers.pop(0) if planes else None
 	planes_failed = isinstance(planes_answer, OnshapeError)
+	sketches, unread = ([], []) if sketches_failed else _sketches(sketches_answer, dict(zip(loose, answers)))
+	if unread:
+		logger.warning("Onshape sketch curves that couldn't be read: %s", ", ".join(sorted(set(unread))))
 	history = {
 		"features": _features(features_answer),
-		"sketches": [] if sketches_failed else _sketches(sketches_answer),
-		"sketchesFailed": sketches_failed,
+		"sketches": sketches,
+		# None of its curves could be read: said, not passed off as a Part
+		# Studio with no sketches.
+		"sketchesFailed": sketches_failed or bool(unread and not sketches),
 		"planes": _planes(planes, planes_answer),
 	}
 	# Without its sketches or planes (a refusal or a slow answer), kept only
 	# briefly, so the next look tries them again.
-	cache.set(key, history, FAILURE_TTL if sketches_failed or planes_failed else FROZEN_TTL)
+	retry = sketches_failed or planes_failed or any(isinstance(a, OnshapeError) and a.kind in ("slow", "limited") for a in answers)
+	cache.set(key, history, FAILURE_TTL if retry else FROZEN_TTL)
 	return history
 
 
@@ -1280,6 +1290,13 @@ SKETCH_SEGMENTS = 48
 # of thousands of curves (engraved text, imported drawings) can't swell the
 # answer; the sketches after the limit are left out.
 _SKETCH_LIMIT = 300_000
+
+
+# Sketches with curves that take a call of their own (see _loose_sketches), at
+# most this many per Part Studio.
+_LOOSE_LIMIT = 10
+# Sketch entities that aren't curves.
+_NOT_CURVES = {"point", "text", "curvedtext", "image", "imageentity"}
 
 
 def _sketch_point(value):
@@ -1292,75 +1309,129 @@ def _sketch_point(value):
 	return None
 
 
-def _arc_sweep(entity, out, along, centre, end, radius):
-	"""An arc's angle, from its length where Onshape gives it, else from
-	where its end lies against the start and the direction it sets off in.
-	0 when neither is there, so the arc falls back to its sampled points."""
-	length = entity.get("curveLength")
-	if isinstance(length, (int, float)) and length > 0:
-		return float(length) / radius
-	if not end:
-		return 0
-	to_end = [e - c for e, c in zip(end, centre)]
-	x = sum(a * b for a, b in zip(to_end, out)) / (radius * radius)
-	y = sum(a * b for a, b in zip(to_end, along)) / (radius * radius)
-	sweep = math.atan2(y, x)
-	return sweep if sweep > 1e-9 else sweep + 2 * math.pi
-
-
 def _sketch_kind(entity):
-	"""What a sketch entity is, as "linesegment": Onshape has written these as
-	lineSegment and, elsewhere in its API, as LINE_SEGMENT."""
-	return str(entity.get("entityType") or "").replace("_", "").lower()
+	"""What a sketch entity is, as "linesegment" for an skLineSegment."""
+	kind = str(entity.get("sketchEntityType") or entity.get("entityType") or "").replace("_", "").lower()
+	return kind.removeprefix("sk")
 
 
-def _curve_points(entity):
+def _sketch_curves(sketch):
+	"""A sketch's entities that are drawn: its curves, without construction."""
+	return [entity for entity in sketch.get("entities") or sketch.get("geomEntities") or []
+		if isinstance(entity, dict) and not entity.get("isConstruction") and _sketch_kind(entity) not in _NOT_CURVES]
+
+
+def _loose_sketches(answer):
+	"""The ids of the sketches with curves that the sketches call doesn't give
+	in full: it has no radii for an ellipse and no shape for most splines, so
+	their points are asked for."""
+	found = []
+	for sketch in (answer or {}).get("sketches") or []:
+		if isinstance(sketch, dict) and sketch.get("featureId") \
+				and any(_sketch_kind(entity) not in ("linesegment", "circle", "arc") for entity in _sketch_curves(sketch)):
+			found.append(str(sketch["featureId"]))
+	return found[:_LOOSE_LIMIT]
+
+
+def _sampled(answer):
+	"""{entity id: points} from a sketch's tessellatedentities call, in metres
+	in the Part Studio's frame."""
+	found = {}
+	for entity in (answer.get("sketchEntities") if isinstance(answer, dict) else None) or []:
+		if not isinstance(entity, dict):
+			continue
+		points = [_sketch_point(p) for p in entity.get("tessellationPoints") or []]
+		if len(points) >= 2 and all(points):
+			found[entity.get("entityId") or entity.get("sketchEntityId")] = points
+	return found
+
+
+def _round_points(entity, axes):
+	"""Points round a circle or an arc, or []. `axes` are the sketch's x and y
+	directions, for a circle, which says only its centre and radius."""
+	shape = entity.get("geometry") or {}
+	centre, radius = _sketch_point(shape.get("center3d") or entity.get("center")), shape.get("radius") or entity.get("radius")
+	if not centre or not isinstance(radius, (int, float)) or radius <= 0:
+		return []
+	start = _sketch_point(entity.get("startPosition3d") or entity.get("startPoint"))
+	tangent = _sketch_point(entity.get("startTangent3d") or entity.get("startVector"))
+	if start and tangent:
+		size = math.sqrt(sum(v * v for v in tangent)) or 1.0
+		out, along = [s - c for s, c in zip(start, centre)], [v / size * radius for v in tangent]
+	elif axes and _sketch_kind(entity) == "circle":
+		out, along = ([v * radius for v in axis] for axis in axes)
+	else:
+		return []
+	sweep = 2 * math.pi
+	if _sketch_kind(entity) == "arc":
+		# From its length where Onshape gives it, else from where its end lies
+		# against the start and the direction it sets off in.
+		end = _sketch_point(entity.get("endPosition3d") or entity.get("endPoint"))
+		length = entity.get("length") or entity.get("curveLength")
+		if isinstance(length, (int, float)) and length > 0:
+			sweep = float(length) / radius
+			# Which way round is told by its middle, wherever the tangent points.
+			middle = _sketch_point(entity.get("midPosition3d") or entity.get("midPoint"))
+			if middle and sum((m - c) * a for m, c, a in zip(middle, centre, along)) * math.sin(sweep / 2) < 0:
+				along = [-v for v in along]
+		elif end:
+			to_end = [e - c for e, c in zip(end, centre)]
+			sweep = math.atan2(sum(a * b for a, b in zip(to_end, along)), sum(a * b for a, b in zip(to_end, out)))
+			sweep = sweep if sweep > 1e-9 else sweep + 2 * math.pi
+		else:
+			return []
+	pieces = max(2, math.ceil(SKETCH_SEGMENTS * sweep / (2 * math.pi)))
+	return [[centre[i] + math.cos(a) * out[i] + math.sin(a) * along[i] for i in range(3)]
+		for a in (sweep * k / pieces for k in range(pieces + 1))]
+
+
+def _curve_points(entity, axes=None, sampled=None):
 	"""Points along one sketch curve, in metres in the Part Studio's frame
-	(the sketches call gives them that way with output3D)."""
+	(the sketches call gives them that way with output3D). Each field has the
+	name it got in version 7 of the API, then the one it had before."""
 	kind = _sketch_kind(entity)
-	start, end = _sketch_point(entity.get("startPoint")), _sketch_point(entity.get("endPoint"))
-	if kind in ("linesegment", "line"):
+	start = _sketch_point(entity.get("startPosition3d") or entity.get("startPoint"))
+	end = _sketch_point(entity.get("endPosition3d") or entity.get("endPoint"))
+	if kind == "linesegment":
 		return [start, end] if start and end else []
 	if kind in ("circle", "arc"):
-		centre, tangent, radius = _sketch_point(entity.get("center")), _sketch_point(entity.get("startVector")), entity.get("radius")
-		if centre and start and tangent and isinstance(radius, (int, float)) and radius > 0:
-			length = math.sqrt(sum(v * v for v in tangent)) or 1.0
-			out = [s - c for s, c in zip(start, centre)]
-			along = [v / length * radius for v in tangent]
-			sweep = 2 * math.pi if kind == "circle" else _arc_sweep(entity, out, along, centre, end, radius)
-			if sweep:
-				pieces = max(2, math.ceil(SKETCH_SEGMENTS * abs(sweep) / (2 * math.pi)))
-				return [[centre[i] + math.cos(a) * out[i] + math.sin(a) * along[i] for i in range(3)]
-					for a in (sweep * k / pieces for k in range(pieces + 1))]
-	# Splines and the rest: the points Onshape samples along them where it
-	# gives some, else the start, quarter, middle and end it always gives.
-	for name in ("points", "curvePoints"):
-		samples = entity.get(name)
-		if isinstance(samples, list) and len(samples) >= 2:
-			points = [_sketch_point(p) for p in samples]
-			if all(points):
-				return points
-	return [p for p in (start, _sketch_point(entity.get("quarterPoint")), _sketch_point(entity.get("midPoint")), end) if p]
+		points = _round_points(entity, axes)
+		if points:
+			return points
+	points = (sampled or {}).get(entity.get("sketchEntityId"))
+	if points:
+		return points
+	# Without them, the start, quarter, middle and end that Onshape gives for
+	# any curve with ends.
+	quarter = _sketch_point(entity.get("quarterPosition3d") or entity.get("quarterPoint"))
+	middle = _sketch_point(entity.get("midPosition3d") or entity.get("midPoint"))
+	return [p for p in (start, quarter, middle, end) if p]
 
 
-def _sketches(answer):
+def _sketches(answer, sampled=None):
 	"""Each sketch as its name, its curves as line pieces in centimetres
 	(x1, y1, z1, x2, y2, z2, ...) and where each curve's pieces start, as
-	the viewer draws a sketch. Construction curves are left out. Version 7 of
-	the API renamed a sketch's "sketch" to "name" and its "geomEntities" to
-	"entities"; either is read."""
+	the viewer draws a sketch; and the kinds of the curves that couldn't be
+	read. Construction curves are left out. `sampled` has the
+	tessellatedentities answers there are, by sketch id."""
 	out = []
+	unread = []
 	total = 0
 	for sketch in (answer or {}).get("sketches") or []:
 		if not isinstance(sketch, dict):
 			continue
+		# By rows: the sketch's x, y and normal are its first three columns.
+		matrix = sketch.get("sketchMatrix")
+		axes = None
+		if isinstance(matrix, list) and len(matrix) == 16 and all(isinstance(v, (int, float)) for v in matrix):
+			axes = (matrix[0:12:4], matrix[1:12:4])
+		points_of = _sampled((sampled or {}).get(sketch.get("featureId")))
 		lines = []
 		starts = []
-		for entity in sketch.get("entities") or sketch.get("geomEntities") or []:
-			if not isinstance(entity, dict) or entity.get("isConstruction") or _sketch_kind(entity) == "point":
-				continue
-			points = _curve_points(entity)
+		for entity in _sketch_curves(sketch):
+			points = _curve_points(entity, axes, points_of)
 			if len(points) < 2:
+				unread.append(_sketch_kind(entity) or "unnamed")
 				continue
 			starts.append(len(lines) // 6)
 			for a, b in zip(points, points[1:]):
@@ -1371,7 +1442,7 @@ def _sketches(answer):
 		if total > _SKETCH_LIMIT:
 			break
 		out.append({"name": str(sketch.get("name") or sketch.get("sketch") or ""), "lines": lines, "starts": starts})
-	return out
+	return out, unread
 
 
 def _instances(definition):
