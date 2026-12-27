@@ -2,7 +2,9 @@ from decimal import Decimal
 from unittest.mock import patch
 
 from django.core.cache import cache
+from django.db import connection
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils.html import escape
 
@@ -1171,6 +1173,21 @@ class PayoutScopeTests(BaseTestCase):
 		make_ship(self.project, status=Ship.ShipStatus.REJECTED, journal_minutes=(30,))
 		reship = make_ship(self.project, status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(30,))
 		self.assertEqual(self._t2_page(reship).context["logged_time"], 60)
+
+	def test_the_last_payout_is_not_looked_up_once_per_figure(self):
+		"""The T2 page reads several figures off one payout scope. The last
+		finalized ship bounding it is part of each figure's query, not a
+		lookup of its own ahead of every one."""
+		make_ship(self.project, status=Ship.ShipStatus.FINALIZED, journal_minutes=(90,))
+		update = make_ship(self.project, status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(30,))
+		with CaptureQueriesContext(connection) as queries:
+			self.assertEqual(self._t2_page(update).context["logged_time"], 30)
+		standalone = [
+			q["sql"] for q in queries
+			if q["sql"].startswith('SELECT "atlantis_site_ship"."id" AS "id" FROM "atlantis_site_ship" WHERE')
+			and '"atlantis_site_ship"."id" <' in q["sql"]
+		]
+		self.assertEqual(standalone, [])
 
 	def test_unshipped_journals_are_not_paid_for(self):
 		# Reviewed or not: only what was shipped counts.
