@@ -150,11 +150,12 @@ class OnshapePreviewTests(BaseTestCase):
 
 	def test_the_feature_list_brings_the_sketches_or_says_they_failed(self):
 		self.connect()
-		sketches = {"sketches": [{"name": "Sketch 1", "entities": [
-			{"entityType": "lineSegment", "startPoint": _vector(0, 0, 0), "endPoint": _vector(0.01, 0, 0)},
-		]}]}
+		sketches = {"sketches": [_sketch("Sketch 1", _segment("skLineSegment", (0, 0, 0), (0.01, 0, 0)))]}
+		# Curves with nothing in them that is known, as after another change to the API.
+		unread = {"sketches": [_sketch("Sketch 1", {"sketchEntityType": "skLineSegment", "from": [0, 0], "to": [1, 0]})]}
 		url = reverse("onshape_features", args=[self.project.id, PS])
-		for given, names, failed in ((onshape.OnshapeError("slow", "late"), [], True), (sketches, ["Sketch 1"], False)):
+		for given, names, failed in ((onshape.OnshapeError("slow", "late"), [], True), (sketches, ["Sketch 1"], False),
+				(unread, [], True), ({"sketches": []}, [], False)):
 			cache.clear()
 			def many(requests_):
 				return [given if path.endswith("/sketches") else answer(path, params) for path, params in requests_]
@@ -317,6 +318,23 @@ class OnshapePreviewTests(BaseTestCase):
 			response = self.client.get(reverse("onshape_tab", args=[self.project.id, "e" * 24]))
 		self.assertEqual(response.status_code, 404)
 
+	def test_a_sketch_with_a_spline_asks_for_its_points(self):
+		self.connect()
+		sketches = {"sketches": [
+			_sketch("Sketch 1", _segment("skLineSegment", (0, 0, 0), (0.01, 0, 0))),
+			_sketch("Sketch 2", {"sketchEntityType": "skEllipse", "sketchEntityId": "e", "geometry": {"center3d": _vector(0, 0, 0)}}),
+		]}
+		points = {"sketchEntities": [{"entityId": "e", "tessellationPoints": [[0.02, 0, 0], [0, 0.01, 0], [-0.02, 0, 0]]}]}
+		asked = []
+		def many(requests_):
+			asked.extend(path for path, _ in requests_)
+			return [sketches if path.endswith("/sketches") else points if path.endswith("/tessellatedentities") else answer(path, params)
+				for path, params in requests_]
+		with patch.object(onshape.Caller, "many", side_effect=many):
+			history = self.client.get(reverse("onshape_features", args=[self.project.id, PS])).json()
+		self.assertEqual([path.split("/")[-2] for path in asked if path.endswith("/tessellatedentities")], ["id of Sketch 2".replace(" ", "%20")])
+		self.assertEqual(history["sketches"][1]["lines"], [2, 0, 0, 0, 1, 0, 0, 1, 0, -2, 0, 0])
+
 	def test_someone_without_review_access_gets_nothing(self):
 		self.client.force_login(make_user("nobody"))
 		response = self.client.get(reverse("onshape_document", args=[self.project.id]))
@@ -353,20 +371,44 @@ class OnshapeAppearanceTests(BaseTestCase):
 		self.assertAlmostEqual(normals[2], 1.0)
 
 	def test_sketch_curves_are_drawn_as_line_pieces(self):
-		# As the API has them now, and as it had them before its version 7.
-		for name, entities, vector in (("name", "entities", _vector), ("sketch", "geomEntities", lambda *point: list(point))):
-			answer = {"sketches": [{name: "Sketch 1", entities: [
-				{"entityType": "point", "point": vector(0, 0, 0)},
-				{"entityType": "lineSegment", "startPoint": vector(0, 0, 0), "endPoint": vector(0.01, 0, 0)},
-				{"entityType": "circle", "center": vector(0, 0, 0), "radius": 0.01, "startPoint": vector(0.01, 0, 0), "startVector": vector(0, 1, 0)},
-				{"entityType": "lineSegment", "isConstruction": True, "startPoint": vector(0, 0, 0), "endPoint": vector(0, 0.01, 0)},
-			]}]}
-			with self.subTest(entities=entities):
-				sketch = onshape._sketches(answer)[0]
-				self.assertEqual(sketch["name"], "Sketch 1")
-				self.assertEqual(sketch["starts"], [0, 1])
-				self.assertEqual(len(sketch["lines"]) // 6, 1 + onshape.SKETCH_SEGMENTS)
-				self.assertAlmostEqual(sketch["lines"][3], 1.0)
+		# On a plane facing along X, whose own x is Y and own y is Z.
+		on_side = [0, 0, 1, 0.03, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1]
+		answer = {"sketches": [_sketch("Sketch 1",
+			{"sketchEntityType": "skPoint", "position3d": _vector(0.03, 0, 0)},
+			_segment("skLineSegment", (0.03, 0, 0), (0.03, 0.01, 0)),
+			{"sketchEntityType": "skCircle", "isConstruction": False, "geometry": {"center3d": _vector(0.03, 0, 0), "radius": 0.01, "clockWise": False}},
+			_segment("skLineSegment", (0.03, 0, 0), (0.03, 0, 0.01), isConstruction=True),
+			{"sketchEntityType": "skText", "textString": "Hi"},
+			matrix=on_side)]}
+		[sketch], unread = onshape._sketches(answer)
+		self.assertEqual(unread, [])
+		self.assertEqual(sketch["name"], "Sketch 1")
+		self.assertEqual(sketch["starts"], [0, 1])
+		self.assertEqual(sketch["lines"][:6], [3, 0, 0, 3, 1, 0])
+		self.assertEqual(len(sketch["lines"]) // 6, 1 + onshape.SKETCH_SEGMENTS)
+		circle = sketch["lines"][6:]
+		self.assertEqual(circle[:3], [3, 1, 0])
+		for x, y, z in zip(circle[::3], circle[1::3], circle[2::3]):
+			self.assertAlmostEqual(x, 3)
+			self.assertAlmostEqual(math.hypot(y, z), 1, places=3)
+
+	def test_an_arc_goes_the_way_its_middle_lies(self):
+		half = math.sqrt(0.5)
+		for tangent in ((0, 1, 0), (0, -1, 0)):
+			arc = _segment("skArc", (1, 0, 0), (0, 1, 0), length=math.pi / 2, startTangent3d=_vector(*tangent), midPosition3d=_vector(half, half, 0),
+				geometry={"center3d": _vector(0, 0, 0), "radius": 1, "clockWise": False})
+			points = onshape._curve_points(arc)
+			with self.subTest(tangent=tangent):
+				self.assertAlmostEqual(points[len(points) // 2][0], half)
+				self.assertAlmostEqual(points[len(points) // 2][1], half)
+
+	def test_sketches_from_before_the_apis_version_7_still_read(self):
+		answer = {"sketches": [{"sketch": "Sketch 1", "geomEntities": [
+			{"entityType": "lineSegment", "startPoint": [0, 0, 0], "endPoint": [0.01, 0, 0]},
+			{"entityType": "circle", "center": [0, 0, 0], "radius": 0.01, "startPoint": [0.01, 0, 0], "startVector": [0, 1, 0]},
+		]}]}
+		[sketch], unread = onshape._sketches(answer)
+		self.assertEqual((sketch["name"], sketch["starts"], unread), ("Sketch 1", [0, 1], []))
 
 	def test_an_arc_without_its_length_takes_its_angle_from_its_ends(self):
 		arc = {"entityType": "arc", "center": [0, 0, 0], "radius": 1, "startPoint": [1, 0, 0],
@@ -379,6 +421,16 @@ class OnshapeAppearanceTests(BaseTestCase):
 
 def _vector(x, y, z):
 	return {"btType": "BTVector3d-389", "x": x, "y": y, "z": z}
+
+
+def _segment(kind, start, end, **rest):
+	"""A curve with ends, as the sketches call gives one with output3D."""
+	return {"jsonType": "BTSketchCurveSegmentInfo", "sketchEntityType": kind, "isConstruction": False,
+		"startPosition3d": _vector(*start), "endPosition3d": _vector(*end), **rest}
+
+
+def _sketch(name, *entities, matrix=(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)):
+	return {"jsonType": "BTSketchInfoEntry", "name": name, "featureId": f"id of {name}", "sketchMatrix": list(matrix), "entities": list(entities)}
 
 
 def _entity(occurrence, origin, z):
