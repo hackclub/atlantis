@@ -511,7 +511,7 @@
             {% if approvals_since %}<a href="{% url 'metrics' %}#approval-rate">All time</a>{% endif %}
         </form>
         {% endif %}
-        <div class="chart-grid">
+        <div class="chart-grid fill">
             {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t1" title="T1 approvals then approved at T2" rows=reviews.next_tier_approval.t1 empty="No T1 approvals in this range" %}
             {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t2" title="T2 approvals then approved at T3" rows=reviews.next_tier_approval.t2 empty="No T2 approvals in this range" %}
         </div>
@@ -709,8 +709,11 @@
 
         // The approval-rate charts: one horizontal bar per reviewer, its
         // rate and counts at the bar's end so a small sample shows at a glance.
+        // Drawn once the web font is in: Chart.js sizes the name column by
+        // measuring the names, and the fallback font's widths are wrong for it.
         const good = css.getPropertyValue('--mviz-good').trim();
-        document.querySelectorAll('.rate-chart').forEach((box) => {
+        const family = Chart.defaults.font.family;
+        const drawRates = () => document.querySelectorAll('.rate-chart').forEach((box) => {
             const source = box.querySelector('script[type="application/json"]');
             const canvas = box.querySelector('canvas');
             if (!source || !canvas) return;
@@ -719,6 +722,19 @@
             rows.forEach((r) => { if (r.rate === undefined) r.rate = r.decided ? r.bar : null; });
             const ink = css.getPropertyValue('--mviz-ink-2').trim();
             const text = (r) => (r.rate === null ? '' : r.rate + '% · ') + r.sub;
+            let under = false;
+            const shorten = (ctx, name, width) => {
+                ctx.save();
+                ctx.font = '11px ' + family;
+                const chars = [...name];
+                let short = name;
+                while (chars.length > 1 && ctx.measureText(short).width > width) {
+                    chars.pop();
+                    short = chars.join('').trimEnd() + '…';
+                }
+                ctx.restore();
+                return short;
+            };
             new Chart(canvas, {
                 type: 'bar',
                 data: {
@@ -733,12 +749,10 @@
                 options: {
                     indexAxis: 'y',
                     maintainAspectRatio: false,
-                    layout: { padding: { left: 12, right: 4 } },
                     scales: {
                         x: { min: 0, max: 100, grid: { color: grid }, ticks: { font: { size: 10 }, callback: (v) => v + '%' } },
-                        y: { grid: { display: false }, ticks: { font: { size: 11 }, callback(v) {
-                            const name = this.getLabelForValue(v);
-                            return name.length > 16 ? name.slice(0, 15) + '…' : name;
+                        y: { grid: { display: false }, ticks: { crossAlign: 'far', font: { size: 11 }, callback(v) {
+                            return shorten(this.ctx, this.getLabelForValue(v), Math.min(120, this.chart.width * 0.28));
                         } } },
                     },
                     plugins: {
@@ -752,12 +766,26 @@
                     },
                 },
                 // The rate and counts in small text after each bar, or inside
-                // its end when the bar leaves no room after it.
+                // its end when only that has room. If some bar has room in
+                // neither, the whole chart puts them on a line under the bars.
                 plugins: [{
+                    afterLayout(chart) {
+                        const { ctx, chartArea, scales } = chart;
+                        ctx.save();
+                        ctx.font = '10px ' + family;
+                        under = rows.some((r) => {
+                            const end = scales.x.getPixelForValue(r.rate || 0);
+                            const width = ctx.measureText(text(r)).width;
+                            return end + 6 + width > chart.width && end - 6 - width < chartArea.left + 4;
+                        });
+                        ctx.restore();
+                        // Chart.js follows its container's size.
+                        canvas.parentNode.style.height = rows.length * (under ? 38 : 26) + 30 + 'px';
+                    },
                     afterDatasetsDraw(chart) {
                         const { ctx, chartArea } = chart;
                         ctx.save();
-                        ctx.font = '10px ' + Chart.defaults.font.family;
+                        ctx.font = '10px ' + family;
                         // Centred on the digits' own height: the 'middle'
                         // baseline sits off the middle of the bar in this font.
                         const digits = ctx.measureText('0');
@@ -765,16 +793,18 @@
                         chart.getDatasetMeta(0).data.forEach((bar, i) => {
                             const label = text(rows[i]);
                             const end = rows[i].rate === null ? chartArea.left : bar.x;
-                            const inside = end + 6 + ctx.measureText(label).width > chartArea.right;
+                            const inside = !under && end + 6 + ctx.measureText(label).width > chart.width;
                             ctx.fillStyle = inside ? '#0b0b0b' : ink;
                             ctx.textAlign = inside ? 'right' : 'left';
-                            ctx.fillText(label, inside ? end - 6 : end + 6, bar.y + drop);
+                            const x = under ? chartArea.left : inside ? end - 6 : end + 6;
+                            ctx.fillText(label, x, bar.y + drop + (under ? 14 : 0));
                         });
                         ctx.restore();
                     },
                 }],
             });
         });
+        Promise.all(['10px ', '11px '].map((size) => document.fonts.load(size + family))).then(drawRates, drawRates);
     })();
 </script>
 {% endblock %}

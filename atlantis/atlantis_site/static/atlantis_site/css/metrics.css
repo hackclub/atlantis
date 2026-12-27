@@ -97,6 +97,11 @@
     align-items: start;
 }
 
+/* Only as many columns as there are cards, so they fill the row. */
+.chart-grid.fill {
+    grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr));
+}
+
 .chart {
     border: 1px solid var(--mviz-border);
     border-radius: 12px;
