@@ -318,6 +318,23 @@ class OnshapePreviewTests(BaseTestCase):
 			response = self.client.get(reverse("onshape_tab", args=[self.project.id, "e" * 24]))
 		self.assertEqual(response.status_code, 404)
 
+	def test_a_sketch_with_a_spline_asks_for_its_points(self):
+		self.connect()
+		sketches = {"sketches": [
+			_sketch("Sketch 1", _segment("skLineSegment", (0, 0, 0), (0.01, 0, 0))),
+			_sketch("Sketch 2", {"sketchEntityType": "skEllipse", "sketchEntityId": "e", "geometry": {"center3d": _vector(0, 0, 0)}}),
+		]}
+		points = {"sketchEntities": [{"entityId": "e", "tessellationPoints": [[0.02, 0, 0], [0, 0.01, 0], [-0.02, 0, 0]]}]}
+		asked = []
+		def many(requests_):
+			asked.extend(path for path, _ in requests_)
+			return [sketches if path.endswith("/sketches") else points if path.endswith("/tessellatedentities") else answer(path, params)
+				for path, params in requests_]
+		with patch.object(onshape.Caller, "many", side_effect=many):
+			history = self.client.get(reverse("onshape_features", args=[self.project.id, PS])).json()
+		self.assertEqual([path.split("/")[-2] for path in asked if path.endswith("/tessellatedentities")], ["id of Sketch 2".replace(" ", "%20")])
+		self.assertEqual(history["sketches"][1]["lines"], [2, 0, 0, 0, 1, 0, 0, 1, 0, -2, 0, 0])
+
 	def test_someone_without_review_access_gets_nothing(self):
 		self.client.force_login(make_user("nobody"))
 		response = self.client.get(reverse("onshape_document", args=[self.project.id]))
@@ -352,23 +369,6 @@ class OnshapeAppearanceTests(BaseTestCase):
 		self.assertEqual(len(positions), 9 * 4)
 		normals = __import__("struct").unpack("<9f", base64.b64decode(body["normals"]))
 		self.assertAlmostEqual(normals[2], 1.0)
-
-	def test_a_sketch_with_a_spline_asks_for_its_points(self):
-		self.connect()
-		sketches = {"sketches": [
-			_sketch("Sketch 1", _segment("skLineSegment", (0, 0, 0), (0.01, 0, 0))),
-			_sketch("Sketch 2", {"sketchEntityType": "skEllipse", "sketchEntityId": "e", "geometry": {"center3d": _vector(0, 0, 0)}}),
-		]}
-		points = {"sketchEntities": [{"entityId": "e", "tessellationPoints": [[0.02, 0, 0], [0, 0.01, 0], [-0.02, 0, 0]]}]}
-		asked = []
-		def many(requests_):
-			asked.extend(path for path, _ in requests_)
-			return [sketches if path.endswith("/sketches") else points if path.endswith("/tessellatedentities") else answer(path, params)
-				for path, params in requests_]
-		with patch.object(onshape.Caller, "many", side_effect=many):
-			history = self.client.get(reverse("onshape_features", args=[self.project.id, PS])).json()
-		self.assertEqual([path.split("/")[-2] for path in asked if path.endswith("/tessellatedentities")], ["id of Sketch 2".replace(" ", "%20")])
-		self.assertEqual(history["sketches"][1]["lines"], [2, 0, 0, 0, 1, 0, 0, 1, 0, -2, 0, 0])
 
 	def test_sketch_curves_are_drawn_as_line_pieces(self):
 		# On a plane facing along X, whose own x is Y and own y is Z.
