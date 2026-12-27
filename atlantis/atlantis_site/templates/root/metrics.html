@@ -503,10 +503,17 @@
             {% include "root/_metric_chart.html" with title="Reviewers behind on this week's minimum" rows=reviews.behind_on_quota fill_class="warn" wide=True empty="Every reviewer has hit their minimum this week" %}
         </div>
 
-        <p class="metrics-generated">How often the next desk approves what each reviewer approved, judged by its first decision on that ship. "8 of 10" means 8 of the 10 it has decided so far were approved; waiting ones aren't counted yet. Largest samples first.</p>
+        {% if not snapshot %}
+        <form method="get" class="metrics-picker" id="approval-rate" action="#approval-rate">
+            <label for="approvals-since">Approval rates from</label>
+            <input type="date" name="approvals_since" id="approvals-since" value="{{ approvals_since }}">
+            <button type="submit">Go</button>
+            {% if approvals_since %}<a href="{% url 'metrics' %}#approval-rate">All time</a>{% endif %}
+        </form>
+        {% endif %}
         <div class="chart-grid">
-            {% include "root/_metric_chart.html" with title="T1 approvals then approved at T2" rows=reviews.next_tier_approval.t1 fill_class="good" empty="Nobody has approved a ship at T1 yet" %}
-            {% include "root/_metric_chart.html" with title="T2 approvals then approved at T3" rows=reviews.next_tier_approval.t2 fill_class="good" empty="Nobody has approved a ship at T2 yet" %}
+            {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t1" title="T1 approvals then approved at T2" rows=reviews.next_tier_approval.t1 empty="No T1 approvals in this range" %}
+            {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t2" title="T2 approvals then approved at T3" rows=reviews.next_tier_approval.t2 empty="No T2 approvals in this range" %}
         </div>
     </section>
 
@@ -697,6 +704,75 @@
                     i, filter.value === 'all' || (filter.value === 'ballers') === d.baller,
                 ));
                 chart.update();
+            });
+        });
+
+        // The approval-rate charts: one horizontal bar per reviewer, its
+        // rate and counts at the bar's end so a small sample shows at a glance.
+        const good = css.getPropertyValue('--mviz-good').trim();
+        document.querySelectorAll('.rate-chart').forEach((box) => {
+            const source = box.querySelector('script[type="application/json"]');
+            const canvas = box.querySelector('canvas');
+            if (!source || !canvas) return;
+            const rows = JSON.parse(source.textContent);
+            // Snapshots from before these were Chart.js bars have `bar` instead.
+            rows.forEach((r) => { if (r.rate === undefined) r.rate = r.decided ? r.bar : null; });
+            const ink = css.getPropertyValue('--mviz-ink-2').trim();
+            const text = (r) => (r.rate === null ? '' : r.rate + '% · ') + r.sub;
+            new Chart(canvas, {
+                type: 'bar',
+                data: {
+                    labels: rows.map((r) => r.label),
+                    datasets: [{
+                        data: rows.map((r) => r.rate),
+                        backgroundColor: good,
+                        borderRadius: 3,
+                        barThickness: 12,
+                    }],
+                },
+                options: {
+                    indexAxis: 'y',
+                    maintainAspectRatio: false,
+                    layout: { padding: { left: 12, right: 4 } },
+                    scales: {
+                        x: { min: 0, max: 100, grid: { color: grid }, ticks: { font: { size: 10 }, callback: (v) => v + '%' } },
+                        y: { grid: { display: false }, ticks: { font: { size: 11 }, callback(v) {
+                            const name = this.getLabelForValue(v);
+                            return name.length > 16 ? name.slice(0, 15) + '…' : name;
+                        } } },
+                    },
+                    plugins: {
+                        legend: { display: false },
+                        tooltip: {
+                            callbacks: {
+                                title: (items) => rows[items[0].dataIndex].label,
+                                label: (item) => text(rows[item.dataIndex]),
+                            },
+                        },
+                    },
+                },
+                // The rate and counts in small text after each bar, or inside
+                // its end when the bar leaves no room after it.
+                plugins: [{
+                    afterDatasetsDraw(chart) {
+                        const { ctx, chartArea } = chart;
+                        ctx.save();
+                        ctx.font = '10px ' + Chart.defaults.font.family;
+                        // Centred on the digits' own height: the 'middle'
+                        // baseline sits off the middle of the bar in this font.
+                        const digits = ctx.measureText('0');
+                        const drop = (digits.actualBoundingBoxAscent - digits.actualBoundingBoxDescent) / 2;
+                        chart.getDatasetMeta(0).data.forEach((bar, i) => {
+                            const label = text(rows[i]);
+                            const end = rows[i].rate === null ? chartArea.left : bar.x;
+                            const inside = end + 6 + ctx.measureText(label).width > chartArea.right;
+                            ctx.fillStyle = inside ? '#0b0b0b' : ink;
+                            ctx.textAlign = inside ? 'right' : 'left';
+                            ctx.fillText(label, inside ? end - 6 : end + 6, bar.y + drop);
+                        });
+                        ctx.restore();
+                    },
+                }],
             });
         });
     })();

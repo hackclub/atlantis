@@ -728,9 +728,11 @@ def _desk_reviews(now, today, holders):
     return charts
 
 
-def _next_tier_approval(now):
+def _next_tier_approval(now, since=None):
     """How often each reviewer's approvals are approved by the desk above:
-    T1 approvals at T2, and T2 approvals at T3, one bar-chart row per reviewer.
+    T1 approvals at T2, and T2 approvals at T3, one bar per reviewer.
+    `since` counts only approvals given from then on; the decisions that judge
+    them are read whenever they came.
 
     An approval is judged by the next desk's first decision on the same ship
     after it: an approval there counts as approved, any other decision (a
@@ -759,7 +761,7 @@ def _next_tier_approval(now):
     for reviews in reviews_by_ship.values():
         reviews.sort(key=lambda review: review[:2])
         for index, (_when, tier, reviewer_id, approved) in enumerate(reviews):
-            if tier == 3 or not approved:
+            if tier == 3 or not approved or (since and _when < since):
                 continue
             outcome = "waiting"
             for _later, later_tier, _reviewer, later_approved in reviews[index + 1:]:
@@ -783,26 +785,25 @@ def _next_tier_approval(now):
         rows = []
         for uid, counts in tallies[tier].items():
             approved, decided = counts["approved"], counts["approved"] + counts["not_approved"]
-            rate = _pct(approved, decided)
             sub = f"{approved} of {decided}"
             if counts["waiting"]:
                 sub += f" · {counts['waiting']} waiting"
             rows.append({
                 "label": names[uid],
-                "value": f"{rate}%" if decided else "—",
                 "sub": sub,
-                "bar": rate,
+                # None draws no bar: nothing decided is not 0% approved.
+                "rate": _pct(approved, decided) if decided else None,
                 "approved": approved,
                 "decided": decided,
                 "waiting": counts["waiting"],
             })
-        rows.sort(key=lambda row: (-row["decided"], -row["bar"], row["label"].lower()))
+        rows.sort(key=lambda row: (-row["decided"], -(row["rate"] or 0), row["label"].lower()))
         charts[key] = rows
     return charts
 
 
 @timezone.override(settings.CHALLENGE_TIMEZONE)
-def build_metrics(now):
+def build_metrics(now, approvals_since=None):
     """Every figure on the metrics page, as it reads at `now`.
 
     All "today"/"per day" windows here are cut in CHALLENGE_TIMEZONE (US
@@ -1444,7 +1445,7 @@ def build_metrics(now):
         "top_t3": reviewer_leaderboard("t3_reviews"),
         "behind_on_quota": _behind_on_quota(now, holders),
         "desk_reviews": _desk_reviews(now, today, holders),
-        "next_tier_approval": _next_tier_approval(now),
+        "next_tier_approval": _next_tier_approval(now, approvals_since),
         "avg_reviews_to_pass_t3": avg_reviews_to_pass_t3,
         "avg_reviews_to_pass_t3_projects": avg_reviews_to_pass_t3_projects,
     }
@@ -1617,8 +1618,21 @@ def metrics(request):
         context["generated_at"] = snapshot.taken_at
     else:
         now = timezone.now()
-        context = build_metrics(now)
+        # The first day the approval-rate charts count from, whole, in the
+        # program's timezone. Live only: a snapshot's figures are fixed.
+        approvals_since = request.GET.get("approvals_since", "").strip()
+        try:
+            since_day = parse_date(approvals_since)
+        except ValueError:
+            since_day = None
+        if since_day is None:
+            approvals_since = ""
+        context = build_metrics(
+            now,
+            approvals_since=since_day and datetime.combine(since_day, time.min, tzinfo=weeks.zone()),
+        )
         context["generated_at"] = now
+        context["approvals_since"] = approvals_since
 
     context["snapshot"] = snapshot
     context["snapshot_days"] = list(MetricsSnapshot.objects.values_list("day", flat=True))
