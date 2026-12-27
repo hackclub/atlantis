@@ -147,20 +147,21 @@ def _submitted_minutes_by_ship(ships):
 
 
 def _projected_airtable_minutes(ships):
-    """What `ships` would send Airtable if every one of them passed review as
-    it stands: the minutes the T3 form prefills, the ship's approved payable
-    time less its latest T2 pass's deductions. A ship T2 hasn't seen yet has
-    nothing deducted, so it is counted at its approved time.
+    """{ship id: what it would send Airtable} for `ships`, if every one of them
+    passed review as it stands: the minutes the T3 form prefills, the ship's
+    approved payable time less its latest T2 pass's deductions. A ship T2
+    hasn't seen yet has nothing deducted, so it is counted at its approved
+    time.
     """
     deductions = {}
     for ship_id, minutes in (
         T2.objects.filter(ship__in=ships).order_by("id").values_list("ship_id", "deductions")
     ):
         deductions[ship_id] = minutes or 0
-    return sum(
-        max(minutes - deductions.get(ship_id, 0), 0)
+    return {
+        ship_id: max(minutes - deductions.get(ship_id, 0), 0)
         for ship_id, minutes in payable_minutes_by_ship(ships).items()
-    )
+    }
 
 
 def _daily_rows(counts, days, today, value=lambda n: n):
@@ -664,7 +665,19 @@ def _queue_history(now, today):
 REVIEW_DESKS = [("t1", T1, T1_DECIDE_PERMS), ("t2", T2, T2_DECIDE_PERMS)]
 
 
-def _desk_reviews(now, today, holders):
+def _reviewer_names():
+    """{user id: display name} for everyone who has written a T1 or T2 review,
+    which covers every reviewer _desk_reviews and _next_tier_approval chart,
+    so the page looks the names up once for both."""
+    return {
+        user.pk: display_name(user)
+        for user in get_user_model().objects.filter(
+            Q(pk__in=T1.objects.values("reviewer")) | Q(pk__in=T2.objects.values("reviewer"))
+        ).select_related("hackclub_profile")
+    }
+
+
+def _desk_reviews(now, today, holders, names):
     """T1 and T2 reviews written each day, one stacked chart per desk with a
     band per reviewer who may review at that desk and has written one there.
 
@@ -673,7 +686,7 @@ def _desk_reviews(now, today, holders):
     colour across both charts, and the busiest overall sits at the bottom of
     each. Who may review, and who is a baller, is read as it stands now: the
     roles have no history of their own. `holders` is what _permission_holders
-    returned.
+    returned, and `names` what _reviewer_names did.
     """
     codenames_by_user = defaultdict(set)
     for user_id, codename in holders:
@@ -698,10 +711,6 @@ def _desk_reviews(now, today, holders):
     if not totals:
         return {}
 
-    names = {
-        user.pk: display_name(user)
-        for user in get_user_model().objects.filter(pk__in=totals).select_related("hackclub_profile")
-    }
     order = sorted(totals, key=lambda uid: (-totals[uid], names[uid].lower()))
     colors = {uid: SERIES_COLORS[i % len(SERIES_COLORS)] for i, uid in enumerate(order)}
     first_day = min(day for by_user in counts.values() for by_day in by_user.values() for day in by_day)
@@ -728,7 +737,7 @@ def _desk_reviews(now, today, holders):
     return charts
 
 
-def _next_tier_approval(now, since=None):
+def _next_tier_approval(now, names, since=None):
     """How often each reviewer's approvals are approved by the desk above:
     T1 approvals at T2, and T2 approvals at T3, one bar per reviewer.
     `since` counts only approvals given from then on; the decisions that judge
@@ -744,7 +753,8 @@ def _next_tier_approval(now, since=None):
 
     Each row carries the counts as well as the percentage, so a reviewer with
     three decided approvals can't pass for one with thirty; the rows are
-    sorted by how many have been decided, largest sample first.
+    sorted by how many have been decided, largest sample first. `names` is
+    what _reviewer_names returned.
     """
     reviews_by_ship = defaultdict(list)  # ship id -> [(when, tier, reviewer id, approved)]
     for when, ship_id, reviewer_id, approved in T1.objects.filter(reviewed_at__lte=now).values_list(
@@ -774,12 +784,6 @@ def _next_tier_approval(now, since=None):
             if outcome:
                 tallies[tier][reviewer_id][outcome] += 1
 
-    names = {
-        user.pk: display_name(user)
-        for user in get_user_model().objects.filter(
-            pk__in={uid for by_reviewer in tallies.values() for uid in by_reviewer}
-        ).select_related("hackclub_profile")
-    }
     charts = {}
     for key, tier in (("t1", 1), ("t2", 2)):
         rows = []
@@ -842,10 +846,19 @@ def build_metrics(now, approvals_since=None):
     user_days_in_window = window_days.count()
     active_in_window = window_days.values("user").distinct().count()
 
-    total_users = User.objects.count()
-    signups_today = User.objects.filter(date_joined__gte=today_start).count()
-    signups_last_7 = User.objects.filter(date_joined__gte=last_7).count()
-    signups_last_30 = User.objects.filter(date_joined__gte=last_30).count()
+    # Every count over the same table in one query, a filtered Count per
+    # window, rather than one query each; the same goes for the other
+    # per-window figures below.
+    signups = User.objects.aggregate(
+        total=Count("id"),
+        today=Count("id", filter=Q(date_joined__gte=today_start)),
+        last_7=Count("id", filter=Q(date_joined__gte=last_7)),
+        last_30=Count("id", filter=Q(date_joined__gte=last_30)),
+    )
+    total_users = signups["total"]
+    signups_today = signups["today"]
+    signups_last_7 = signups["last_7"]
+    signups_last_30 = signups["last_30"]
     first_signup = User.objects.order_by("date_joined").values_list("date_joined", flat=True).first()
     signup_days = (today - timezone.localdate(first_signup)).days + 1 if first_signup else 0
 
@@ -915,20 +928,13 @@ def build_metrics(now, approvals_since=None):
     # "Logged" is counted against the lapse the footage was attached to, not
     # against when it was recorded: that is the moment the time entered the
     # book and the moment it started costing a reviewer something.
-    journals_today = Journal.objects.filter(created_at__gte=today_start)
-    journals_window = Journal.objects.filter(created_at__gte=last_30)
-    journals_last_7 = Journal.objects.filter(created_at__gte=last_7)
-    journals_this_week = Journal.objects.filter(created_at__gte=week_start)
-    # The whole program, week 1's Monday up to (not including) the midnight
-    # after the last Sunday — the span the challenge rates are paid over.
-    journals_challenge = Journal.objects.filter(
-        created_at__gte=weeks.starts_at(), created_at__lt=weeks.ends_at()
-    )
     pending_journals = Journal.objects.filter(timelapse_review__isnull=True)
     reviewed_window = Journal.objects.filter(timelapse_review__reviewed_at__gte=last_30)
 
-    # The time windows above, and all time, summed in one query rather than
-    # one per window. Each total is floored to minutes on its own, as
+    # Tracked time per window, and all time, summed in one query rather than
+    # one per window. "challenge" is the whole program, week 1's Monday up to
+    # (not including) the midnight after the last Sunday — the span the
+    # challenge rates are paid over. Each total is floored to minutes on its own, as
     # tracked_minutes_for_journals would.
     window_seconds = Timelapse.objects.filter(journal__isnull=False).aggregate(
         today=Sum("tracked_seconds", filter=Q(journal__created_at__gte=today_start)),
@@ -949,18 +955,35 @@ def build_metrics(now, approvals_since=None):
     pending_minutes = tracked_minutes_for_journals(pending_journals)
     approved_minutes_window = approved_minutes_for_journals(reviewed_window)
 
-    devlogs_today = journals_today.count()
-    devlogs_window = journals_window.count()
-    devlogs_last_7 = journals_last_7.count()
-    pending_devlogs = pending_journals.count()
-    total_journals = Journal.objects.count()
-    # Builders, not users: whoever owns a project that got a lapse in the
-    # window. It is the denominator the per-person average only makes sense
-    # against — dividing by everyone who ever signed up would bury it.
-    builders_window = journals_window.values("project__owner").distinct().count()
-    builders_today = journals_today.values("project__owner").distinct().count()
-    builders_last_7 = journals_last_7.values("project__owner").distinct().count()
-    builders_this_week = journals_this_week.values("project__owner").distinct().count()
+    # Lapses and builders per window, in one query. Builders, not users:
+    # whoever owns a project that got a lapse in the window. It is the
+    # denominator the per-person average only makes sense against — dividing
+    # by everyone who ever signed up would bury it.
+    journal_windows = {
+        "today": Q(created_at__gte=today_start),
+        "window": Q(created_at__gte=last_30),
+        "last_7": Q(created_at__gte=last_7),
+        "this_week": Q(created_at__gte=week_start),
+        "challenge": Q(created_at__gte=weeks.starts_at(), created_at__lt=weeks.ends_at()),
+    }
+    journal_counts = Journal.objects.aggregate(
+        total=Count("id"),
+        pending=Count("id", filter=Q(timelapse_review__isnull=True)),
+        **{f"devlogs_{key}": Count("id", filter=when) for key, when in journal_windows.items()},
+        **{
+            f"builders_{key}": Count("project__owner", filter=when, distinct=True)
+            for key, when in journal_windows.items()
+        },
+    )
+    devlogs_today = journal_counts["devlogs_today"]
+    devlogs_window = journal_counts["devlogs_window"]
+    devlogs_last_7 = journal_counts["devlogs_last_7"]
+    pending_devlogs = journal_counts["pending"]
+    total_journals = journal_counts["total"]
+    builders_window = journal_counts["builders_window"]
+    builders_today = journal_counts["builders_today"]
+    builders_last_7 = journal_counts["builders_last_7"]
+    builders_this_week = journal_counts["builders_this_week"]
 
     # Builders per calendar week, the same count as builders_this_week for
     # each of the weeks before it. Grouped on the Monday each lapse's week
@@ -1006,13 +1029,13 @@ def build_metrics(now, approvals_since=None):
         "last_7": _hours(minutes_last_7),
         "devlogs_last_7": devlogs_last_7,
         "this_week": _hours(minutes_this_week),
-        "devlogs_this_week": journals_this_week.count(),
+        "devlogs_this_week": journal_counts["devlogs_this_week"],
         "builders_this_week": builders_this_week,
         "weekly_builders": weekly_builder_rows,
         "week_start": week_start_day,
         "challenge": _hours(minutes_challenge),
-        "devlogs_challenge": journals_challenge.count(),
-        "builders_challenge": journals_challenge.values("project__owner").distinct().count(),
+        "devlogs_challenge": journal_counts["devlogs_challenge"],
+        "builders_challenge": journal_counts["builders_challenge"],
         "challenge_start": weeks.start_date(),
         "challenge_end": weeks.ends_at().date() - timedelta(days=1),
         "all_time": _hours(total_time_minutes),
@@ -1031,18 +1054,27 @@ def build_metrics(now, approvals_since=None):
         ),
     }
 
-    total_projects = Project.objects.count()
-    active_projects = Project.objects.filter(deleted=False).count()
-    deleted_projects = Project.objects.filter(deleted=True).count()
-    locked_projects = Project.objects.filter(locked=True, deleted=False).count()
-    projects_last_7 = Project.objects.filter(created_at__gte=last_7).count()
-    projects_last_30 = Project.objects.filter(created_at__gte=last_30).count()
-    projects_with_ships = (
-        Project.objects.filter(ships__isnull=False).distinct().count()
+    project_counts = Project.objects.aggregate(
+        n_total=Count("id"),
+        n_active=Count("id", filter=Q(deleted=False)),
+        n_deleted=Count("id", filter=Q(deleted=True)),
+        n_locked=Count("id", filter=Q(locked=True, deleted=False)),
+        n_last_7=Count("id", filter=Q(created_at__gte=last_7)),
+        n_last_30=Count("id", filter=Q(created_at__gte=last_30)),
     )
-    projects_no_ship = active_projects - (
-        Project.objects.filter(deleted=False, ships__isnull=False).distinct().count()
+    total_projects = project_counts["n_total"]
+    active_projects = project_counts["n_active"]
+    deleted_projects = project_counts["n_deleted"]
+    locked_projects = project_counts["n_locked"]
+    projects_last_7 = project_counts["n_last_7"]
+    projects_last_30 = project_counts["n_last_30"]
+    # Joined onto ships, so each project is counted once however many it has.
+    shipped_counts = Project.objects.filter(ships__isnull=False).aggregate(
+        any=Count("id", distinct=True),
+        live=Count("id", filter=Q(deleted=False), distinct=True),
     )
+    projects_with_ships = shipped_counts["any"]
+    projects_no_ship = active_projects - shipped_counts["live"]
 
     editor_counts = {}
     for url in Project.objects.filter(deleted=False).values_list("editor_model_url", flat=True):
@@ -1071,26 +1103,22 @@ def build_metrics(now, approvals_since=None):
         "avg_project_display": format_minutes(avg_project_minutes),
     }
 
-    total_ships = Ship.objects.count()
-    ships_last_7 = Ship.objects.filter(created_at__gte=last_7).count()
-    ships_last_30 = Ship.objects.filter(created_at__gte=last_30).count()
     # Calendar windows, cut in the program's zone like every other "today" and
     # "this week" here. The month starts from the local date for the same DST
     # reason week_start does.
     month_start = datetime.combine(today.replace(day=1), time.min, tzinfo=timezone.get_current_timezone())
     # Each window runs up to `now`: build_metrics can be asked about a moment
     # other than the present, and a ship made after it isn't in its "today".
-    so_far = Ship.objects.filter(created_at__lte=now)
-    ships_today = so_far.filter(created_at__gte=today_start)
-    ships_this_week = so_far.filter(created_at__gte=week_start)
-    ships_this_month = so_far.filter(created_at__gte=month_start)
-    ships_challenge = Ship.objects.filter(
-        created_at__gte=weeks.starts_at(), created_at__lt=weeks.ends_at()
-    )
+    so_far = Q(created_at__lte=now)
+    ship_windows = {
+        "today": so_far & Q(created_at__gte=today_start),
+        "this_week": so_far & Q(created_at__gte=week_start),
+        "this_month": so_far & Q(created_at__gte=month_start),
+        "challenge": Q(created_at__gte=weeks.starts_at(), created_at__lt=weeks.ends_at()),
+    }
     # One bar per program week, by when the ship was made. Weeks that haven't
-    # opened yet are left off rather than drawn as zeros. Every week is
-    # counted in one query, each over its own bounds, since an extended week
-    # can run into the next.
+    # opened yet are left off rather than drawn as zeros. Each week is counted
+    # over its own bounds, since an extended week can run into the next.
     live_week = weeks.current_week(now)
     opened_weeks = [
         (index, opens, closes)
@@ -1098,15 +1126,33 @@ def build_metrics(now, approvals_since=None):
         for opens, closes in [weeks.week_bounds(index)]
         if opens <= now
     ]
-    week_ship_counts = Ship.objects.aggregate(**{
-        f"week_{index}": Count("id", filter=Q(created_at__gte=opens, created_at__lt=closes))
-        for index, opens, closes in opened_weeks
-    }) if opened_weeks else {}
+    # Every ship count on the page, the windows above and each program week,
+    # in one query.
+    ship_counts = Ship.objects.aggregate(
+        total=Count("id"),
+        last_7=Count("id", filter=Q(created_at__gte=last_7)),
+        last_30=Count("id", filter=Q(created_at__gte=last_30)),
+        finalized_challenge=Count(
+            "id", filter=ship_windows["challenge"] & Q(status=Ship.ShipStatus.FINALIZED)
+        ),
+        **{key: Count("id", filter=when) for key, when in ship_windows.items()},
+        **{
+            f"shippers_{key}": Count("project__owner", filter=when, distinct=True)
+            for key, when in ship_windows.items()
+        },
+        **{
+            f"week_{index}": Count("id", filter=Q(created_at__gte=opens, created_at__lt=closes))
+            for index, opens, closes in opened_weeks
+        },
+    )
+    total_ships = ship_counts["total"]
+    ships_last_7 = ship_counts["last_7"]
+    ships_last_30 = ship_counts["last_30"]
     ships_per_week = []
     for index, _opens, _closes in opened_weeks:
         row = {
             "label": weeks.week_label(index),
-            "value": week_ship_counts[f"week_{index}"],
+            "value": ship_counts[f"week_{index}"],
         }
         if index == live_week:
             row["sub"] = "so far"
@@ -1148,17 +1194,24 @@ def build_metrics(now, approvals_since=None):
     # rejected ship's lapses stay attached to it and are paid by the next one,
     # so they count as shipped here.
     shipped_journals = Journal.objects.filter(ship__isnull=False)
-    shipped_minutes = tracked_minutes_for_journals(shipped_journals)
+    # Shipped footage by where each ship stands now, summed once; the totals
+    # below and the by-status chart further down are all read off it, each
+    # floored to minutes on its own as tracked_minutes_for_journals would.
+    shipped_seconds_by_status = dict(
+        Timelapse.objects.filter(journal__ship__isnull=False)
+        .values_list("journal__ship__status")
+        .order_by()
+        .annotate(total=Sum("tracked_seconds"))
+    )
+    shipped_minutes = sum(n or 0 for n in shipped_seconds_by_status.values()) // 60
     # The shipped hours still waiting on a reviewer, across every queue the
     # pipeline chart counts.
-    queued_journals = shipped_journals.filter(ship__status__in=[
-        Ship.ShipStatus.T1_QUEUE, Ship.ShipStatus.T2_QUEUE, Ship.ShipStatus.T3_QUEUE,
-    ])
-    queued_minutes = tracked_minutes_for_journals(queued_journals)
+    queued_statuses = [Ship.ShipStatus.T1_QUEUE, Ship.ShipStatus.T2_QUEUE, Ship.ShipStatus.T3_QUEUE]
+    queued_minutes = sum(shipped_seconds_by_status.get(status) or 0 for status in queued_statuses) // 60
     # The same hours tier by tier, so a pile-up at one desk isn't hidden in
     # the total.
     queued_hours_by_tier = [
-        {"label": name, "hours": _hours(tracked_minutes_for_journals(queued_journals.filter(ship__status=status)))}
+        {"label": name, "hours": _hours((shipped_seconds_by_status.get(status) or 0) // 60)}
         for _key, name, status in QUEUE_TIERS
     ]
     # The same queues read as what Airtable would be told rather than as
@@ -1168,21 +1221,26 @@ def build_metrics(now, approvals_since=None):
     # the desks see it: a T1 ship with lapses still unreviewed isn't on the T1
     # desk yet, and its footage is counted whole, since nothing has been cut
     # from it. Deleted projects are left out, as the desks leave them out.
-    live_ships = Ship.objects.filter(project__deleted=False)
-    t1_ships = live_ships.filter(status=Ship.ShipStatus.T1_QUEUE)
-    t1_cleared = timelapse_cleared_ships(t1_ships)
-    queued_airtable_stages = [
-        ("Held for timelapse review", t1_ships.exclude(pk__in=t1_cleared)),
-        ("T1 review", t1_cleared),
-        ("T2 review", live_ships.filter(status=Ship.ShipStatus.T2_QUEUE)),
-        ("Fraud (T3)", live_ships.filter(status=Ship.ShipStatus.T3_QUEUE)),
-    ]
+    # Projected once over every queued ship, then split into the stages.
+    queued_ships = Ship.objects.filter(project__deleted=False, status__in=queued_statuses)
+    projected = _projected_airtable_minutes(queued_ships)
+    t1_cleared = set(
+        timelapse_cleared_ships(queued_ships.filter(status=Ship.ShipStatus.T1_QUEUE))
+        .values_list("id", flat=True)
+    )
+    stage_ship_ids = defaultdict(list)
+    for ship_id, status in queued_ships.values_list("id", "status"):
+        if status == Ship.ShipStatus.T1_QUEUE:
+            stage = "T1 review" if ship_id in t1_cleared else "Held for timelapse review"
+        else:
+            stage = "T2 review" if status == Ship.ShipStatus.T2_QUEUE else "Fraud (T3)"
+        stage_ship_ids[stage].append(ship_id)
     queued_airtable_rows = []
     queued_airtable_minutes = 0
-    for label, stage_ships in queued_airtable_stages:
-        minutes = _projected_airtable_minutes(stage_ships)
+    for label in ("Held for timelapse review", "T1 review", "T2 review", "Fraud (T3)"):
+        minutes = sum(projected[ship_id] for ship_id in stage_ship_ids[label])
         queued_airtable_minutes += minutes
-        n = stage_ships.count()
+        n = len(stage_ship_ids[label])
         queued_airtable_rows.append({
             "label": label,
             "value": _hours(minutes),
@@ -1192,12 +1250,6 @@ def build_metrics(now, approvals_since=None):
 
     # The shipped hours split by where each ship stands now, so the cards
     # above can be read off it: every shipped lapse lands in exactly one row.
-    shipped_seconds_by_status = dict(
-        Timelapse.objects.filter(journal__ship__isnull=False)
-        .values_list("journal__ship__status")
-        .order_by()
-        .annotate(total=Sum("tracked_seconds"))
-    )
     shipped_devlogs_by_status = dict(
         shipped_journals.values_list("ship__status").order_by().annotate(n=Count("id"))
     )
@@ -1276,7 +1328,7 @@ def build_metrics(now, approvals_since=None):
         "airtable_unsent": finalized_ships - len(pushed_ship_ids),
         "airtable_unsent_hours": round(finalized_hours - airtable_hours, 1),
         "shipped_hours": _hours(shipped_minutes),
-        "shipped_devlogs": shipped_journals.count(),
+        "shipped_devlogs": sum(shipped_devlogs_by_status.values()),
         "finalized_hours": finalized_hours,
         "shipped_projects": len(shipped_project_ids),
         "avg_hours_per_shipped_project": avg_shipped_hours(shipped_project_ids),
@@ -1285,16 +1337,16 @@ def build_metrics(now, approvals_since=None):
         "avg_finalized_hours_per_t3_approved_project": avg_hours_t3_approved_finalized,
         "last_7": ships_last_7,
         "last_30": ships_last_30,
-        "today": ships_today.count(),
-        "this_week": ships_this_week.count(),
-        "shippers_this_week": ships_this_week.values("project__owner").distinct().count(),
+        "today": ship_counts["today"],
+        "this_week": ship_counts["this_week"],
+        "shippers_this_week": ship_counts["shippers_this_week"],
         "week_start": week_start_day,
-        "this_month": ships_this_month.count(),
-        "shippers_this_month": ships_this_month.values("project__owner").distinct().count(),
+        "this_month": ship_counts["this_month"],
+        "shippers_this_month": ship_counts["shippers_this_month"],
         "month_start": today.replace(day=1),
-        "challenge": ships_challenge.count(),
-        "shippers_challenge": ships_challenge.values("project__owner").distinct().count(),
-        "finalized_challenge": ships_challenge.filter(status=Ship.ShipStatus.FINALIZED).count(),
+        "challenge": ship_counts["challenge"],
+        "shippers_challenge": ship_counts["shippers_challenge"],
+        "finalized_challenge": ship_counts["finalized_challenge"],
         "challenge_start": weeks.start_date(),
         "challenge_end": weeks.ends_at().date() - timedelta(days=1),
         "avg_per_day": _avg(ships_last_30, WINDOW_DAYS),
@@ -1308,7 +1360,7 @@ def build_metrics(now, approvals_since=None):
         "backlog": backlog,
         "queued_hours_by_tier": queued_hours_by_tier,
         "queued_hours": _hours(queued_minutes),
-        "queued_devlogs": queued_journals.count(),
+        "queued_devlogs": sum(shipped_devlogs_by_status.get(status, 0) for status in queued_statuses),
         "queued_airtable_hours": _hours(queued_airtable_minutes),
         "queued_airtable_by_stage": queued_airtable_rows,
         # Everything Airtable could still be sent: the queues as they'd pass,
@@ -1409,13 +1461,19 @@ def build_metrics(now, approvals_since=None):
     # Read once for the whole page: the baller share, the quota chart, the
     # desk charts and the role counts all work from the same grants.
     holders = _permission_holders()
+    reviewer_names = _reviewer_names()
     ballers = {uid for uid, codename in holders if codename == "baller"}
     # The headline covers TREND_DAYS; the "_week" figure covers the last 7.
     baller_share = {"days": TREND_DAYS}
+    windows = (("", TREND_DAYS), ("_week", 7))
     for key, model in (("t1", T1), ("t2", T2)):
-        for suffix, days in (("", TREND_DAYS), ("_week", 7)):
-            recent = model.objects.filter(reviewed_at__gt=now - timedelta(days=days), reviewed_at__lte=now)
-            baller_share[key + suffix] = _pct(recent.filter(reviewer__in=ballers).count(), recent.count())
+        counts = model.objects.filter(reviewed_at__lte=now).aggregate(**{
+            f"{part}{suffix}": Count("id", filter=Q(reviewed_at__gt=now - timedelta(days=days), **extra))
+            for suffix, days in windows
+            for part, extra in (("all", {}), ("ballers", {"reviewer__in": ballers}))
+        })
+        for suffix, _days in windows:
+            baller_share[key + suffix] = _pct(counts[f"ballers{suffix}"], counts[f"all{suffix}"])
 
     reviews_stats = {
         "baller_share": baller_share,
@@ -1444,8 +1502,8 @@ def build_metrics(now, approvals_since=None):
         "top_t2": reviewer_leaderboard("t2_reviews"),
         "top_t3": reviewer_leaderboard("t3_reviews"),
         "behind_on_quota": _behind_on_quota(now, holders),
-        "desk_reviews": _desk_reviews(now, today, holders),
-        "next_tier_approval": _next_tier_approval(now, approvals_since),
+        "desk_reviews": _desk_reviews(now, today, holders, reviewer_names),
+        "next_tier_approval": _next_tier_approval(now, reviewer_names, approvals_since),
         "avg_reviews_to_pass_t3": avg_reviews_to_pass_t3,
         "avg_reviews_to_pass_t3_projects": avg_reviews_to_pass_t3_projects,
     }
@@ -1467,15 +1525,14 @@ def build_metrics(now, approvals_since=None):
     pending_orders = order_counts.get(Order.OrderStatus.PENDING, 0)
     # Reviewer shop orders are priced in review work, not pearls.
     pearl_orders = Order.objects.exclude(item__kind=Item.Kind.REVIEWER)
-    pending_value = (
-        pearl_orders.filter(status=Order.OrderStatus.PENDING).aggregate(t=Sum("cost"))["t"] or 0
+    pearl_totals = pearl_orders.aggregate(
+        pending=Sum("cost", filter=Q(status=Order.OrderStatus.PENDING)),
+        fulfilled=Sum("cost", filter=Q(status=Order.OrderStatus.FULFILLED)),
+        refunded=Sum("cost", filter=Q(status=Order.OrderStatus.REFUNDED)),
     )
-    layers_spent = (
-        pearl_orders.filter(status=Order.OrderStatus.FULFILLED).aggregate(t=Sum("cost"))["t"] or 0
-    )
-    refunded_layers = (
-        pearl_orders.filter(status=Order.OrderStatus.REFUNDED).aggregate(t=Sum("cost"))["t"] or 0
-    )
+    pending_value = pearl_totals["pending"] or 0
+    layers_spent = pearl_totals["fulfilled"] or 0
+    refunded_layers = pearl_totals["refunded"] or 0
 
     top_items = add_bars([
         {"label": row["item__name"], "value": row["n"], "sub": f'{row["q"] or 0} qty'}

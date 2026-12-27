@@ -20,11 +20,12 @@ decision can take up to the TTL to show.
 
 from django import template
 from django.core.cache import cache
+from django.db.models import Count, Q
 from django.urls import reverse
 from django.utils.html import format_html
 from django.utils.safestring import mark_safe
 
-from ..models import Order
+from ..models import Order, Ship
 from ..views.admin.queue import (
     PENDING_COUNT_KEYS, PENDING_COUNT_TTL, PENDING_COUNTS_CACHE_KEY, QUEUES,
 )
@@ -42,9 +43,33 @@ def pending_count(key):
     The review desks answer with their own queue — the same set `next` walks —
     so a badge can never disagree with the page it links to.
     """
-    if key == "fulfillment":
-        return Order.objects.filter(status=Order.OrderStatus.PENDING).count()
-    return QUEUES[key].pending().count()
+    return pending_counts((key,))[key]
+
+
+# The desks whose queues are ships, counted together by pending_counts.
+SHIP_DESKS = ("t1", "t2", "t3")
+
+
+def pending_counts(keys=PENDING_COUNT_KEYS):
+    """{desk: pending_count(desk)} for each of `keys`.
+
+    The ship desks are counted in one query, each over its own queue as a
+    subquery, so every desk still answers with exactly the set its page
+    walks; the others are a query each.
+    """
+    counts = {}
+    ship_keys = [key for key in keys if key in SHIP_DESKS]
+    if ship_keys:
+        counts.update(Ship.objects.aggregate(**{
+            key: Count("id", filter=Q(pk__in=QUEUES[key].pending().values("pk")))
+            for key in ship_keys
+        }))
+    for key in keys:
+        if key == "fulfillment":
+            counts[key] = Order.objects.filter(status=Order.OrderStatus.PENDING).count()
+        elif key not in SHIP_DESKS:
+            counts[key] = QUEUES[key].pending().count()
+    return counts
 
 
 def cached_pending_count(key, request=None):
@@ -58,7 +83,7 @@ def cached_pending_count(key, request=None):
     if counts is None:
         counts = cache.get(PENDING_COUNTS_CACHE_KEY)
         if counts is None or set(counts) != set(PENDING_COUNT_KEYS):
-            counts = {desk: pending_count(desk) for desk in PENDING_COUNT_KEYS}
+            counts = pending_counts()
             cache.set(PENDING_COUNTS_CACHE_KEY, counts, PENDING_COUNT_TTL)
         if request is not None:
             request._pending_counts = counts

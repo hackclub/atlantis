@@ -146,7 +146,7 @@ def _all_shipped_timelapses():
 	)
 
 
-def shipped_ledger(user=None):
+def shipped_ledger(user=None, extensions=None):
 	"""{user id: ({week: shipped seconds}, {week: finalized seconds})}.
 
 	What the end of the program is judged on: time on shipped journals, by
@@ -157,14 +157,19 @@ def shipped_ledger(user=None):
 	in the buffer after a week goes to that week, since a session that ran
 	past midnight was that week's work. Nothing on a locked project counts
 	(_all_shipped_timelapses). Someone with an extension has their last week
-	cut at their own end. `user` narrows it to one person.
+	cut at their own end. `user` narrows it to one person. `extensions` is
+	extension_days_by_user(), for a caller that has already read it.
 	"""
 	timelapses = _all_shipped_timelapses()
-	extensions = FinalWeekExtension.objects.all()
 	if user is not None:
 		timelapses = timelapses.filter(owner=user)
-		extensions = extensions.filter(user=user)
-	extra = dict(extensions.values_list("user", "days"))
+	if extensions is not None:
+		extra = extensions
+	else:
+		rows = FinalWeekExtension.objects.all()
+		if user is not None:
+			rows = rows.filter(user=user)
+		extra = dict(rows.values_list("user", "days"))
 	removed = _removed_seconds(timelapses)
 	# {owner: {week: [shipped tracked, shipped cut, finalized tracked, finalized cut]}}
 	sums = {}
@@ -1114,7 +1119,7 @@ def _ledger():
 def _standings_for(user_ids, tracked, savers, overrides, makeup, removed, extensions, now):
 	now = now or timezone.now()
 	calendars = _Calendars(now)
-	shipped = shipped_ledger()
+	shipped = shipped_ledger(extensions=extensions)
 	return {
 		owner: _build_standing(
 			tracked.get(owner, ({}, {})), savers.get(owner, {}), overrides.get(owner, {}), now,

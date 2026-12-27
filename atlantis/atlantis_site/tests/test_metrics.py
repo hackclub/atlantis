@@ -1,6 +1,8 @@
 """Presence tracking, and the activity/time figures the metrics page draws."""
 
 import os
+import re
+from collections import Counter
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from io import StringIO
@@ -19,12 +21,13 @@ from django.urls import reverse
 from django.utils import timezone
 
 from .. import challenge, weeks
-from ..models import ActiveDay, AirtableSubmission, Journal, Ship, T1, T2, T3, MetricsSnapshot, Profile, SaverCredit, TimelapseReview
+from ..models import ActiveDay, AirtableSubmission, AuditLog, FinalWeekExtension, Item, Journal, Order, Ship, T1, T2, T3, MetricsSnapshot, Profile, SaverCredit, TimelapseReview
 from ..presence import WRITE_EVERY, record_seen
 from ..views.admin.metrics import build_metrics, build_streak_stats
 from .base import (
 	BaseTestCase,
 	approve_timelapse,
+	during_week,
 	grant_perms,
 	make_journal,
 	make_project,
@@ -239,6 +242,77 @@ class MetricsActivityTests(BaseTestCase):
 
 
 @patch.dict(os.environ, DEFAULT_PFP_ENV)
+def _query_shape(sql):
+	"""A query with its literal values blanked, so the same query run over
+	different ids or dates reads as one shape."""
+	sql = re.sub(r"'(?:[^']|'')*'", "?", sql)
+	sql = re.sub(r"\b\d+(?:\.\d+)?\b", "?", sql)
+	return re.sub(r"\(\?(?:, \?)*\)", "(?)", sql)
+
+
+@during_week(3)
+class MetricsQueryCountTests(BaseTestCase):
+	def test_loading_the_page_runs_no_query_twice(self):
+		"""Every kind of row the page reads, so each section runs its queries,
+		then one load of the page: no query may repeat with only its values
+		changed. The cache table is left out, because the presence middleware
+		and the nav badges each read their own key from it."""
+		cache.clear()
+		organizer = grant_perms(make_user("organizer", slack_id="U0ORG"), "organizer")
+		reviewers_group = Group.objects.create(name="reviewers")
+		reviewers_group.permissions.add(*Permission.objects.filter(
+			content_type__app_label="atlantis_site", codename__in=["t1_review", "t2_review"],
+		))
+		reviewers = []
+		for n in range(3):
+			reviewer = grant_perms(
+				make_user(f"reviewer{n}", slack_id=f"UR{n}"),
+				"t1_review", "t2_review", "t3_review", "timelapse_review", *(["baller"] if n == 0 else []),
+			)
+			reviewer.groups.add(reviewers_group)
+			reviewers.append(reviewer)
+		item = Item.objects.create(name="Thing", description="x", cost=5)
+		now = timezone.now()
+		statuses = list(Ship.ShipStatus.values)
+		for n in range(len(statuses) * 2):
+			builder = make_user(f"builder{n}", slack_id=f"U{n}")
+			project = make_project(builder)
+			for age in (0, 2, 9, 35):
+				journal = make_journal(project, time_spent=30 + n)
+				Journal.objects.filter(pk=journal.pk).update(created_at=now - timedelta(days=age))
+				if age % 2:
+					approve_timelapse(journal, reviewer=reviewers[1])
+			ship = make_ship(project, status=statuses[n % len(statuses)], journal_minutes=(60, 90))
+			Ship.objects.filter(pk=ship.pk).update(created_at=now - timedelta(days=n))
+			T1.objects.create(ship=ship, reviewer=reviewers[n % 3], feedback="", internal_notes="", approved=bool(n % 2))
+			T2.objects.create(ship=ship, reviewer=reviewers[(n + 1) % 3], feedback="ok", justification="ok", deductions=n)
+			if ship.status == Ship.ShipStatus.FINALIZED:
+				T3.objects.create(ship=ship, reviewer=reviewers[2], decision=T3.Decision.APPROVE, payout_time=100, airtable_time=100)
+				AirtableSubmission.objects.create(ship=ship, record_id=f"rec{n}")
+			Order.objects.create(
+				owner=builder, item=item, fulfiller=organizer,
+				status=Order.OrderStatus.FULFILLED if n % 2 else Order.OrderStatus.PENDING,
+			)
+			AuditLog.objects.create(actor=organizer, action="t1_decision")
+		FinalWeekExtension.objects.create(user=reviewers[0], days=2)
+		make_ship(
+			make_project(make_user("held", slack_id="UH")),
+			status=Ship.ShipStatus.T1_QUEUE, journal_minutes=(50,), timelapse_approved=False,
+		)
+		self.client.force_login(organizer)
+
+		with CaptureQueriesContext(connection) as queries:
+			response = self.client.get(reverse("metrics"))
+
+		self.assertEqual(response.status_code, 200)
+		shapes = Counter(
+			_query_shape(q["sql"]) for q in queries.captured_queries
+			if '"atlantis_cache"' not in q["sql"]
+		)
+		repeated = {shape: n for shape, n in shapes.items() if n > 1}
+		self.assertEqual(repeated, {}, "\n".join(repeated))
+
+
 class MetricsHoursTests(BaseTestCase):
 	def setUp(self):
 		super().setUp()
