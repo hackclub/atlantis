@@ -661,11 +661,13 @@ def session_ids(queue_key, narrowing, user=None):
     return [row.id for row in narrow_rows(queue_key, rows, narrowing)]
 
 
-def next_item_id(queue_key, skip_ids=(), user=None, items=None, narrowing=None):
+def next_item_id(queue_key, skip_ids=(), user=None, items=None, narrowing=None, table_ids=None):
     """The next item to work: first unskipped, unclaimed thing in the queue.
 
     `items` narrows the search to part of the queue; it defaults to all of it.
     `narrowing` narrows it to a desk's table, and walks it in the table's order.
+    `table_ids` is that table's `session_ids`, when the caller has already
+    built it, so a page doesn't build the whole table twice.
     """
     queue = QUEUES[queue_key]
     if items is None:
@@ -676,7 +678,9 @@ def next_item_id(queue_key, skip_ids=(), user=None, items=None, narrowing=None):
     ids = list(items.values_list("id", flat=True))
     if narrowing is not None:
         allowed = set(ids)
-        ids = [item_id for item_id in session_ids(queue_key, narrowing, user) if item_id in allowed]
+        if table_ids is None:
+            table_ids = session_ids(queue_key, narrowing, user)
+        ids = [item_id for item_id in table_ids if item_id in allowed]
     claims = claims_for(queue_key, ids)
     for item_id in ids:
         if item_id in skip_ids:
@@ -1280,11 +1284,14 @@ def review_context(request, queue_key, item, claimable=True, waiting_since=None,
         "heartbeat_seconds": CLAIM_HEARTBEAT_SECONDS,
         "age_display": age_display(waiting_since or item.created_at),
         "age_bucket": age_bucket(waiting_since or item.created_at, queue.sla_days),
-        "prefetch": prefetch_context(queue_key, item, skip_ids, request.user, narrowing, claimable),
+        "prefetch": prefetch_context(
+            queue_key, item, skip_ids, request.user, narrowing, claimable,
+            None if narrowing is None else ids,
+        ),
     }
 
 
-def prefetch_context(queue_key, item, skip_ids, user, narrowing, claimable):
+def prefetch_context(queue_key, item, skip_ids, user, narrowing, claimable, table_ids):
     """What root/_rv_prefetch.html tells prefetch.js: the ship on screen,
     whose prefetched files the browser keeps while it is reviewed, and, only
     while working the queue, the next ship and what to fetch for it. A page
@@ -1293,11 +1300,11 @@ def prefetch_context(queue_key, item, skip_ids, user, narrowing, claimable):
         return {}
     context = {"item": f"ship-{item.id}"}
     if claimable:
-        context.update(next_project_prefetch(queue_key, skip_ids + [item.id], user, narrowing))
+        context.update(next_project_prefetch(queue_key, skip_ids + [item.id], user, narrowing, table_ids))
     return context
 
 
-def next_project_prefetch(queue_key, skip_ids, user, narrowing):
+def next_project_prefetch(queue_key, skip_ids, user, narrowing, table_ids):
     """What the page fetches ahead for the project Skip or a decision opens
     next, so its CAD card has what it needs by the time the reviewer gets
     there. `skip_ids` is the list Skip carries, the current item included.
@@ -1308,7 +1315,7 @@ def next_project_prefetch(queue_key, skip_ids, user, narrowing):
     """
     if queue_key not in SHIP_STATUS_FOR:
         return {}
-    ship_id = next_item_id(queue_key, skip_ids, user, narrowing=narrowing)
+    ship_id = next_item_id(queue_key, skip_ids, user, narrowing=narrowing, table_ids=table_ids)
     if ship_id is None:
         return {}
     project = Project.objects.filter(ships__id=ship_id).only("id", "editor_model_url").first()
