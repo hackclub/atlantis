@@ -169,12 +169,20 @@ async function fetchJson(url) {
 async function prefetchOnshape(item, url) {
     const doc = await fetchJson(url);
     if (!doc || !doc.body.tabs?.length) return;
-    // The tab the card opens on first, as onshape_plugin.js picks it.
-    const tab = doc.body.tabs.find((t) => t.id === doc.body.start) || doc.body.tabs[0];
-    const parts = await fetchJson(tab.url);
     await keep(item, url, doc.response);
-    // A tab with parts Onshape was slow on is fetched again by the card.
-    if (parts && !parts.body.pending) await keep(item, tab.url, parts.response);
+    // Every Part Studio and Assembly (the only tabs the document answer
+    // lists), the one the card opens on first, as onshape_plugin.js picks it.
+    // One at a time, so the reads the site makes of Onshape for the next
+    // project never crowd out those for the one on screen.
+    const { tabs, start } = doc.body;
+    const first = tabs.find((t) => t.id === start) || tabs[0];
+    for (const tab of [first, ...tabs.filter((t) => t !== first)]) {
+        try {
+            const parts = await fetchJson(tab.url);
+            // A tab with parts Onshape was slow on is fetched again by the card.
+            if (parts && !parts.body.pending) await keep(item, tab.url, parts.response);
+        } catch { /* the card fetches this tab itself */ }
+    }
 }
 
 function canMesh() {
