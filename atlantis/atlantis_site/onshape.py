@@ -1243,7 +1243,7 @@ def part_studio_history(caller, ref, tab):
 	for where they lie. Sketches and planes are a nicety, so a failed read
 	leaves them out (saying so for sketches) rather than failing the feature
 	list."""
-	key = f"onshape:history:2:{ref['did']}:{tab['id']}:{tab['microversion'] or ref['wvmid']}"
+	key = f"onshape:history:3:{ref['did']}:{tab['id']}:{tab['microversion'] or ref['wvmid']}"
 	cached = _remembered(key)
 	if cached is not None:
 		return cached
@@ -1283,7 +1283,10 @@ _SKETCH_LIMIT = 300_000
 
 
 def _sketch_point(value):
-	"""[x, y, z] as the sketches call gives it, or None."""
+	"""[x, y, z] as the sketches call gives it, or None: {"x", "y", "z"}, or a
+	list before version 7 of the API."""
+	if isinstance(value, dict):
+		value = [value.get(axis) for axis in "xyz"]
 	if isinstance(value, (list, tuple)) and len(value) == 3 and all(isinstance(v, (int, float)) for v in value):
 		return [float(v) for v in value]
 	return None
@@ -1305,12 +1308,18 @@ def _arc_sweep(entity, out, along, centre, end, radius):
 	return sweep if sweep > 1e-9 else sweep + 2 * math.pi
 
 
+def _sketch_kind(entity):
+	"""What a sketch entity is, as "linesegment": Onshape has written these as
+	lineSegment and, elsewhere in its API, as LINE_SEGMENT."""
+	return str(entity.get("entityType") or "").replace("_", "").lower()
+
+
 def _curve_points(entity):
 	"""Points along one sketch curve, in metres in the Part Studio's frame
 	(the sketches call gives them that way with output3D)."""
-	kind = entity.get("entityType")
+	kind = _sketch_kind(entity)
 	start, end = _sketch_point(entity.get("startPoint")), _sketch_point(entity.get("endPoint"))
-	if kind == "lineSegment":
+	if kind in ("linesegment", "line"):
 		return [start, end] if start and end else []
 	if kind in ("circle", "arc"):
 		centre, tangent, radius = _sketch_point(entity.get("center")), _sketch_point(entity.get("startVector")), entity.get("radius")
@@ -1337,7 +1346,9 @@ def _curve_points(entity):
 def _sketches(answer):
 	"""Each sketch as its name, its curves as line pieces in centimetres
 	(x1, y1, z1, x2, y2, z2, ...) and where each curve's pieces start, as
-	the viewer draws a sketch. Construction curves are left out."""
+	the viewer draws a sketch. Construction curves are left out. Version 7 of
+	the API renamed a sketch's "sketch" to "name" and its "geomEntities" to
+	"entities"; either is read."""
 	out = []
 	total = 0
 	for sketch in (answer or {}).get("sketches") or []:
@@ -1345,8 +1356,8 @@ def _sketches(answer):
 			continue
 		lines = []
 		starts = []
-		for entity in sketch.get("geomEntities") or []:
-			if not isinstance(entity, dict) or entity.get("isConstruction") or entity.get("entityType") == "point":
+		for entity in sketch.get("entities") or sketch.get("geomEntities") or []:
+			if not isinstance(entity, dict) or entity.get("isConstruction") or _sketch_kind(entity) == "point":
 				continue
 			points = _curve_points(entity)
 			if len(points) < 2:
@@ -1359,7 +1370,7 @@ def _sketches(answer):
 		total += len(lines)
 		if total > _SKETCH_LIMIT:
 			break
-		out.append({"name": str(sketch.get("sketch") or ""), "lines": lines, "starts": starts})
+		out.append({"name": str(sketch.get("name") or sketch.get("sketch") or ""), "lines": lines, "starts": starts})
 	return out
 
 

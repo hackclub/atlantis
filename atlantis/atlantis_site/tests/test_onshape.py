@@ -150,8 +150,8 @@ class OnshapePreviewTests(BaseTestCase):
 
 	def test_the_feature_list_brings_the_sketches_or_says_they_failed(self):
 		self.connect()
-		sketches = {"sketches": [{"sketch": "Sketch 1", "geomEntities": [
-			{"entityType": "lineSegment", "startPoint": [0, 0, 0], "endPoint": [0.01, 0, 0]},
+		sketches = {"sketches": [{"name": "Sketch 1", "entities": [
+			{"entityType": "lineSegment", "startPoint": _vector(0, 0, 0), "endPoint": _vector(0.01, 0, 0)},
 		]}]}
 		url = reverse("onshape_features", args=[self.project.id, PS])
 		for given, names, failed in ((onshape.OnshapeError("slow", "late"), [], True), (sketches, ["Sketch 1"], False)):
@@ -353,17 +353,20 @@ class OnshapeAppearanceTests(BaseTestCase):
 		self.assertAlmostEqual(normals[2], 1.0)
 
 	def test_sketch_curves_are_drawn_as_line_pieces(self):
-		answer = {"sketches": [{"sketch": "Sketch 1", "geomEntities": [
-			{"entityType": "point", "point": [0, 0, 0]},
-			{"entityType": "lineSegment", "startPoint": [0, 0, 0], "endPoint": [0.01, 0, 0]},
-			{"entityType": "circle", "center": [0, 0, 0], "radius": 0.01, "startPoint": [0.01, 0, 0], "startVector": [0, 1, 0]},
-			{"entityType": "lineSegment", "isConstruction": True, "startPoint": [0, 0, 0], "endPoint": [0, 0.01, 0]},
-		]}]}
-		sketch = onshape._sketches(answer)[0]
-		self.assertEqual(sketch["name"], "Sketch 1")
-		self.assertEqual(sketch["starts"], [0, 1])
-		self.assertEqual(len(sketch["lines"]) // 6, 1 + onshape.SKETCH_SEGMENTS)
-		self.assertAlmostEqual(sketch["lines"][3], 1.0)
+		# As the API has them now, and as it had them before its version 7.
+		for name, entities, vector in (("name", "entities", _vector), ("sketch", "geomEntities", lambda *point: list(point))):
+			answer = {"sketches": [{name: "Sketch 1", entities: [
+				{"entityType": "point", "point": vector(0, 0, 0)},
+				{"entityType": "lineSegment", "startPoint": vector(0, 0, 0), "endPoint": vector(0.01, 0, 0)},
+				{"entityType": "circle", "center": vector(0, 0, 0), "radius": 0.01, "startPoint": vector(0.01, 0, 0), "startVector": vector(0, 1, 0)},
+				{"entityType": "lineSegment", "isConstruction": True, "startPoint": vector(0, 0, 0), "endPoint": vector(0, 0.01, 0)},
+			]}]}
+			with self.subTest(entities=entities):
+				sketch = onshape._sketches(answer)[0]
+				self.assertEqual(sketch["name"], "Sketch 1")
+				self.assertEqual(sketch["starts"], [0, 1])
+				self.assertEqual(len(sketch["lines"]) // 6, 1 + onshape.SKETCH_SEGMENTS)
+				self.assertAlmostEqual(sketch["lines"][3], 1.0)
 
 	def test_an_arc_without_its_length_takes_its_angle_from_its_ends(self):
 		arc = {"entityType": "arc", "center": [0, 0, 0], "radius": 1, "startPoint": [1, 0, 0],
@@ -372,6 +375,10 @@ class OnshapeAppearanceTests(BaseTestCase):
 		# Setting off downwards, it goes the long way round: three quarters.
 		self.assertAlmostEqual(points[len(points) // 2][0], -0.7071, places=3)
 		self.assertAlmostEqual(points[-1][1], 1.0)
+
+
+def _vector(x, y, z):
+	return {"btType": "BTVector3d-389", "x": x, "y": y, "z": z}
 
 
 def _entity(occurrence, origin, z):
