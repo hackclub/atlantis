@@ -332,6 +332,10 @@ class Profile(models.Model):
 	# remind_review_streak for anyone who reviewed before this existed.
 	timezone = models.CharField(max_length=64, blank=True, default="")
 
+	# Whether a reviewer is DM'd when a later tier returns a ship they approved.
+	# Theirs to turn off, from the page that lists those returns.
+	return_dms = models.BooleanField(default=True)
+
 	def __str__(self):
 		return self.user.username
 

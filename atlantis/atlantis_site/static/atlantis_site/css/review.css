@@ -2444,6 +2444,72 @@
     color: var(--oc-ink-3);
 }
 
+/* An on/off setting: a submit button drawn as a sliding switch. The attribute
+   is in the selector to outrank admin.css's button hover. */
+.root-page .rq-switch[role="switch"],
+.root-page .rq-switch[role="switch"]:hover:not(:disabled) {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    padding: 4px;
+    border: none;
+    background: none;
+    color: var(--oc-ink-2);
+    font-size: 13px;
+}
+
+.root-page .rq-switch-track {
+    position: relative;
+    flex: none;
+    width: 36px;
+    height: 20px;
+    border-radius: 10px;
+    background: var(--oc-line-2);
+    transition: background 150ms ease;
+}
+
+.root-page .rq-switch-track::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--oc-on-accent);
+    transition: transform 150ms ease;
+}
+
+.root-page .rq-switch[aria-checked="true"] .rq-switch-track {
+    background: var(--oc-btn-2);
+}
+
+.root-page .rq-switch[aria-checked="true"] .rq-switch-track::after {
+    transform: translateX(16px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .root-page .rq-switch-track,
+    .root-page .rq-switch-track::after {
+        transition: none;
+    }
+}
+
+/* Why an approval was returned: prose, in a table of short cells. */
+.root-page .rq-reasons {
+    min-width: 32ch;
+    max-width: 70ch;
+    overflow-wrap: anywhere;
+}
+
+.root-page .rq-reasons p {
+    margin: 0 0 6px;
+}
+
+.root-page .rq-reasons p:last-child {
+    margin-bottom: 0;
+}
+
 .root-page .rq-num {
     font-variant-numeric: tabular-nums;
     white-space: nowrap;

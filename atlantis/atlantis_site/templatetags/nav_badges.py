@@ -113,7 +113,7 @@ def nav_badge(context, key):
 # not merely one that matches.
 NAV_PAGES = (
     "admin_dash", "review_dash", "ysws_review_dash", "fraud_review_dash",
-    "timelapse_review_dash", "review_audit", "payout_audit", "shop_dash", "fulfillment_dash",
+    "timelapse_review_dash", "returned_approvals", "review_audit", "payout_audit", "shop_dash", "fulfillment_dash",
     "reviewer_shop_dash", "users", "manage_projects", "challenge_dash",
     "audit_log", "review_counts", "metrics",
 )

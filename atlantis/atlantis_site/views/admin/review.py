@@ -20,6 +20,7 @@ from ...models import (
     PAYOUT_MULTIPLIER_STEP, PEARLS_PER_HOUR, REVIEW_FEEDBACK_MAX_LENGTH, media_url,
 )
 from ...checklists import T1_CHECKLIST, T3_CHECKLIST, ticked, unticked, unticked_message
+from ...returned import APPROVED_AT, overturned_approval, return_reasons
 from ...submissions import build_generated_justification, build_override_justification, submit_ship
 from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, find_slack_message, slack_mention, record_audit, get_model_info, printables_model_id, printables_files, printables_files_updated, printables_file_tree, printables_license_terms, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
 from ...challenge import brackets_for, draw_brackets, drawn_from_breakdown, release_brackets
@@ -174,9 +175,9 @@ def ping_review_checkpoint(review, tier, outcome):
     """
     Every T1/T2 decision is posted in the review checkpoint channel with the
     shipper and the reviewer both pinged, so the two can talk it over. This is
-    the only notification a review sends — nothing about T1 or T2 is DM'd, so
-    a decision the shipper wants to argue with always lands somewhere they can
-    reply. Only T3, which ends the ship's journey, DMs them.
+    the only notification a review sends the shipper — nothing about T1 or T2
+    is DM'd to them, so a decision they want to argue with always lands
+    somewhere they can reply. Only T3, which ends the ship's journey, DMs them.
     """
     if not settings.REVIEW_CHECKPOINT_ID:
         return False
@@ -212,6 +213,38 @@ def ping_changes_requested(review, tier="T1"):
         settings.REVIEW_CHECKPOINT_ID,
         type(review),
         review.pk,
+    )
+    return True
+
+def ping_returned_approver(review, tier):
+    """
+    DM whoever approved the ship that this T2 or T3 return just sent back, with
+    why. See returned.py for whose approval a return answers to.
+
+    Nobody is DM'd about their own return. Nor is anyone who can't open the
+    review pages any more: the reasons are internal, and the page the DM is
+    turned off from would be closed to them.
+    """
+    approval = overturned_approval(review, tier)
+    if approval is None or approval.reviewer_id == review.reviewer_id:
+        return False
+    approver = approval.reviewer
+    profile = getattr(approver, "hackclub_profile", None)
+    if profile is None or not profile.slack_id or not profile.return_dms or profile.banned:
+        return False
+    if not has_any_perm(approver, T1_VIEW_PERMS):
+        return False
+
+    reasons = "\n\n".join(f"*{label}:* {text}" for label, text in return_reasons(review, tier))
+    run_in_background(
+        send_slack_dm,
+        f"{project_link(review.ship.project)}, which you approved at {APPROVED_AT[tier]}, has been "
+        f"returned to {review.decision} by {slack_mention(review.reviewer)} during {tier} review. "
+        f"<https://atlantis.hackclub.com/root/review/returned/|See all your returned approvals or "
+        f"turn these DMs off>. "
+        # Last, because the blockquote runs to the end of the message.
+        + (f"Here's why:\n>>> {reasons}" if reasons else "They didn't say why."),
+        profile.slack_id,
     )
     return True
 
@@ -887,6 +920,8 @@ def t2_decision(request, ship_id):
         ping_changes_requested(t2, tier="T2")
     else:
         ping_review_checkpoint(t2, "T2", message)
+    if decision == T2.Decision.RETURN_T1:
+        ping_returned_approver(t2, "T2")
 
     record_audit(request, "t2_decision", target=f"Ship #{ship.id} ({ship.project.title})", metadata={
         "ship_id": ship.id,
@@ -1278,6 +1313,8 @@ def t3_decision(request, ship_id):
         if t3.feedback:
             dm += f" {feedback_line(t3.feedback)}"
     run_in_background(send_slack_dm, dm, owner_slack_id)
+    if decision != T3.Decision.APPROVE:
+        ping_returned_approver(t3, "T3")
 
     record_audit(request, "t3_decision", target=f"Ship #{ship.id} ({ship.project.title})", metadata={
         "ship_id": ship.id,
