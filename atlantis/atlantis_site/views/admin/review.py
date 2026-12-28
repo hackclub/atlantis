@@ -474,18 +474,19 @@ def review_project(request, ship_id):
 
     owner = owner_snapshot(ship.project.owner)
     subject = ship_snapshot(ship, journals)
+    review_history = build_review_history(ship)
     return render(request, "root/review_project.html", {
         "ship": ship,
         "journals": journals,
         "timeline": timeline,
-        "review_history": build_review_history(ship),
+        "review_history": review_history,
         "hasMake": hasMake,
         "printables": printables,
         "owner": owner,
         # The same figure the header strip shows, already summed there.
         "logged_time": subject["approved"],
         "subject": subject,
-        "siblings": sibling_reviews(ship),
+        "siblings": sibling_reviews(ship, review_history),
         "journal_stats": journal_stats(journals),
         "preflight": preflight_checks(ship, subject, owner, has_make=hasMake),
         "t1_checklist": T1_CHECKLIST,
@@ -786,11 +787,12 @@ def ysws_review_project(request, ship_id):
     base_layers, payout_lines, _drawn = ship_payout(ship, logged_time)
     owner = owner_snapshot(ship.project.owner)
     subject = ship_snapshot(ship, journals)
+    review_history = build_review_history(ship)
     return render(request, "root/ysws_review_project.html", {
         "ship": ship,
         "journals": journals,
         "timeline": timeline,
-        "review_history": build_review_history(ship),
+        "review_history": review_history,
         "logged_time": logged_time,
         # What an earlier T2 pass already took off, prefilled so returning the
         # ship doesn't hand the time back. See carried_deductions_for_ship.
@@ -801,7 +803,7 @@ def ysws_review_project(request, ship_id):
         "pearls_per_hour": PEARLS_PER_HOUR,
         "owner": owner,
         "subject": subject,
-        "siblings": sibling_reviews(ship),
+        "siblings": sibling_reviews(ship, review_history),
         "journal_stats": journal_stats(journals),
         "preflight": preflight_checks(ship, subject, owner),
         "printables": printables_listing(ship),
@@ -1088,11 +1090,12 @@ def fraud_review_project(request, ship_id):
 
     owner = owner_snapshot(ship.project.owner)
     subject = ship_snapshot(ship, journals)
+    review_history = build_review_history(ship)
     return render(request, "root/fraud_review_project.html", {
         "ship": ship,
         "journals": journals,
         "timeline": timeline,
-        "review_history": build_review_history(ship),
+        "review_history": review_history,
         "logged_time": logged_time,
         "deductions": deductions,
         "total_time": total_time,
@@ -1120,7 +1123,7 @@ def fraud_review_project(request, ship_id):
         "airtable_submission": AirtableSubmission.objects.filter(ship=ship).first(),
         "owner": owner,
         "subject": subject,
-        "siblings": sibling_reviews(ship),
+        "siblings": sibling_reviews(ship, review_history),
         "journal_stats": journal_stats(journals),
         "preflight": preflight_checks(ship, subject, owner),
         "printables": printables_listing(ship),

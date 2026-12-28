@@ -1933,35 +1933,29 @@ def tier_state(review):
     return "returned"
 
 
-def sibling_reviews(ship):
+def sibling_reviews(ship, review_history):
     """Where this ship stands at each tier, as one row of badges.
 
     The question a reviewer asks first and used to answer by scrolling the
     history: has anyone else looked at this, and what did they say. Only the
     latest pass per tier — a ship that went round the loop has older ones, and
     those are the history's business, not this row's.
+
+    Takes the ship's build_review_history(), which has already loaded every
+    review and who wrote it, so this asks the database nothing.
     """
     tiers = []
-    latest_t1 = ship.t1_reviews.order_by("-reviewed_at", "-id").first()
-    tiers.append({
-        "label": "T1",
-        "state": "" if latest_t1 is None else latest_t1.verdict,
-        "reviewer": display_name(latest_t1.reviewer) if latest_t1 else "",
-    })
-
-    latest_t2 = ship.t2_reviews.order_by("-reviewed_at", "-id").first()
-    tiers.append({
-        "label": "T2",
-        "state": "" if latest_t2 is None else tier_state(latest_t2),
-        "reviewer": display_name(latest_t2.reviewer) if latest_t2 else "",
-    })
-
-    latest_t3 = ship.t3_reviews.order_by("-reviewed_at", "-id").first()
-    tiers.append({
-        "label": "T3",
-        "state": "" if latest_t3 is None else tier_state(latest_t3),
-        "reviewer": display_name(latest_t3.reviewer) if latest_t3 else "",
-    })
+    for key, state_of in (("t1", lambda t1: t1.verdict), ("t2", tier_state), ("t3", tier_state)):
+        latest = max(
+            (e for e in review_history if e["type"] == key and e["ship_id"] == ship.id),
+            key=lambda e: (e["at"], e["review"].id),
+            default=None,
+        )
+        tiers.append({
+            "label": key.upper(),
+            "state": state_of(latest["review"]) if latest else "",
+            "reviewer": latest["actor"] if latest else "",
+        })
     return tiers
 
 

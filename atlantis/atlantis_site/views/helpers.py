@@ -441,10 +441,7 @@ def ship_block_reason(user):
 
 def internal_comments_for_project(project):
     """Reviewer-only comments on every ship of a project, newest first."""
-    return (
-        InternalComment.objects.filter(ship__project=project)
-        .select_related("author", "author__hackclub_profile")
-    )
+    return InternalComment.objects.filter(ship__project=project)
 
 def build_review_history(ship):
     """Everything reviewers did to any ship of the project, oldest first.
@@ -453,12 +450,14 @@ def build_review_history(ship):
     needs to see why the previous ones were returned or rejected.
 
     /root pages only: it carries internal notes the owner must never see.
+
+    The people are looked up once at the end rather than joined to each query.
+    It is less work, and Sentry redacts any SQL naming auth_user, so five
+    joined queries in a row look like one query repeated: an N+1.
     """
     project = ship.project
     events = []
-    for t1 in T1.objects.filter(ship__project=project).select_related(
-        "reviewer", "reviewer__hackclub_profile"
-    ):
+    for t1 in T1.objects.filter(ship__project=project):
         events.append({
             "type": "t1",
             "label": "T1 Review",
@@ -466,34 +465,30 @@ def build_review_history(ship):
             # Older reviews have no link stored; the button looks the post up
             # when it is clicked, so the page never waits on Slack.
             "find_in_slack": not t1.checkpoint_permalink and bool(settings.REVIEW_CHECKPOINT_ID),
-            "actor": display_name(t1.reviewer),
+            "actor_id": t1.reviewer_id,
             "other_ship": t1.ship_id != ship.id,
             "ship_id": t1.ship_id,
             "at": t1.reviewed_at,
         })
-    for t2 in T2.objects.filter(ship__project=project).select_related(
-        "reviewer", "reviewer__hackclub_profile"
-    ):
+    for t2 in T2.objects.filter(ship__project=project):
         events.append({
             "type": "t2",
             "label": "T2 Review",
             "review": t2,
             "find_in_slack": not t2.checkpoint_permalink and bool(settings.REVIEW_CHECKPOINT_ID),
-            "actor": display_name(t2.reviewer),
+            "actor_id": t2.reviewer_id,
             "other_ship": t2.ship_id != ship.id,
             "ship_id": t2.ship_id,
             "at": t2.reviewed_at,
         })
     # T3 sends ships back to T1 and T2, and its notes are the only word on
     # why: a reviewer picking a returned ship up again needs to read them.
-    for t3 in T3.objects.filter(ship__project=project).select_related(
-        "reviewer", "reviewer__hackclub_profile"
-    ):
+    for t3 in T3.objects.filter(ship__project=project):
         events.append({
             "type": "t3",
             "label": "T3 Review",
             "review": t3,
-            "actor": display_name(t3.reviewer),
+            "actor_id": t3.reviewer_id,
             "other_ship": t3.ship_id != ship.id,
             "ship_id": t3.ship_id,
             "at": t3.reviewed_at,
@@ -505,7 +500,7 @@ def build_review_history(ship):
     for review in (
         TimelapseReview.objects.filter(journal__project=project)
         .exclude(internal_notes="")
-        .select_related("journal", "reviewer", "reviewer__hackclub_profile")
+        .select_related("journal")
         .order_by("reviewed_at")
     ):
         last = passes[-1] if passes else None
@@ -520,7 +515,6 @@ def build_review_history(ship):
         passes.append({
             "reviewer_id": review.reviewer_id,
             "notes": review.internal_notes,
-            "actor": display_name(review.reviewer),
             "at": review.reviewed_at,
             "ship_ids": {review.journal.ship_id},
         })
@@ -530,7 +524,7 @@ def build_review_history(ship):
             "type": "timelapse",
             "label": "Timelapse Review",
             "notes": lookout["notes"],
-            "actor": lookout["actor"],
+            "actor_id": lookout["reviewer_id"],
             "other_ship": not on_this_ship,
             "ship_id": ship.id if on_this_ship else next(
                 (ship_id for ship_id in lookout["ship_ids"] if ship_id), None
@@ -542,11 +536,16 @@ def build_review_history(ship):
             "type": "comment",
             "label": "Internal comment",
             "comment": comment,
-            "actor": display_name(comment.author),
+            "actor_id": comment.author_id,
             "other_ship": comment.ship_id != ship.id,
             "ship_id": comment.ship_id,
             "at": comment.created_at,
         })
+    people = get_user_model().objects.select_related("hackclub_profile").in_bulk(
+        {event["actor_id"] for event in events}
+    )
+    for event in events:
+        event["actor"] = display_name(people.get(event["actor_id"]))
     events.sort(key=lambda e: e["at"])
     return events
 

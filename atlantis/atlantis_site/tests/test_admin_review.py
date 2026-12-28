@@ -1,3 +1,4 @@
+import re
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -11,7 +12,7 @@ from django.utils.html import escape
 from .. import challenge
 from ..models import (
 	REVIEW_FEEDBACK_MAX_LENGTH, AuditLog, InternalComment, Project, Ship, T1, T2, T3,
-	TimelapseAnnotation,
+	TimelapseAnnotation, TimelapseReview,
 )
 from ..checklists import T1_CHECKLIST, T3_CHECKLIST
 from ..views.helpers import payable_minutes_for_ship
@@ -1188,6 +1189,52 @@ class PayoutScopeTests(BaseTestCase):
 			and '"atlantis_site_ship"."id" <' in q["sql"]
 		]
 		self.assertEqual(standalone, [])
+
+	def test_reviewers_are_looked_up_once_for_the_whole_page(self):
+		"""Each tier, the timelapse notes and the comments all name people. One
+		query fetches them all, however many there are."""
+		ship = make_ship(self.project, status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(30,))
+		lookout, first, second, third, commenter = (
+			make_user(name) for name in ("lookout", "first", "second", "third", "commenter")
+		)
+		TimelapseReview.objects.filter(journal__ship=ship).update(
+			reviewer=lookout, internal_notes="blank screen",
+		)
+		T1.objects.create(ship=ship, reviewer=first, feedback="ok", internal_notes="ok", approved=True)
+		T2.objects.create(ship=ship, reviewer=second, feedback="ok", justification="ok")
+		T3.objects.create(
+			ship=ship, reviewer=third, decision=T3.Decision.RETURN_T2,
+			internal_notes="gaps", payout_time=0, airtable_time=0,
+		)
+		InternalComment.objects.create(ship=ship, author=commenter, text="remix?")
+
+		with CaptureQueriesContext(connection) as queries:
+			response = self._t2_page(ship)
+
+		self.assertEqual(
+			{e["actor"] for e in response.context["review_history"]},
+			{"lookout", "first", "second", "third", "commenter"},
+		)
+		self.assertEqual(
+			[tier["reviewer"] for tier in response.context["siblings"]],
+			["first", "second", "third"],
+		)
+		people = [first.id, second.id, third.id, lookout.id, commenter.id]
+		lookups = [
+			q["sql"] for q in queries
+			if '"auth_user"."id" IN (' in q["sql"]
+			or any(
+				re.search(rf'"(auth_user"\."id|atlantis_site_profile"\."user_id)" = {pk}\b', q["sql"])
+				for pk in people
+			)
+		]
+		self.assertEqual(len(lookups), 1, lookups)
+		joined = [
+			q["sql"] for q in queries
+			if re.match(r'SELECT "atlantis_site_(t1|t2|t3|timelapsereview|internalcomment)"', q["sql"])
+			and 'JOIN "auth_user"' in q["sql"]
+		]
+		self.assertEqual(joined, [])
 
 	def test_unshipped_journals_are_not_paid_for(self):
 		# Reviewed or not: only what was shipped counts.
