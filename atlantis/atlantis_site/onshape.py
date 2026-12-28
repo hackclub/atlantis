@@ -21,7 +21,9 @@ microversion and kept, and the next reviewer to open the same ship — or the
 same reviewer reloading — costs no calls at all. Only the list of tabs (which
 is where the microversions come from) is re-read, and that only every few
 minutes for a workspace; a version or microversion link never changes, so its
-list is kept as long as anything else.
+list is kept as long as anything else. The meshes and shapes, which can run to
+hundreds of megabytes, are kept in R2 (mesh_store.py); the rest is small and
+in the site's cache.
 
 Everything here is read-only: nothing in this module sends the API anything
 but GETs and the read-only FeatureScript evaluation (a POST that runs a
@@ -51,6 +53,8 @@ from django.core.cache import cache
 from django.db import transaction
 from django.db.models import F
 from django.utils import timezone
+
+from . import mesh_store
 
 logger = logging.getLogger(__name__)
 
@@ -847,8 +851,11 @@ def _fetch_meshes(caller, wanted):
 	found = {"slow": []}
 	missing = []
 	# One cache query for every source: an assembly can use dozens of Part
-	# Studios, and the database cache spends a query on each read.
+	# Studios, and the database cache spends a query on each read. It has the
+	# failures, and meshes from before they were kept in mesh_store, which
+	# are used until they expire.
 	remembered = cache.get_many(list(wanted))
+	remembered.update(mesh_store.get_many(key for key in wanted if key not in remembered))
 	for key, source in wanted.items():
 		cached = remembered.get(key)
 		if cached is None:
@@ -859,8 +866,8 @@ def _fetch_meshes(caller, wanted):
 			found[key] = cached["bodies"]
 	requests_ = [request for _, source in missing for request in _mesh_requests(*source)]
 	results = caller.many(requests_)
-	# Written together at the end, as reads are: the database cache spends
-	# three queries on each separate write.
+	# Written together at the end, as reads are: the meshes side by side, and
+	# the failures in one query where the cache would spend three on each.
 	meshed, failed = {}, {}
 	try:
 		for k, (key, _) in enumerate(missing):
@@ -889,7 +896,7 @@ def _fetch_meshes(caller, wanted):
 		# Even when a failure about the connection cuts the loop short, the
 		# Part Studios read before it are kept.
 		if meshed:
-			cache.set_many(meshed, FROZEN_TTL)
+			mesh_store.set_many(meshed)
 		if failed:
 			cache.set_many(failed, FAILURE_TTL)
 	return found
@@ -930,7 +937,7 @@ def part_studio_rollback(caller, ref, tab, index):
 	index = max(0, min(int(index), ROLLBACK_LIMIT))
 	version = tab["microversion"] or ref["wvmid"]
 	key = f"onshape:rollback:{ref['did']}:{tab['id']}:{version}:{index}"
-	cached = _remembered(key)
+	cached = _remembered(key) or mesh_store.get(key)
 	if cached is not None:
 		return {"bodies": cached["bodies"], "index": index}
 	base = f"{_wvm_path(ref['did'], ref['wvm'], ref['wvmid'])}/e/{tab['id']}"
@@ -947,7 +954,8 @@ def part_studio_rollback(caller, ref, tab, index):
 	# those faces are filled from their edges.
 	if not isinstance(splines, OnshapeError):
 		_add_splines(bodies, splines)
-	now = cache.get(_mesh_key(ref["did"], tab["id"], "", version)) or {}
+	mesh_key = _mesh_key(ref["did"], tab["id"], "", version)
+	now = cache.get(mesh_key) or mesh_store.get(mesh_key) or {}
 	known = {body.get("id"): body for body in now.get("bodies") or [] if isinstance(body, dict)}
 	for body in bodies:
 		same = known.get(body["id"])
@@ -955,7 +963,7 @@ def part_studio_rollback(caller, ref, tab, index):
 			for field in ("name", "hidden", "material", "density", "color", "opacity"):
 				if field in same:
 					body[field] = same[field]
-	_remember(key, {"bodies": bodies})
+	mesh_store.set(key, {"bodies": bodies})
 	return {"bodies": bodies, "index": index}
 
 

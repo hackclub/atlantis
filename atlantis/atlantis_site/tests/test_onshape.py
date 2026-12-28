@@ -2,14 +2,16 @@ import base64
 import math
 from unittest.mock import patch
 
+from botocore.exceptions import ClientError
 from django.core.cache import cache
+from django.core.files.storage import default_storage
 from django.db import connection
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
-from .. import onshape
+from .. import mesh_store, onshape
 from ..models import OnshapeAccount
 from .base import BaseTestCase, grant_perms, make_project, make_ship, make_user
 
@@ -65,6 +67,12 @@ def answer(path, params=None):
 	return onshape.OnshapeError("missing", path)
 
 
+def forget():
+	"""Empties both places the preview keeps what it has read."""
+	cache.clear()
+	default_storage.delete(mesh_store.PREFIX)
+
+
 class Answers:
 	"""Stands in for Caller.many, counting the GETs it answers."""
 
@@ -97,7 +105,7 @@ class OnshapeLinkTests(BaseTestCase):
 class OnshapePreviewTests(BaseTestCase):
 	def setUp(self):
 		super().setUp()
-		cache.clear()
+		forget()
 		self.reviewer = grant_perms(make_user("t1rev"), "t1_review")
 		self.client.force_login(self.reviewer)
 		self.project = make_project(make_user("author"), shippable=True, editor_model_url=LINK)
@@ -156,7 +164,7 @@ class OnshapePreviewTests(BaseTestCase):
 		url = reverse("onshape_features", args=[self.project.id, PS])
 		for given, names, failed in ((onshape.OnshapeError("slow", "late"), [], True), (sketches, ["Sketch 1"], False),
 				(unread, [], True), ({"sketches": []}, [], False)):
-			cache.clear()
+			forget()
 			def many(requests_):
 				return [given if path.endswith("/sketches") else answer(path, params) for path, params in requests_]
 			with self.subTest(failed=failed), patch.object(onshape.Caller, "many", side_effect=many):
@@ -178,7 +186,7 @@ class OnshapePreviewTests(BaseTestCase):
 		late = onshape.OnshapeError("slow", "late")
 		plane = {"name": "Plane 1", "origin": [0, 0, 0.01], "normal": [0, 0, 1], "x": [1, 0, 0]}
 		for given, expected in ((late, []), (placed, [plane])):
-			cache.clear()
+			forget()
 			scripts = []
 
 			def many(requests_):
@@ -286,10 +294,10 @@ class OnshapePreviewTests(BaseTestCase):
 		self.assertEqual(tab["bodies"][0]["name"], "Bracket")
 		self.assertEqual(len(meshes_asked), len(accounts))
 		self.assertEqual(sum(c.args[:1] == (key,) for c in get.call_args_list), 1)
-	def test_an_assembly_reads_and_writes_its_part_studios_in_one_query_each(self):
-		"""However many Part Studios an assembly uses, keeping their parts the
-		first time and reading them after cost one cache query each between
-		them, not one each."""
+	def test_an_assembly_keeps_its_part_studios_out_of_the_database(self):
+		"""However many Part Studios an assembly uses, looking for them costs
+		one cache query between them, and their meshes are written to storage
+		and never to the database, which a big one can take down."""
 		self.connect()
 		other = "9" * 24
 		two_sources = {**ASSEMBLY, "rootAssembly": {**ASSEMBLY["rootAssembly"], "instances": [
@@ -309,8 +317,35 @@ class OnshapePreviewTests(BaseTestCase):
 				self.assertEqual(len(self.client.get(url).json()["occurrences"]), 2)
 			with CaptureQueriesContext(connection) as warm:
 				self.assertEqual(len(self.client.get(url).json()["occurrences"]), 2)
-		self.assertEqual([sql.split()[0] for sql in mesh_queries(cold)], ["SELECT", "INSERT"])
-		self.assertEqual(len(mesh_queries(warm)), 1)
+		self.assertEqual([sql.split()[0] for sql in mesh_queries(cold)], ["SELECT"])
+		self.assertEqual([sql.split()[0] for sql in mesh_queries(warm)], ["SELECT"])
+
+	def test_a_mesh_the_cache_still_has_is_used(self):
+		"""Meshes cached before they went to storage cost no new calls."""
+		self.connect()
+		url = reverse("onshape_tab", args=[self.project.id, PS])
+		key = onshape._mesh_key(DID, PS, "", "a" * 24)
+		answers = Answers()
+		with patch.object(onshape.Caller, "many", side_effect=answers):
+			first = self.client.get(url).json()
+			cache.set(key, mesh_store.get(key))
+			default_storage.delete(mesh_store.PREFIX)
+			asked = len(answers.paths)
+			self.assertEqual(self.client.get(url).json()["bodies"], first["bodies"])
+		self.assertEqual(len(answers.paths), asked)
+
+	def test_storage_failing_only_costs_the_calls(self):
+		self.connect()
+		url = reverse("onshape_tab", args=[self.project.id, PS])
+		answers = Answers()
+		broken = ClientError({"Error": {"Code": "500"}}, "PutObject")
+		with patch.object(onshape.Caller, "many", side_effect=answers), \
+				patch.object(mesh_store, "default_storage") as storage, \
+				self.assertLogs(mesh_store.logger, "WARNING"):
+			storage.open.side_effect = storage.save.side_effect = broken
+			for _ in range(2):
+				self.assertEqual(self.client.get(url).json()["bodies"][0]["name"], "Bracket")
+		self.assertEqual(sum(path.endswith("/tessellatedfaces") for path in answers.paths), 2)
 
 	def test_only_the_documents_own_tabs_are_read(self):
 		self.connect()
@@ -518,7 +553,7 @@ def keyed(username):
 class OnshapePoolTests(BaseTestCase):
 	def setUp(self):
 		super().setUp()
-		cache.clear()
+		forget()
 
 	def test_calls_take_the_pooled_accounts_in_turn(self):
 		first, second = pooled("first"), pooled("second")
@@ -697,6 +732,10 @@ SPLINES = {"result": {"btType": "com.belmonttech.serialize.fsvalue.BTFSValueArra
 
 
 class OnshapeRollbackTests(BaseTestCase):
+	def setUp(self):
+		super().setUp()
+		forget()
+
 	def test_a_part_is_read_with_its_faces_edges_and_loops(self):
 		(body,) = onshape._shapes_from_details(DETAILS)
 		self.assertEqual(body["name"], "Disc")
@@ -745,8 +784,8 @@ class OnshapeRollbackTests(BaseTestCase):
 		self.assertTrue(asked[1][0].endswith("/featurescript"))
 		self.assertEqual(asked[1][1], {"rollbackBarIndex": "3"})
 		self.assertIn("evApproximateBSplineSurface", asked[1][2]["script"])
-		# Asked once: the second look comes from the cache.
-		onshape.part_studio_rollback(caller, ref, tab, 3)
+		# Asked once: the second look comes from storage.
+		self.assertEqual(onshape.part_studio_rollback(caller, ref, tab, 3), result)
 		self.assertEqual(len(asked), 2)
 
 	def test_a_post_is_signed_as_a_post(self):
