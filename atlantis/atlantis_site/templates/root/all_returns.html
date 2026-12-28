@@ -1,0 +1,46 @@
+{% extends 'root/_base_root.html' %}
+{% load static %}
+
+{% block page_id %}admin-all-returns-page{% endblock %}
+{% block title %}All returns{% endblock %}
+
+{% block content %}
+<div class="content rq">
+    <header class="rq-header">
+        <h1 class="rq-title">All returns</h1>
+        <p class="rq-blurb">Approvals a later tier sent back. A T2 return counts for the T1 reviewer who approved it, a T3 return for the T2 reviewer.</p>
+    </header>
+
+    <section class="chart-grid fill rq-return-charts">
+        {% include "root/_metric_chart.html" with title="Most approvals returned" rows=charts.most empty="Nothing has been returned yet" %}
+        {% with "Largest share of approvals returned ("|add:rate_min_label|add:")" as rate_title %}
+            {% include "root/_metric_chart.html" with title=rate_title rows=charts.rate empty="Nobody has enough approvals yet" %}
+        {% endwith %}
+    </section>
+
+    <section class="rq-section" id="returns">
+        <div class="rq-section-head">
+            <h2 class="rq-section-title">
+                Returned
+                {% if page.paginator.count %}<span class="rq-count">{{ page.paginator.count }}</span>{% endif %}
+            </h2>
+            {% if reviewer_options %}
+                <form class="rq-search" method="get" action="#returns">
+                    <select name="reviewer" aria-label="Approved by" data-autosubmit>
+                        <option value="">Every reviewer</option>
+                        {% for option in reviewer_options %}
+                            <option value="{{ option.id }}"{% if option.id == reviewer %} selected{% endif %}>{{ option.name }} ({{ option.count }})</option>
+                        {% endfor %}
+                    </select>
+                    <button type="submit" class="rv-btn rv-btn-sm" data-autosubmit-button>Show</button>
+                </form>
+            {% endif %}
+        </div>
+
+        {% include "root/_returned_table.html" with show_approver=True empty="Nothing has been returned yet." %}
+
+        {% include "root/_pager.html" with noun="returns" %}
+    </section>
+</div>
+<script src="{% static 'atlantis_site/review.js' %}" defer></script>
+{% endblock %}

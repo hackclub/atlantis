@@ -196,6 +196,91 @@ class ReturnedApprovalsPageTests(ReturnedApprovalTestCase):
 		self.assertFalse(Profile.objects.filter(return_dms=False).exists())
 
 
+class AllReturnsPageTests(ReturnedApprovalTestCase):
+	def setUp(self):
+		super().setUp()
+		self.lead = grant_perms(make_user("lead"), "reviewer_lead")
+		self.other = grant_perms(make_user("other", slack_id="U0OTHER"), "t1_review")
+
+	def page(self, **params):
+		self.client.force_login(self.lead)
+		response = self.client.get(reverse("all_returns"), params)
+		self.assertEqual(response.status_code, 200)
+		return response
+
+	def bars(self, response, chart):
+		return [(row["label"], row["value"], row["sub"]) for row in response.context["charts"][chart]]
+
+	def test_everybodys_returns_say_whose_they_were(self):
+		by_t2 = self.approved_at_t1()
+		self.t2_decide(by_t2)
+		by_t3 = self.approved_at_t2()
+		self.t3_decide(by_t3)
+		rows = self.page().context["rows"]
+		self.assertEqual([(row["ship"], row["approved_by"]) for row in rows], [(by_t3, "t2er"), (by_t2, "t1er")])
+
+	def test_a_return_with_no_approval_behind_it_is_left_out(self):
+		self.t2_decide(make_ship(self.project, status=Ship.ShipStatus.T2_QUEUE))
+		response = self.page()
+		self.assertEqual(response.context["rows"], [])
+		self.assertEqual(response.context["charts"]["most"], [])
+
+	def test_the_most_returned_come_first_split_by_tier(self):
+		self.t2_decide(self.approved_at_t1())
+		for _ in range(2):
+			self.t2_decide(self.approved_at_t1(reviewer=self.t2er), reviewer=self.t3er)
+		self.t3_decide(self.approved_at_t2())
+		response = self.page()
+		self.assertEqual(self.bars(response, "most"), [("t2er", 3, "(2 T1, 1 T2)"), ("t1er", 1, "(1 T1, 0 T2)")])
+		self.assertEqual([row["bar"] for row in response.context["charts"]["most"]], [100.0, 33.3])
+
+	def test_the_share_is_of_every_approval_and_needs_a_few(self):
+		self.t2_decide(self.approved_at_t1())
+		for _ in range(3):
+			self.approved_at_t1()
+		# One of four: under the minimum.
+		self.assertEqual(self.bars(self.page(), "rate"), [])
+		self.approved_at_t1()
+		response = self.page()
+		self.assertEqual(self.bars(response, "rate"), [("t1er", "20%", "(1 of 5)")])
+		self.assertEqual(response.context["charts"]["rate"][0]["bar"], 20.0)
+
+	def test_filtering_by_reviewer_narrows_the_table_not_the_charts(self):
+		mine = self.approved_at_t1()
+		self.t2_decide(mine)
+		self.t2_decide(self.approved_at_t1(reviewer=self.other))
+		response = self.page(reviewer=self.t1er.id)
+		self.assertEqual([row["ship"] for row in response.context["rows"]], [mine])
+		self.assertContains(response, f'<option value="{self.t1er.id}" selected>t1er (1)</option>')
+		self.assertEqual(len(response.context["charts"]["most"]), 2)
+
+	def test_the_filter_survives_paging(self):
+		for _ in range(26):
+			ship = self.approved_at_t1(ship=Ship.objects.create(project=self.project))
+			T2.objects.create(ship=ship, reviewer=self.t2er, decision=T2.Decision.RETURN_T1, feedback="no")
+		response = self.page(reviewer=self.t1er.id)
+		self.assertContains(response, f'href="?reviewer={self.t1er.id}&amp;page=2"')
+
+	def test_a_reviewer_nobody_offered_shows_everyone(self):
+		self.t2_decide(self.approved_at_t1())
+		for value in ("", "x", "²", "-1", str(self.lead.id), "9" * 30):
+			with self.subTest(value=value):
+				response = self.page(reviewer=value)
+				self.assertIsNone(response.context["reviewer"])
+				self.assertEqual(len(response.context["rows"]), 1)
+
+	def test_only_leads_and_organizers_can_open_it(self):
+		for perm, status in (
+			("organizer", 200), ("reviewer_lead", 200), ("t1_review", 302), ("t2_review", 302),
+			("t3_review", 302), ("baller", 302), ("metrics", 302),
+		):
+			with self.subTest(perm=perm):
+				self.client.force_login(grant_perms(make_user(f"has-{perm}"), perm))
+				self.assertEqual(self.client.get(reverse("all_returns")).status_code, status)
+				rail = self.client.get(reverse("admin_dash")).content.decode()
+				self.assertEqual(reverse("all_returns") in rail, status == 200)
+
+
 class ReturnDmOptOutTests(ReturnedApprovalTestCase):
 	def set_dms(self, enabled):
 		self.client.force_login(self.t1er)

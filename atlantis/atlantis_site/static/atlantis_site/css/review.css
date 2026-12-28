@@ -2495,6 +2495,11 @@
     }
 }
 
+/* One width for every row's figures, so equal bars come out equally long. */
+.root-page .rq-return-charts .chart-val {
+    min-width: 13ch;
+}
+
 /* Why an approval was returned: prose, in a table of short cells. */
 .root-page .rq-reasons {
     min-width: 32ch;

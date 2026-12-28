@@ -1,0 +1,42 @@
+{# one page of returned approvals. expects: rows (views/admin/returned.py), empty, show_approver #}
+<div class="rq-table-wrap">
+    <table class="rq-table">
+        <thead>
+            <tr>
+                <th>Project</th>
+                <th>{% if show_approver %}Approved by{% else %}You approved{% endif %}</th>
+                <th>Returned</th>
+                <th>Why</th>
+                <th>Now</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for row in rows %}
+                <tr class="rq-row" tabindex="0" data-href="{{ row.url }}">
+                    <td>
+                        <a class="rq-project" href="{{ row.url }}">{{ row.ship.project.title }}</a>
+                        <span class="rq-desc">Ship #{{ row.ship.id }} by {{ row.owner }}</span>
+                    </td>
+                    <td>
+                        {% if show_approver %}{{ row.approved_by }}{% else %}{{ row.approved_tier }}{% endif %}
+                        <span class="rq-desc">{% if show_approver %}{{ row.approved_tier }}, {% endif %}{{ row.approved_at|date:"M j, Y" }}</span>
+                    </td>
+                    <td>
+                        {{ row.tier }} to {{ row.returned_to }}
+                        <span class="rq-desc">{{ row.returned_by }}, {{ row.returned_at|date:"M j, Y" }}</span>
+                    </td>
+                    <td class="rq-reasons">
+                        {% for label, text in row.reasons %}
+                            <p><strong>{{ label }}:</strong> {{ text|truncatechars:600|linebreaksbr }}</p>
+                        {% empty %}
+                            <span class="rq-quiet">No reason given</span>
+                        {% endfor %}
+                    </td>
+                    <td class="rq-quiet">{{ row.ship.get_status_display }}</td>
+                </tr>
+            {% empty %}
+                <tr><td colspan="5" class="rq-empty">{{ empty }}</td></tr>
+            {% endfor %}
+        </tbody>
+    </table>
+</div>

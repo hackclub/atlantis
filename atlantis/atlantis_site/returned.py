@@ -2,7 +2,8 @@
 
 T2 can return a ship to T1, and T3 can return one to T2 or T1. Whoever approved
 the ship just before is told why (views/admin/review.py's ping_returned_approver)
-and can look all of theirs up at /root/review/returned/.
+and can look all of theirs up at /root/review/returned/. Reviewer leads see
+everybody's at /root/review/returned/all/.
 
 A T2 return answers to the T1 reviewer. A T3 return answers to the T2 reviewer
 alone, even when it goes all the way back to T1: T2 was the last to pass it.
@@ -14,7 +15,7 @@ Nothing is stored. Which approval a return overturned is worked out from the
 review rows, so a rolled-back review drops out by itself.
 """
 
-from django.db.models import CharField, OuterRef, Subquery, Value
+from django.db.models import CharField, Count, OuterRef, Subquery, Value
 
 from .models import T1, T2, T3
 
@@ -47,26 +48,49 @@ def overturned_approval(review, tier):
     )
 
 
-def returns_of(user):
-    """(tier, id, reviewed_at, approved_at) of every return that overturned one
-    of `user`'s approvals, newest first, as one query a Paginator can cut into
-    pages. approved_at is when they made the approval."""
+def _answered_returns(tier):
+    """One tier's returns, each with whose approval it overturned and when that
+    was made. A return with no approval behind it answers to nobody and is left
+    out."""
+    approvals = APPROVALS[tier].filter(
+        ship=OuterRef("ship"), reviewed_at__lte=OuterRef("reviewed_at"),
+    )
+    return RETURNS[tier].annotate(
+        tier=Value(tier, output_field=CharField()),
+        approver=Subquery(approvals.values("reviewer_id")[:1]),
+        approved_at=Subquery(approvals.values("reviewed_at")[:1]),
+    ).filter(approver__isnull=False)
+
+
+def overturned_returns(approver_id=None):
+    """(tier, id, reviewed_at, approved_at, approver) of every return that
+    overturned an approval, newest first, as one query a Paginator can cut into
+    pages. `approver_id` narrows it to one reviewer's approvals."""
     parts = []
-    for tier, returns in RETURNS.items():
-        approvals = APPROVALS[tier].filter(
-            ship=OuterRef("ship"), reviewed_at__lte=OuterRef("reviewed_at"),
-        )
-        parts.append(
-            returns
-            .alias(approver=Subquery(approvals.values("reviewer_id")[:1]))
-            .filter(approver=user.id)
-            .annotate(
-                tier=Value(tier, output_field=CharField()),
-                approved_at=Subquery(approvals.values("reviewed_at")[:1]),
-            )
-            .values_list("tier", "id", "reviewed_at", "approved_at")
-        )
+    for tier in RETURNS:
+        returns = _answered_returns(tier)
+        if approver_id is not None:
+            returns = returns.filter(approver=approver_id)
+        parts.append(returns.values_list("tier", "id", "reviewed_at", "approved_at", "approver"))
     return parts[0].union(*parts[1:], all=True).order_by("-reviewed_at", "-id")
+
+
+def return_counts():
+    """{reviewer id: {"T1": n, "T2": n, "returned": n, "approved": n}} for
+    everyone with an approval that was returned. T1 and T2 are where they made
+    the approvals; "approved" is every approval they have made at either."""
+    counts = {}
+    for tier, approved_at in APPROVED_AT.items():
+        rows = _answered_returns(tier).order_by().values("approver").annotate(n=Count("id"))
+        for row in rows:
+            entry = counts.setdefault(row["approver"], {"T1": 0, "T2": 0, "returned": 0, "approved": 0})
+            entry[approved_at] += row["n"]
+            entry["returned"] += row["n"]
+    for approvals in APPROVALS.values():
+        rows = approvals.filter(reviewer__in=counts).order_by().values("reviewer").annotate(n=Count("id"))
+        for row in rows:
+            counts[row["reviewer"]]["approved"] += row["n"]
+    return counts
 
 
 def return_reasons(review, tier):

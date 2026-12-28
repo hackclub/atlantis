@@ -1,7 +1,7 @@
-{# the bar rows of a horizontal bar chart. expects: rows (label/value/bar, optional sub), empty, fill_class #}
+{# the bar rows of a horizontal bar chart. expects: rows (label/value/bar, optional sub and url), empty, fill_class #}
 {% for row in rows %}
 <div class="chart-row" title="{{ row.label }}: {{ row.value }}">
-    <span class="chart-name">{{ row.label }}</span>
+    <span class="chart-name">{% if row.url %}<a href="{{ row.url }}">{{ row.label }}</a>{% else %}{{ row.label }}{% endif %}</span>
     <span class="chart-track">
         <span class="chart-fill {{ fill_class }}" data-bar="{{ row.bar }}"></span>
     </span>
