@@ -1,6 +1,8 @@
 """Approvals that a later tier returned (see returned.py): a reviewer's own, and
 everybody's for a reviewer lead."""
 
+from math import floor
+
 from django.contrib import messages
 from django.contrib.auth.models import User
 from django.core.paginator import Paginator
@@ -9,16 +11,14 @@ from django.urls import reverse
 from django.views.decorators.http import require_POST
 
 from ...models import Profile
-from ...returned import APPROVED_AT, RETURNS, overturned_returns, return_counts, return_reasons
+from ...returned import APPROVED_AT, RETURNS, next_stage_results, overturned_returns, return_counts, return_reasons
 from ..helpers import add_bars, check_perms, display_name, staff_member_required
 from .queue import QUEUES
 from .review import ROLLBACK_PERMS, T1_VIEW_PERMS
 
 RETURNED_PER_PAGE = 25
-# Bars in each chart on the leads' page.
-RETURNS_CHART_LIMIT = 10
-# Fewer approvals than this and one return makes a rate that means nothing.
-RETURN_RATE_MIN_APPROVALS = 5
+# Fewer decided approvals than this and one return makes a rate that means nothing.
+RATE_MIN_DECIDED = 5
 
 
 def _rows(page, names=None):
@@ -68,46 +68,49 @@ def returned_approvals(request):
     })
 
 
-def _return_charts(counts, names):
-    """Who has had the most approvals returned, and the largest share of them.
+def _bar(reviewer_id, names, counts, **row):
+    """A chart row for one reviewer, whose name narrows the table to them when
+    there is anything of theirs in it."""
+    url = f"{reverse('all_returns')}?reviewer={reviewer_id}#returns" if reviewer_id in counts else ""
+    return {"label": names[reviewer_id], "url": url, **row}
 
-    Both, because the count alone mostly says who reviews the most. Each bar's
-    name narrows the table to that reviewer.
-    """
-    def bar(reviewer_id, **row):
-        return {
-            "label": names[reviewer_id],
-            "url": f"{reverse('all_returns')}?reviewer={reviewer_id}#returns",
-            **row,
-        }
 
-    most = sorted(counts.items(), key=lambda item: (-item[1]["returned"], names[item[0]].lower()))
-    rated = [
-        (reviewer_id, n, 100 * n["returned"] / n["approved"])
-        for reviewer_id, n in counts.items() if n["approved"] >= RETURN_RATE_MIN_APPROVALS
+def _most_returned(counts, names):
+    ranked = sorted(counts.items(), key=lambda item: (-item[1]["returned"], names[item[0]].lower()))
+    return add_bars([
+        _bar(reviewer_id, names, counts, value=n["returned"], sub=f"({n['T1']} T1, {n['T2']} T2)")
+        for reviewer_id, n in ranked
+    ])
+
+
+def _approval_rates(results, counts, names):
+    """One tier's reviewers by how often the next tier approved what they did,
+    best first, and of equal rates the one with more approvals behind it."""
+    ranked = [
+        (reviewer_id, passed, decided, 100 * passed / decided)
+        for reviewer_id, (passed, decided) in results.items() if decided >= RATE_MIN_DECIDED
     ]
-    rated.sort(key=lambda item: (-item[2], names[item[0]].lower()))
-    return {
-        "most": add_bars([
-            bar(reviewer_id, value=n["returned"], sub=f"({n['T1']} T1, {n['T2']} T2)")
-            for reviewer_id, n in most[:RETURNS_CHART_LIMIT]
-        ]),
-        # Drawn against 100%, not against the longest bar.
-        "rate": [
-            bar(reviewer_id, value=f"{rate:.0f}%", bar=round(rate, 1), sub=f"({n['returned']} of {n['approved']})")
-            for reviewer_id, n, rate in rated[:RETURNS_CHART_LIMIT]
-        ],
-    }
+    ranked.sort(key=lambda item: (-item[3], -item[2], names[item[0]].lower()))
+    # Drawn against 100%, not against the longest bar.
+    return [
+        _bar(
+            reviewer_id, names, counts,
+            value=f"{floor(rate)}%", bar=round(rate, 1), sub=f"({passed} of {decided})",
+        )
+        for reviewer_id, passed, decided, rate in ranked
+    ]
 
 
 @staff_member_required
 @check_perms(ROLLBACK_PERMS)
 def all_returns(request):
-    """Every returned approval, whose they were, and who has the most."""
+    """Every returned approval, who has the most, and how often each reviewer's
+    approvals pass the next tier."""
     counts = return_counts()
+    at_t2, at_t3 = next_stage_results("T2"), next_stage_results("T3")
     names = {
         user.id: display_name(user)
-        for user in User.objects.filter(id__in=counts).select_related("hackclub_profile")
+        for user in User.objects.filter(id__in={*counts, *at_t2, *at_t3}).select_related("hackclub_profile")
     }
     # Only somebody the picker offers; anything else shows everyone.
     reviewer = {str(user_id): user_id for user_id in counts}.get(request.GET.get("reviewer"))
@@ -116,11 +119,15 @@ def all_returns(request):
     return render(request, "root/all_returns.html", {
         "page": page,
         "rows": _rows(page, names),
-        "charts": _return_charts(counts, names),
-        "rate_min_label": f"{RETURN_RATE_MIN_APPROVALS}+ approvals",
+        "charts": {
+            "most": _most_returned(counts, names),
+            "t1_rate": _approval_rates(at_t2, counts, names),
+            "t2_rate": _approval_rates(at_t3, counts, names),
+        },
+        "rate_min": RATE_MIN_DECIDED,
         "reviewer": reviewer,
         "reviewer_options": sorted(
-            ({"id": user_id, "name": name, "count": counts[user_id]["returned"]} for user_id, name in names.items()),
+            ({"id": user_id, "name": names[user_id], "count": n["returned"]} for user_id, n in counts.items()),
             key=lambda option: option["name"].lower(),
         ),
     })

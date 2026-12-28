@@ -8,6 +8,7 @@ from django.test import override_settings
 from django.urls import reverse
 
 from ..models import Profile, Ship, T1, T2, T3
+from ..returned import next_stage_results
 from .base import BaseTestCase, grant_perms, make_project, make_ship, make_user
 
 
@@ -234,16 +235,50 @@ class AllReturnsPageTests(ReturnedApprovalTestCase):
 		self.assertEqual(self.bars(response, "most"), [("t2er", 3, "(2 T1, 1 T2)"), ("t1er", 1, "(1 T1, 0 T2)")])
 		self.assertEqual([row["bar"] for row in response.context["charts"]["most"]], [100.0, 33.3])
 
-	def test_the_share_is_of_every_approval_and_needs_a_few(self):
-		self.t2_decide(self.approved_at_t1())
-		for _ in range(3):
-			self.approved_at_t1()
-		# One of four: under the minimum.
-		self.assertEqual(self.bars(self.page(), "rate"), [])
-		self.approved_at_t1()
+	def decided_at_t2(self, *decisions, reviewer=None):
+		"""One T1 approval per decision, each ruled on by T2."""
+		for decision in decisions:
+			ship = self.approved_at_t1(reviewer=reviewer)
+			T2.objects.create(ship=ship, reviewer=self.t2er, decision=decision)
+
+	def test_each_tier_has_its_own_approval_rates(self):
+		A, R = T2.Decision.APPROVE, T2.Decision.RETURN_T1
+		self.decided_at_t2(A, A, A, A, R)
+		self.decided_at_t2(A, A, A, A, A, reviewer=self.other)
+		for ship in Ship.objects.filter(t2_reviews__decision=A)[:5]:
+			T3.objects.create(ship=ship, reviewer=self.t3er, decision=T3.Decision.APPROVE, payout_time=0, airtable_time=0)
 		response = self.page()
-		self.assertEqual(self.bars(response, "rate"), [("t1er", "20%", "(1 of 5)")])
-		self.assertEqual(response.context["charts"]["rate"][0]["bar"], 20.0)
+		self.assertEqual(self.bars(response, "t1_rate"), [("other", "100%", "(5 of 5)"), ("t1er", "80%", "(4 of 5)")])
+		self.assertEqual([row["bar"] for row in response.context["charts"]["t1_rate"]], [100.0, 80.0])
+		self.assertEqual(self.bars(response, "t2_rate"), [("t2er", "100%", "(5 of 5)")])
+		# "other" has nothing in the table to narrow it to.
+		self.assertEqual([bool(row["url"]) for row in response.context["charts"]["t1_rate"]], [False, True])
+
+	def test_a_rate_needs_enough_decided_approvals(self):
+		self.decided_at_t2(*[T2.Decision.APPROVE] * 4)
+		# Still waiting on T2, so it isn't the fifth.
+		self.approved_at_t1()
+		self.assertEqual(self.bars(self.page(), "t1_rate"), [])
+
+	def test_a_request_for_changes_didnt_pass(self):
+		self.decided_at_t2(*[T2.Decision.APPROVE] * 4, T2.Decision.CHANGES)
+		self.assertEqual(self.bars(self.page(), "t1_rate"), [("t1er", "80%", "(4 of 5)")])
+
+	def test_a_rate_never_rounds_up_to_perfect(self):
+		self.decided_at_t2(*[T2.Decision.APPROVE] * 200, T2.Decision.RETURN_T1)
+		self.assertEqual(self.bars(self.page(), "t1_rate"), [("t1er", "99%", "(200 of 201)")])
+
+	def test_an_approval_counts_once_by_its_last_decision(self):
+		ship = self.approved_at_t1()
+		# Passed by T2, sent back by T3, and then returned by T2 after all.
+		T2.objects.create(ship=ship, reviewer=self.t2er, decision=T2.Decision.APPROVE)
+		T2.objects.create(ship=ship, reviewer=self.t2er, decision=T2.Decision.RETURN_T1)
+		self.assertEqual(next_stage_results("T2"), {self.t1er.id: (0, 1)})
+		# A second approval of the same ship is judged on its own.
+		self.approved_at_t1(reviewer=self.other, ship=ship)
+		self.assertEqual(next_stage_results("T2"), {self.t1er.id: (0, 1)})
+		T2.objects.create(ship=ship, reviewer=self.t2er, decision=T2.Decision.APPROVE)
+		self.assertEqual(next_stage_results("T2"), {self.t1er.id: (0, 1), self.other.id: (1, 1)})
 
 	def test_filtering_by_reviewer_narrows_the_table_not_the_charts(self):
 		mine = self.approved_at_t1()

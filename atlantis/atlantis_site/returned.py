@@ -76,21 +76,47 @@ def overturned_returns(approver_id=None):
 
 
 def return_counts():
-    """{reviewer id: {"T1": n, "T2": n, "returned": n, "approved": n}} for
-    everyone with an approval that was returned. T1 and T2 are where they made
-    the approvals; "approved" is every approval they have made at either."""
+    """{reviewer id: {"T1": n, "T2": n, "returned": n}} for everyone with an
+    approval that was returned. T1 and T2 are where they made the approvals."""
     counts = {}
     for tier, approved_at in APPROVED_AT.items():
         rows = _answered_returns(tier).order_by().values("approver").annotate(n=Count("id"))
         for row in rows:
-            entry = counts.setdefault(row["approver"], {"T1": 0, "T2": 0, "returned": 0, "approved": 0})
+            entry = counts.setdefault(row["approver"], {"T1": 0, "T2": 0, "returned": 0})
             entry[approved_at] += row["n"]
             entry["returned"] += row["n"]
-    for approvals in APPROVALS.values():
-        rows = approvals.filter(reviewer__in=counts).order_by().values("reviewer").annotate(n=Count("id"))
-        for row in rows:
-            counts[row["reviewer"]]["approved"] += row["n"]
     return counts
+
+
+def next_stage_results(tier):
+    """{reviewer id: (passed, decided)} for the approvals that `tier` ("T2" or
+    "T3") has ruled on: how many each reviewer of the tier before made, and how
+    many of those it approved.
+
+    Each approval counts once, by the last decision made on it before the ship
+    was approved again. A request for changes is a decision that didn't pass
+    it. An approval still waiting on the next tier isn't counted at all.
+    """
+    approvals = APPROVALS[tier].filter(
+        ship=OuterRef("ship"), reviewed_at__lte=OuterRef("reviewed_at"),
+    )
+    decisions = (
+        {"T2": T2, "T3": T3}[tier].objects
+        .annotate(
+            approval=Subquery(approvals.values("id")[:1]),
+            approver=Subquery(approvals.values("reviewer_id")[:1]),
+        )
+        .filter(approval__isnull=False)
+        .order_by("reviewed_at", "id")
+        .values_list("approval", "approver", "decision")
+    )
+    # Oldest first, so the last decision on an approval is the one kept.
+    latest = {approval: (approver, decision) for approval, approver, decision in decisions}
+    results = {}
+    for approver, decision in latest.values():
+        passed, decided = results.get(approver, (0, 0))
+        results[approver] = (passed + (decision == T2.Decision.APPROVE), decided + 1)
+    return results
 
 
 def return_reasons(review, tier):

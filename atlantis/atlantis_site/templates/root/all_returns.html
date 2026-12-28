@@ -12,11 +12,11 @@
     </header>
 
     <section class="chart-grid fill rq-return-charts">
-        {% include "root/_metric_chart.html" with title="Most approvals returned" rows=charts.most empty="Nothing has been returned yet" %}
-        {% with "Largest share of approvals returned ("|add:rate_min_label|add:")" as rate_title %}
-            {% include "root/_metric_chart.html" with title=rate_title rows=charts.rate empty="Nobody has enough approvals yet" %}
-        {% endwith %}
+        {% include "root/_metric_chart.html" with title="T1 reviewers: approval rate at T2" rows=charts.t1_rate empty="Nobody has enough decided approvals yet" %}
+        {% include "root/_metric_chart.html" with title="T2 reviewers: approval rate at T3" rows=charts.t2_rate empty="Nobody has enough decided approvals yet" %}
+        {% include "root/_metric_chart.html" with title="Most approvals returned" rows=charts.most wide=True empty="Nothing has been returned yet" %}
     </section>
+    <p class="rq-hint">Approval rates are of the approvals the next tier has decided on, for reviewers with at least {{ rate_min }}. A request for changes counts as not approved.</p>
 
     <section class="rq-section" id="returns">
         <div class="rq-section-head">
