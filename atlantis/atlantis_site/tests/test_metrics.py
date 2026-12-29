@@ -23,7 +23,7 @@ from django.utils import timezone
 from .. import challenge, weeks
 from ..models import ActiveDay, AirtableSubmission, AuditLog, FinalWeekExtension, Item, Journal, Order, Ship, T1, T2, T3, MetricsSnapshot, Profile, SaverCredit, TimelapseReview
 from ..presence import WRITE_EVERY, record_seen
-from ..views.admin.metrics import build_metrics, build_streak_stats
+from ..views.admin.metrics import _rate_scatter, build_metrics, build_streak_stats
 from .base import (
 	BaseTestCase,
 	approve_timelapse,
@@ -1325,6 +1325,22 @@ class ReviewTrendTests(BaseTestCase):
 		# One colour per reviewer across the desks.
 		self.assertNotEqual(charts["t1"]["datasets"][1]["color"], charts["t2"]["datasets"][0]["color"])
 
+	def test_the_scatter_fits_a_line_and_places_each_reviewer_from_it(self):
+		row = lambda label, own, rate, decided=4: {"label": label, "own_rate": own, "rate": rate, "decided": decided}
+		rows = [row("a", 20, 40), row("b", 40, 50), row("c", 60, 80), row("d", 80, 70), row("e", 90, None, 0)]
+		scatter = _rate_scatter(rows)
+		# Worked by hand: slope 1200/2000, through the means (50, 60); residuals
+		# -2, -4, 14, -8 over a spread of sqrt(280 / 2).
+		self.assertEqual(scatter["fit"], {"slope": 0.6, "intercept": 30.0, "r": 0.85})
+		self.assertEqual(
+			[(p["label"], p["sigma"]) for p in scatter["points"]],
+			[("a", -0.17), ("b", -0.34), ("c", 1.18), ("d", -0.68)],
+		)
+		# Two points always sit on a line, so there is nothing to fit.
+		scatter = _rate_scatter(rows[:2])
+		self.assertIsNone(scatter["fit"])
+		self.assertEqual([p["sigma"] for p in scatter["points"]], [None, None])
+
 	def test_each_approval_is_judged_by_the_next_desks_first_decision_on_it(self):
 		t1_a, t1_b, t1_c = (make_user(name, slack_id=f"U0{name.upper()}") for name in ("ta", "tb", "tc"))
 		t2_a, t2_b = (make_user(name, slack_id=f"U0{name.upper()}") for name in ("sa", "sb"))
@@ -1371,6 +1387,7 @@ class ReviewTrendTests(BaseTestCase):
 		summary = {
 			desk: [(row["label"], row["rate"], row["sub"], row["own_rate"], row["own_sub"]) for row in rows]
 			for desk, rows in charts.items()
+			if not desk.endswith("_scatter")
 		}
 		# The own rate counts every review at the desk, superseded approvals
 		# and rejections included; returns and changes aren't approvals.
@@ -1390,6 +1407,13 @@ class ReviewTrendTests(BaseTestCase):
 			],
 		})
 
+		# Only ta and tb have a decided T1 approval: two points, so no line.
+		self.assertEqual(
+			[(p["label"], p["x"], p["y"]) for p in charts["t1_scatter"]["points"]],
+			[("ta", 100.0, 50.0), ("tb", 66.7, 100.0)],
+		)
+		self.assertIsNone(charts["t1_scatter"]["fit"])
+
 		viewer = grant_perms(make_user("watcher", slack_id="U0WATCH"), "metrics")
 		self.client.force_login(viewer)
 		self.assertContains(self.client.get(reverse("metrics")), '"label": "ta", "sub": "2 of 4 \\u00b7 1 waiting", "rate": 50.0')
@@ -1399,7 +1423,7 @@ class ReviewTrendTests(BaseTestCase):
 		response = self.client.get(reverse("metrics"), {"approvals_since": "2026-11-03"})
 		rows = response.context["reviews"]["next_tier_approval"]
 		self.assertEqual(
-			{desk: [(row["label"], row["sub"]) for row in desk_rows] for desk, desk_rows in rows.items()},
+			{desk: [(row["label"], row["sub"]) for row in desk_rows] for desk, desk_rows in rows.items() if not desk.endswith("_scatter")},
 			{
 				# tb's only reviews in range are an approval nothing judged and
 				# a rejection: no next-stage rate, but an own rate.
