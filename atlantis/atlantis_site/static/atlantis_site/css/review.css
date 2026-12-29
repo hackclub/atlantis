@@ -3278,3 +3278,78 @@
 @media (prefers-reduced-motion: reduce) {
     .root-page .is-busy::before { animation-duration: 2.4s; }
 }
+
+/* ============================================================
+   Phones
+
+   Only a touch screen at phone width matches, so a desktop browser, however
+   narrow its window, keeps the layout above unchanged.
+   ============================================================ */
+
+@media (max-width: 760px) and (pointer: coarse) {
+    /* The top bar takes two rows: the queue buttons with the tab-opening
+       actions scrolling beside them, then the subject on its own line, where
+       the title can wrap instead of shrinking to a sliver. */
+    .root-page .rv-topbar {
+        flex-wrap: wrap;
+        row-gap: 8px;
+    }
+
+    .root-page .rv-sep {
+        display: none;
+    }
+
+    .root-page .rv-topbar > .rv-topbar-right {
+        flex: 1 1 0;
+        min-width: 0;
+        margin-left: 0;
+    }
+
+    .root-page .rv-topbar-left > .rv-topbar-subject {
+        order: 1;
+        flex: 1 1 100%;
+        flex-wrap: wrap;
+        row-gap: 6px;
+        min-width: 0;
+        overflow: visible;
+        mask-image: none;
+    }
+
+    .root-page .rv-subject-title {
+        flex-basis: 100%;
+        order: -1;
+        max-width: none;
+        white-space: normal;
+        font-size: 15px;
+    }
+
+    /* There is no keyboard to press them with. */
+    .root-page .rv kbd,
+    .root-page .rq kbd,
+    .root-page .rq-hint,
+    .root-page [data-shortcut-help] {
+        display: none;
+    }
+
+    /* Safari zooms the page into any field under 16px when it takes focus. */
+    .root-page .rv textarea,
+    .root-page .rv input,
+    .root-page .rv select,
+    .root-page .rq textarea,
+    .root-page .rq input,
+    .root-page .rq select {
+        font-size: 16px;
+    }
+
+    /* The queue table scrolls sideways rather than squeezing the project
+       column to a word per line. */
+    .root-page .rq-project-cell > div {
+        min-width: 180px;
+    }
+
+    .root-page .rq-table td,
+    .root-page .rq-table th {
+        padding-left: 10px;
+        padding-right: 10px;
+    }
+}
