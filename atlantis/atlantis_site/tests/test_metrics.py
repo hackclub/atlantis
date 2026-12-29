@@ -1345,19 +1345,26 @@ class ReviewTrendTests(BaseTestCase):
 			[(p["label"], p["bar"]) for p in scatter["ranked"]],
 			[("c", 50.0), ("a", 7.2), ("b", 14.4), ("d", 28.8)],
 		)
-		# Under 5 approvals passed at the next stage, a is left off the board
-		# but still in the fit and its sigmas; under 15 gets the badge. The
-		# bars now scale against the furthest reviewer listed.
+		# Everyone stays on the board. Of four, a's 3 passed approvals puts 1
+		# at or below it: under 12 and within the bottom 30% (1.2 reviewers),
+		# so it's badged. b's 5 is under 12 too, but with a below it that's 2
+		# of four, past the bottom 30%.
 		few = [dict(r) for r in rows]
-		for r, approved in zip(few, (4, 5, 15, 14)):
+		for r, approved in zip(few, (3, 5, 15, 14)):
 			r["approved"] = approved
 		scatter = _rate_scatter(few)
 		self.assertEqual(scatter["fit"], {"slope": 0.6, "intercept": 30.0, "r": 0.85})
-		self.assertEqual([p["label"] for p in scatter["points"]], ["a", "b", "c", "d"])
 		self.assertEqual(
 			[(p["label"], p["bar"], p["few"]) for p in scatter["ranked"]],
-			[("c", 50.0, False), ("b", 14.4, True), ("d", 28.8, True)],
+			[("c", 50.0, False), ("a", 7.2, True), ("b", 14.4, False), ("d", 28.8, False)],
 		)
+		# Under 12 alone isn't enough: a with 12 is in the bottom 30% but not under it.
+		few[0]["approved"] = 12
+		self.assertEqual({p["label"]: p["few"] for p in _rate_scatter(few)["ranked"]}, {"a": False, "b": True, "c": False, "d": False})
+		# Tied at 3, a and b put 2 at or below each: past the bottom 30%, so
+		# neither is badged.
+		few[0]["approved"] = few[1]["approved"] = 3
+		self.assertEqual({p["label"]: p["few"] for p in _rate_scatter(few)["ranked"]}, {"a": False, "b": False, "c": False, "d": False})
 		# a weighs twice what the others do, worked by hand: means (44, 56),
 		# slope 1680/2720, r 1680/sqrt(2720 * 1320); residuals -1.18, -3.53,
 		# 14.12, -8.24 over sqrt(282.35 / 5 * 4 / 2).
