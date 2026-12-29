@@ -222,6 +222,61 @@
 
 .scatter-canvas { height: 380px; }
 
+/* The σ leaderboards: a bar out from the fitted line in the middle, right
+   for above it and left for below. */
+.sigma-track {
+    position: relative;
+    height: 14px;
+    background: var(--mviz-track);
+    border-radius: 4px;
+}
+
+.sigma-track::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: -2px;
+    bottom: -2px;
+    width: 1px;
+    background: var(--mviz-muted);
+}
+
+.sigma-fill {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    min-width: 2px;
+    background: var(--mviz-good);
+    border-radius: 0 4px 4px 0;
+}
+
+.sigma-fill.below {
+    background: var(--mviz-bad);
+    border-radius: 4px 0 0 4px;
+}
+
+/* One width for every value, so the line sits in the same place on each row. */
+.sigma-row { grid-template-columns: minmax(0, 40%) minmax(40px, 1fr) 7ch; }
+
+.sigma-rank {
+    color: var(--mviz-muted);
+    font-variant-numeric: tabular-nums;
+}
+
+.sigma-swatch {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-right: 6px;
+    vertical-align: 1px;
+}
+
+/* The shapes the scatter gives reviewers once the colours repeat. */
+.sigma-swatch.shape-1 { border-radius: 0; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+.sigma-swatch.shape-2 { border-radius: 0; }
+.sigma-swatch.shape-3 { border-radius: 0; clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
+
 .chart-note {
     color: var(--mviz-muted);
     font-size: 12px;

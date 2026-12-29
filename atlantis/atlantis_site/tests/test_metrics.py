@@ -1337,10 +1337,16 @@ class ReviewTrendTests(BaseTestCase):
 			[(p["label"], p["sigma"]) for p in scatter["points"]],
 			[("a", -0.17), ("b", -0.34), ("c", 1.18), ("d", -0.68)],
 		)
+		# The leaderboard: above the line first, bars against the furthest one.
+		self.assertEqual(
+			[(p["label"], p["bar"]) for p in scatter["ranked"]],
+			[("c", 50.0), ("a", 7.2), ("b", 14.4), ("d", 28.8)],
+		)
 		# Two points always sit on a line, so there is nothing to fit.
 		scatter = _rate_scatter(rows[:2])
 		self.assertIsNone(scatter["fit"])
 		self.assertEqual([p["sigma"] for p in scatter["points"]], [None, None])
+		self.assertEqual(scatter["ranked"], [])
 
 	def test_each_approval_is_judged_by_the_next_desks_first_decision_on_it(self):
 		t1_a, t1_b, t1_c = (make_user(name, slack_id=f"U0{name.upper()}") for name in ("ta", "tb", "tc"))
@@ -1382,8 +1388,17 @@ class ReviewTrendTests(BaseTestCase):
 
 		# tc has turned the return DM off.
 		Profile.objects.filter(user=t1_c).update(return_dms=False)
+		# Only tb may still review, so only tb is on the reviews-per-day charts.
+		grant_perms(t1_b, "t1_review")
 
-		charts = build_metrics(day(8, 12))["reviews"]["next_tier_approval"]
+		reviews = build_metrics(day(8, 12))["reviews"]
+		charts = reviews["next_tier_approval"]
+		# tb keeps the colour those charts gave them; everyone else takes the
+		# markers after it.
+		(desk_band,) = reviews["desk_reviews"]["t1"]["datasets"]
+		markers = {p["label"]: p["color"] for key in ("t1_scatter", "t2_scatter") for p in charts[key]["points"]}
+		self.assertEqual(markers["tb"], desk_band["color"])
+		self.assertNotIn(desk_band["color"], [color for label, color in markers.items() if label != "tb"])
 
 		summary = {
 			desk: [(row["label"], row["rate"], row["sub"], row["own_rate"], row["own_sub"]) for row in rows]
