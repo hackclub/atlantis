@@ -767,11 +767,18 @@ def _rate_row(label, counts):
 # halfway between every reviewer counting once and counting once per review.
 REVIEW_WEIGHT_DEFAULT = 0.5
 
-# The σ leaderboards leave off reviewers with fewer approvals the next stage
-# also approved than SIGMA_BOARD_MIN, and badge those under SIGMA_BOARD_FEW: on
-# so few, where someone sits says little about them.
-SIGMA_BOARD_MIN = 5
-SIGMA_BOARD_FEW = 15
+# The σ leaderboards badge reviewers with fewer approvals the next stage also
+# approved than SIGMA_BOARD_FEW who are also in the bottom
+# SIGMA_BOARD_FEW_SHARE of the board by that count: on so few, where someone
+# sits says little about them.
+SIGMA_BOARD_FEW, SIGMA_BOARD_FEW_SHARE = 12, 0.3
+
+
+def _in_bottom(count, counts, share):
+    """Whether `count` is in the bottom `share` of `counts`: fewer than that
+    share of them are strictly below it. Only those below count against a
+    reviewer, so a tie that straddles the boundary is in it whole."""
+    return sum(c < count for c in counts) < share * len(counts)
 
 
 def _rate_scatter(rows, review_weight=REVIEW_WEIGHT_DEFAULT):
@@ -796,11 +803,11 @@ def _rate_scatter(rows, review_weight=REVIEW_WEIGHT_DEFAULT):
 
     "ranked" is the points with a sigma, furthest above the line first: the
     reviewers whose approvals pass more often than their approval rate
-    predicts. Only reviewers with at least SIGMA_BOARD_MIN approvals the next
-    stage also approved are on it, and "few" marks those under
-    SIGMA_BOARD_FEW; the points, the line, r and every sigma still count
-    everyone. Each carries its sigma as a half-width bar ("bar", a percentage
-    of the furthest listed point's distance) for a chart centred on the line."""
+    predicts. Everyone with a sigma is on it; "few" marks those with under
+    SIGMA_BOARD_FEW approvals the next stage also approved who are also in the
+    bottom SIGMA_BOARD_FEW_SHARE of the board by that count. Each carries its
+    sigma as a half-width bar ("bar", a percentage of the furthest point's
+    distance) for a chart centred on the line."""
     points = [
         {
             "label": row["label"], "x": row["own_rate"], "y": row["rate"], "decided": row["decided"],
@@ -812,7 +819,7 @@ def _rate_scatter(rows, review_weight=REVIEW_WEIGHT_DEFAULT):
     ]
     scatter = {
         "points": points, "fit": None, "ranked": [],
-        "board_min": SIGMA_BOARD_MIN, "board_few": SIGMA_BOARD_FEW,
+        "board_few": SIGMA_BOARD_FEW, "board_few_pct": round(SIGMA_BOARD_FEW_SHARE * 100),
     }
     n = len(points)
     if n < 3:
@@ -836,13 +843,15 @@ def _rate_scatter(rows, review_weight=REVIEW_WEIGHT_DEFAULT):
     spread = (sum(p["weight"] * e * e for p, e in zip(points, residuals)) / total * n / (n - 2)) ** 0.5
     for point, residual in zip(points, residuals):
         point["sigma"] = round(residual / spread, 2) if spread > 1e-9 else None
+    counts = [p["approved"] for p in points if p["sigma"] is not None]
     ranked = sorted(
-        (p for p in points if p["sigma"] is not None and p["approved"] >= SIGMA_BOARD_MIN), key=lambda p: (-p["sigma"], p["label"].lower()),
+        (p for p in points if p["sigma"] is not None),
+        key=lambda p: (-p["sigma"], p["label"].lower()),
     )
     furthest = max((abs(p["sigma"]) for p in ranked), default=0)
     scatter["ranked"] = [
         {
-            **p, "few": p["approved"] < SIGMA_BOARD_FEW,
+            **p, "few": p["approved"] < SIGMA_BOARD_FEW and _in_bottom(p["approved"], counts, SIGMA_BOARD_FEW_SHARE),
             "bar": round(abs(p["sigma"]) / furthest * 50, 1) if furthest else 0,
         }
         for p in ranked

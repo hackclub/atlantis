@@ -1345,19 +1345,27 @@ class ReviewTrendTests(BaseTestCase):
 			[(p["label"], p["bar"]) for p in scatter["ranked"]],
 			[("c", 50.0), ("a", 7.2), ("b", 14.4), ("d", 28.8)],
 		)
-		# Under 5 approvals passed at the next stage, a is left off the board
-		# but still in the fit and its sigmas; under 15 gets the badge. The
-		# bars now scale against the furthest reviewer listed.
+		# Everyone stays on the board. Of four, a's 3 passed approvals has
+		# none below it and b's 5 has one (25%): both under the bottom 30%
+		# (1.2 reviewers) and under 12, so both are badged. c's 8 has two below
+		# it (50%), past the bottom 30%; d's 14 isn't under 12.
 		few = [dict(r) for r in rows]
-		for r, approved in zip(few, (4, 5, 15, 14)):
+		for r, approved in zip(few, (3, 5, 8, 14)):
 			r["approved"] = approved
 		scatter = _rate_scatter(few)
 		self.assertEqual(scatter["fit"], {"slope": 0.6, "intercept": 30.0, "r": 0.85})
-		self.assertEqual([p["label"] for p in scatter["points"]], ["a", "b", "c", "d"])
 		self.assertEqual(
 			[(p["label"], p["bar"], p["few"]) for p in scatter["ranked"]],
-			[("c", 50.0, False), ("b", 14.4, True), ("d", 28.8, True)],
+			[("c", 50.0, False), ("a", 7.2, True), ("b", 14.4, True), ("d", 28.8, False)],
 		)
+		# Under 12 alone isn't enough: a with 12 is past it, and c's 8 now has
+		# only b below it, so c moves into the bottom 30%.
+		few[0]["approved"] = 12
+		self.assertEqual({p["label"]: p["few"] for p in _rate_scatter(few)["ranked"]}, {"a": False, "b": True, "c": True, "d": False})
+		# Tied at 3, a and b straddle the boundary (two of four at or below 3,
+		# none below it): the whole tie is badged; c's 8 has both below it.
+		few[0]["approved"] = few[1]["approved"] = 3
+		self.assertEqual({p["label"]: p["few"] for p in _rate_scatter(few)["ranked"]}, {"a": True, "b": True, "c": False, "d": False})
 		# a weighs twice what the others do, worked by hand: means (44, 56),
 		# slope 1680/2720, r 1680/sqrt(2720 * 1320); residuals -1.18, -3.53,
 		# 14.12, -8.24 over sqrt(282.35 / 5 * 4 / 2).
@@ -1494,4 +1502,4 @@ class ReviewTrendTests(BaseTestCase):
 		for given, used in (("0.25", 0.25), ("7", 1.0), ("-1", 0.0), ("lots", 0.5)):
 			response = self.client.get(reverse("metrics"), {"review_weight": given})
 			self.assertEqual(response.context["review_weight"], used)
-		self.assertContains(response, 'id="review-weight" min="0" max="1" step="0.05" value="0.5"')
+		self.assertContains(response, 'id="review-weight" form="approval-rate" min="0" max="1" step="0.05" value="0.5"')

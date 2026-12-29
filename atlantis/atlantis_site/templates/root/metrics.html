@@ -509,22 +509,29 @@
             <input type="date" name="approvals_since" id="approvals-since" value="{{ approvals_since }}">
             <button type="submit">Go</button>
             {% if approvals_since %}<a href="{% url 'metrics' %}?review_weight={{ review_weight }}#approval-rate">All time</a>{% endif %}
-            <span class="picker-group">
-                <label for="review-weight">Weight fits by review count</label>
-                <input type="range" name="review_weight" id="review-weight" min="0" max="1" step="0.05" value="{{ review_weight }}"
-                       aria-describedby="review-weight-value">
-                <output id="review-weight-value" for="review-weight">{{ review_weight|floatformat:2 }}</output>
-            </span>
-            <span class="picker-hint">0: every reviewer counts once · 1: once per review</span>
         </form>
         {% endif %}
         <div class="chart-grid fill">
             {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t1" title="T1 approval rates: approved at T2, and of their own reviews" rows=reviews.next_tier_approval.t1 empty="No T1 reviews in this range" %}
             {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t2" title="T2 approval rates: approved at T3, and of their own reviews" rows=reviews.next_tier_approval.t2 empty="No T2 reviews in this range" %}
+        </div>
+        {% if not snapshot %}
+        {# Part of the date filter's form, so each keeps the other's value. #}
+        <div class="metrics-picker fit-weight" id="fit-weight">
+            <span class="picker-group">
+                <label for="review-weight">Weight fits by review count</label>
+                <input type="range" name="review_weight" id="review-weight" form="approval-rate" min="0" max="1" step="0.05" value="{{ review_weight }}"
+                       aria-describedby="review-weight-value">
+                <output id="review-weight-value" for="review-weight">{{ review_weight|floatformat:2 }}</output>
+            </span>
+            <span class="picker-hint">0: every reviewer counts once · 1: once per review</span>
+        </div>
+        {% endif %}
+        <div class="chart-grid fill">
             {% include "root/_metric_scatter_chart.html" with anchor="approval-scatter-t1" title="T1: approved at T2 against share of reviews that approve" scatter=reviews.next_tier_approval.t1_scatter empty="No decided T1 approvals in this range" %}
             {% include "root/_metric_scatter_chart.html" with anchor="approval-scatter-t2" title="T2: approved at T3 against share of reviews that approve" scatter=reviews.next_tier_approval.t2_scatter empty="No decided T2 approvals in this range" %}
-            {% include "root/_metric_sigma_board.html" with title="T1 reviewers by σ from the line" scatter=reviews.next_tier_approval.t1_scatter empty="Needs at least three T1 reviewers with decided approvals, and one with five passed at T2" %}
-            {% include "root/_metric_sigma_board.html" with title="T2 reviewers by σ from the line" scatter=reviews.next_tier_approval.t2_scatter empty="Needs at least three T2 reviewers with decided approvals, and one with five passed at T3" %}
+            {% include "root/_metric_sigma_board.html" with title="T1 reviewers by σ from the line" scatter=reviews.next_tier_approval.t1_scatter empty="Needs at least three T1 reviewers with decided approvals" %}
+            {% include "root/_metric_sigma_board.html" with title="T2 reviewers by σ from the line" scatter=reviews.next_tier_approval.t2_scatter empty="Needs at least three T2 reviewers with decided approvals" %}
             {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t1-dms" title="T1 approval rates by whether the reviewer gets return DMs" rows=reviews.next_tier_approval.t1_dms empty="No T1 reviews in this range" %}
         </div>
     </section>
@@ -854,7 +861,11 @@
         if (weight) {
             const shown = document.getElementById('review-weight-value');
             weight.addEventListener('input', () => { shown.value = Number(weight.value).toFixed(2); });
-            weight.addEventListener('change', () => weight.form.requestSubmit());
+            // Back to the slider afterwards, not to the date filter above.
+            weight.addEventListener('change', () => {
+                weight.form.action = '#fit-weight';
+                weight.form.requestSubmit();
+            });
         }
 
         // The approval-rate scatters: a dot per reviewer, in the colour it has
