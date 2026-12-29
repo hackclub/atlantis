@@ -1494,4 +1494,4 @@ class ReviewTrendTests(BaseTestCase):
 		for given, used in (("0.25", 0.25), ("7", 1.0), ("-1", 0.0), ("lots", 0.5)):
 			response = self.client.get(reverse("metrics"), {"review_weight": given})
 			self.assertEqual(response.context["review_weight"], used)
-		self.assertContains(response, 'id="review-weight" min="0" max="1" step="0.05" value="0.5"')
+		self.assertContains(response, 'id="review-weight" form="approval-rate" min="0" max="1" step="0.05" value="0.5"')
