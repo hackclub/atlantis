@@ -726,6 +726,38 @@ class SlackDmTests(TestCase):
 		mock_post.side_effect = SlackApiError("nope", {"ok": False})
 		self.assertFalse(send_slack_dm("hello", "U123"))
 
+	@staticmethod
+	def _rate_limited(retry_after="7"):
+		response = MagicMock(status_code=429, headers={"Retry-After": retry_after})
+		return SlackApiError("ratelimited", response)
+
+	@patch("atlantis_site.views.helpers.time.sleep")
+	@patch("atlantis_site.views.helpers.slack_client.chat_postMessage")
+	def test_waits_out_a_rate_limit_when_asked(self, mock_post, sleep):
+		mock_post.side_effect = [self._rate_limited("7"), self._rate_limited("500"), {"ts": "1.0"}]
+		self.assertEqual(send_slack_dm("hello", "U123", rate_limit_retries=3), "1.0")
+		# As long as Slack asked, but never longer than the cap.
+		self.assertEqual([call.args[0] for call in sleep.call_args_list], [7, helpers.SLACK_RETRY_AFTER_MAX])
+
+	@patch("atlantis_site.views.helpers.time.sleep")
+	@patch("atlantis_site.views.helpers.slack_client.chat_postMessage")
+	def test_gives_up_after_its_retries_and_by_default(self, mock_post, sleep):
+		mock_post.side_effect = self._rate_limited()
+		self.assertFalse(send_slack_dm("hello", "U123", rate_limit_retries=2))
+		self.assertEqual(mock_post.call_count, 3)
+		mock_post.reset_mock()
+		sleep.reset_mock()
+		self.assertFalse(send_slack_dm("hello", "U123"))
+		self.assertEqual(mock_post.call_count, 1)
+		sleep.assert_not_called()
+
+	@patch("atlantis_site.views.helpers.time.sleep")
+	@patch("atlantis_site.views.helpers.slack_client.chat_postMessage")
+	def test_other_errors_are_not_retried(self, mock_post, sleep):
+		mock_post.side_effect = SlackApiError("channel_not_found", MagicMock(status_code=200, headers={}))
+		self.assertFalse(send_slack_dm("hello", "U123", rate_limit_retries=3))
+		self.assertEqual(mock_post.call_count, 1)
+
 
 class PrintablesFilesTests(TestCase):
 	def test_lists_every_file_with_its_preview_link(self):

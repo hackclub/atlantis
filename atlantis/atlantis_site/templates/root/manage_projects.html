@@ -27,6 +27,29 @@
         <a href="{% url 'manage_projects' %}" class="link-button">Clear</a>
         {% endif %}
     </form>
+    <section class="step-sweep" id="stepSweep" data-status-url="{% url 'step_sweep_status' %}" data-running="{{ step_sweep.running|yesno:'1,0' }}">
+        <div class="step-sweep-head">
+            <div>
+                <h2>STEP file check</h2>
+                <p class="muted">Requests changes on every ship in the T1 and T2 queues whose Printables page has no STEP file, and DMs each owner why. They can add one and resubmit. Finalized ships, the T3 queue and exempt projects are left alone.</p>
+            </div>
+            <form method="POST" action="{% url 'start_step_sweep' %}" id="stepSweepStart"{% if step_sweep.running %} hidden{% endif %}
+                  data-confirm="Check every T1 and T2 ship for a STEP file on Printables, and request changes on the ones without? Their owners are DM'd." data-confirm-ok="Start check" data-confirm-danger>
+                {% csrf_token %}
+                <button type="submit" class="danger">Request changes on ships without STEP files</button>
+            </form>
+            <form method="POST" action="{% url 'cancel_step_sweep' %}" id="stepSweepCancel"{% if not step_sweep.running %} hidden{% endif %}>
+                {% csrf_token %}
+                <button type="submit">Stop</button>
+            </form>
+        </div>
+        <div class="atl-progress" id="stepSweepProgress"{% if not step_sweep.id %} hidden{% endif %}>
+            <div class="atl-progress-track"><div class="atl-progress-fill" id="stepSweepFill" style="width: 0"></div></div>
+            <span class="atl-progress-label" id="stepSweepLabel"></span>
+        </div>
+        {{ step_sweep|json_script:"stepSweepInitial" }}
+    </section>
+
     <form method="POST" action="{% url 'db_delete_projects' %}" id="bulkDeleteForm" class="bulk-actions">
         {% csrf_token %}
         <label class="checkbox-label">
@@ -76,6 +99,7 @@
                         {{ project.status_display }}
                         {% if project.locked %}<span class="pill pill-bad">locked</span>{% endif %}
                         {% if project.deleted %}<span class="pill pill-bad">deleted</span>{% endif %}
+                        {% if project.step_exempt %}<span class="pill">no STEP needed</span>{% endif %}
                     </td>
                     <td class="row-actions">
                         <button
@@ -87,6 +111,7 @@
                             data-printables-url="{{ project.printables_canonical_url|default:'' }}"
                             data-editor-model-url="{{ project.editor_model_url|default:'' }}"
                             data-deleted="{{ project.deleted|yesno:'1,0' }}"
+                            data-step-exempt="{{ project.step_exempt|yesno:'1,0' }}"
                         >edit</button>
                         <form method="POST" action="{% url 'db_delete_project' project.id %}" class="db-delete-project-form" data-title="{{ project.title|default:'' }}"
                               data-confirm="Permanently delete &quot;{{ project.title|default:'this project' }}&quot; from the database? This cannot be undone." data-confirm-ok="Delete" data-confirm-danger>
@@ -143,6 +168,10 @@
                 <input id="editDeleted" name="editDeleted" type="checkbox" value="1">
                 Deleted
             </label>
+            <label class="checkbox-label">
+                <input id="editStepExempt" name="editStepExempt" type="checkbox" value="1">
+                Exempt from the STEP file requirement
+            </label>
 
             <div class="modal-actions">
                 <button type="button" id="cancelEditProject">Cancel</button>
@@ -153,6 +182,53 @@
 </div>
 
 <script>
+    // The STEP check runs on the server whether or not this page is open, so
+    // the bar is drawn from its saved progress on every load and polled while
+    // it runs.
+    (function () {
+        const panel = document.getElementById('stepSweep');
+        if (!panel) return;
+        const bar = document.getElementById('stepSweepProgress');
+        const fill = document.getElementById('stepSweepFill');
+        const label = document.getElementById('stepSweepLabel');
+        const startForm = document.getElementById('stepSweepStart');
+        const cancelForm = document.getElementById('stepSweepCancel');
+
+        function draw(state) {
+            if (!state || !state.id) {
+                bar.hidden = true;
+                return;
+            }
+            bar.hidden = false;
+            const percent = state.total ? Math.round(100 * state.processed / state.total) : 100;
+            fill.style.width = percent + '%';
+            const tally = state.changes_requested + ' sent back for changes, ' + state.skipped + ' kept or skipped'
+                + (state.failed ? ', ' + state.failed + " couldn't be checked" : '');
+            let status;
+            if (state.running) status = 'Checking ' + state.processed + ' of ' + state.total + ' ships (' + percent + '%)';
+            else if (state.cancelled) status = 'Stopped after ' + state.processed + ' of ' + state.total + ' ships';
+            else status = 'Last check finished: ' + state.total + ' ships';
+            label.textContent = status + ' · ' + tally;
+            bar.classList.toggle('is-done', !state.running);
+            startForm.hidden = state.running;
+            cancelForm.hidden = !state.running;
+        }
+
+        function poll() {
+            fetch(panel.dataset.statusUrl, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+                .then((response) => response.ok ? response.json() : null)
+                .then((state) => {
+                    if (state) draw(state);
+                    if (!state || state.running) setTimeout(poll, 2000);
+                })
+                .catch(() => setTimeout(poll, 5000));
+        }
+
+        const initial = JSON.parse(document.getElementById('stepSweepInitial').textContent);
+        draw(initial);
+        if (initial.running) setTimeout(poll, 2000);
+    })();
+
     (function () {
         const dialog = document.getElementById('editProjectPopup');
         const form = document.getElementById('editProjectForm');
@@ -162,6 +238,7 @@
         const printablesUrlInput = document.getElementById('editPrintablesUrl');
         const editorModelUrlInput = document.getElementById('editEditorModelUrl');
         const deletedInput = document.getElementById('editDeleted');
+        const stepExemptInput = document.getElementById('editStepExempt');
         const cancelBtn = document.getElementById('cancelEditProject');
 
         const editProjectUrlTemplate = "{% url 'admin_edit_project' 0 %}";
@@ -175,6 +252,7 @@
                 printablesUrlInput.value = button.dataset.printablesUrl || '';
                 editorModelUrlInput.value = button.dataset.editorModelUrl || '';
                 deletedInput.checked = button.dataset.deleted === '1';
+                stepExemptInput.checked = button.dataset.stepExempt === '1';
 
                 dialog.dataset.projectId = button.dataset.projectId;
                 dialog.showModal();

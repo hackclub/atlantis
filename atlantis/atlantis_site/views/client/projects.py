@@ -33,7 +33,7 @@ from ..admin.queue import review_links_for_project
 from .timelapse import _apply_session_payload
 from ..helpers import (
     is_valid_printables_url, normalize_printables_url, printables_model_id, PRINTABLES_URL_MESSAGE,
-    is_valid_editor_model_url, get_model_info, validate_file_size,
+    is_valid_editor_model_url, get_model_info, printables_has_step, PrintablesModelMissing, validate_file_size,
     sniff_image_extension, random_storage_key,
     notify_followers, rate_limit, fetch_aware, wants_json, run_in_background, tracked_minutes_for_journals, format_minutes,
     can_bypass_ship_requirements, ship_block_reason, field_max_length, fit, too_long,
@@ -41,6 +41,28 @@ from ..helpers import (
 )
 
 ADDRESS_BLOCK_MESSAGES = (NO_ADDRESS_MESSAGE, ADDRESS_UNAVAILABLE_MESSAGE)
+
+NO_STEP_FILE_MESSAGE = "Your Printables page needs a STEP file (.step or .stp) before you can ship."
+
+
+def step_file_problem(project, fresh=False):
+    """Why the project's Printables page stops it shipping for want of a STEP
+    file, or "" when it doesn't. An organizer can exempt a project.
+
+    fresh asks Printables again rather than using the cached copy, so a file
+    added a minute ago counts. A lookup that fails says so: shipping without
+    knowing would let a project with no STEP file through.
+    """
+    model_id = printables_model_id(project.printablesUrl)
+    if project.step_exempt or not model_id:
+        return ""
+    try:
+        model = get_model_info(model_id, fresh=fresh)
+    except PrintablesModelMissing:
+        return "Printables can't find the model your Printables URL links to."
+    except Exception:
+        return "We couldn't reach Printables to check for a STEP file. Try again in a minute."
+    return "" if printables_has_step(model) else NO_STEP_FILE_MESSAGE
 
 import os
 
@@ -556,6 +578,10 @@ def project_detail(request, project_id):
                     "slip": "slip-edit",
                     "action": "add the link",
                 })
+            else:
+                step_problem = step_file_problem(project)
+                if step_problem:
+                    ship_blockers.append({"text": step_problem})
             if not project.editor_model_url:
                 ship_blockers.append({
                     "text": "You need to upload or link your editor model before you can ship.",
@@ -1167,6 +1193,10 @@ def ship_project(request, project_id):
     if not project.description:
         messages.error(request, "Your project must have a description before you can ship!")
         return redirect("projects")
+    step_problem = step_file_problem(project, fresh=True)
+    if step_problem:
+        messages.error(request, step_problem)
+        return redirect("project_detail", project_id=project_id)
     # DEBUG-only, organizer-only: skip the journal and tracked-time gates so the
     # rest of the pipeline can be exercised without hours of real recording.
     bypass_requirements = can_bypass_ship_requirements(request.user)

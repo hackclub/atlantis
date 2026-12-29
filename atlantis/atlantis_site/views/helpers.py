@@ -41,6 +41,7 @@ import re
 import uuid
 import logging
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 import requests
 from sqids import Sqids
@@ -862,10 +863,18 @@ MODEL_INFO_FAILURE_TTL = 60
 _MODEL_INFO_FAILED = "failed"
 
 
-def get_model_info(model_id: str) -> dict:
-    """The Printables model behind model_id, cached; raises when it can't be had."""
+class PrintablesModelMissing(ValueError):
+    """Printables answered, and has no model under that ID."""
+
+
+def get_model_info(model_id: str, fresh: bool = False) -> dict:
+    """The Printables model behind model_id, cached; raises when it can't be had.
+
+    fresh skips the cached copy and asks Printables again, for a decision
+    that has to see a file added a minute ago. The answer is cached either way.
+    """
     cache_key = f"printables-model:{model_id}"
-    cached = cache.get(cache_key)
+    cached = None if fresh else cache.get(cache_key)
     if cached == _MODEL_INFO_FAILED:
         raise ValueError(f"Printables lookup for {model_id} failed recently")
     if cached is not None:
@@ -928,7 +937,7 @@ def _fetch_model_info(model_id: str) -> dict:
     # An ID Printables has no model for comes back as a null print, not an error.
     model = data["data"]["print"]
     if not model:
-        raise ValueError(f"Printables has no model {model_id}")
+        raise PrintablesModelMissing(f"Printables has no model {model_id}")
     return model
 
 # Printables sorts a model's files into these four lists by kind, and a file in
@@ -960,6 +969,19 @@ def printables_files(model: dict) -> list:
         })
     files.sort(key=lambda file: (file["folder"].lower(), file["name"].lower()))
     return files
+
+
+# The extensions a STEP export is saved under.
+STEP_FILE_TYPES = ("STEP", "STP")
+
+
+def printables_has_step(model: dict) -> bool:
+    """Whether any file on a Printables model, in a folder or not, is a STEP file."""
+    return any(
+        file["name"].rsplit(".", 1)[-1].upper() in STEP_FILE_TYPES
+        for kind in PRINTABLES_FILE_LISTS for file in model.get(kind) or []
+        if "." in file["name"]
+    )
 
 
 def printables_files_updated(model: dict):
@@ -1018,22 +1040,51 @@ def printables_license_terms(content: str) -> list:
     return terms
 
 
-def send_slack_message(content, channel):
+# The longest a rate-limited post waits before trying again, whatever Slack's
+# Retry-After asks for, so one answer can't park a thread for an hour.
+SLACK_RETRY_AFTER_MAX = 60
+
+
+def send_slack_message(content, channel, rate_limit_retries=0):
     """Post to a channel or DM. Returns the post's ts, or "" if Slack refused it.
 
     The ts is truthy, so callers that only want to know it went out can treat
     the result as a bool; slack_permalink turns it into a link to the post.
+
+    A rate-limited post is refused like any other unless rate_limit_retries
+    is set: then it waits as long as Slack's Retry-After says and tries again,
+    up to that many times. Only for callers already off the request, since
+    the wait blocks the thread.
     """
     if settings.DEBUG:
         content = f"[DEBUG/LOCAL DEV] {content}"
-    try:
-        response = slack_client.chat_postMessage(
-            channel=channel,
-            text=content
-        )
-        return response["ts"]
-    except SlackApiError:
-        return ""
+    for attempt in range(rate_limit_retries + 1):
+        try:
+            response = slack_client.chat_postMessage(
+                channel=channel,
+                text=content
+            )
+            return response["ts"]
+        except SlackApiError as exc:
+            limited = getattr(exc.response, "status_code", None) == 429
+            if not limited or attempt == rate_limit_retries:
+                if limited:
+                    logger.warning("Slack kept rate limiting a post to %s; gave up", channel)
+                return ""
+            time.sleep(min(_retry_after(exc.response), SLACK_RETRY_AFTER_MAX))
+    return ""
+
+
+def _retry_after(response):
+    """Seconds Slack asked a rate-limited caller to wait, or 1 if it didn't say."""
+    for name, value in (getattr(response, "headers", None) or {}).items():
+        if name.lower() == "retry-after":
+            value = value[0] if isinstance(value, (list, tuple)) else value
+            try:
+                return max(int(value), 1)
+            except (TypeError, ValueError):
+                break
+    return 1
 
 def slack_permalink(channel, ts):
     """The https link to one Slack message, or "" if Slack won't give one."""
@@ -1061,9 +1112,9 @@ def find_slack_message(channel, around, window, matches):
     found = [message["ts"] for message in response["messages"] if matches(message.get("text", ""))]
     return min(found, key=lambda ts: abs(float(ts) - around.timestamp()), default="")
 
-def send_slack_dm(content, user):
+def send_slack_dm(content, user, rate_limit_retries=0):
     # A DM is the same API call as a channel post, addressed to a Slack ID.
-    return send_slack_message(content, user)
+    return send_slack_message(content, user, rate_limit_retries=rate_limit_retries)
 
 # Most users conversations.invite takes in one call.
 SLACK_INVITE_BATCH = 1000

@@ -582,6 +582,36 @@
     max-width: 100%;
 }
 
+.root-page .step-sweep {
+    margin: 12px 0 16px;
+    padding: 14px 16px;
+    border: 1px solid var(--oc-line);
+    border-radius: var(--oc-radius);
+    background: var(--oc-surface);
+}
+
+.root-page .step-sweep-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+}
+
+.root-page .step-sweep h2 {
+    margin: 0 0 4px;
+    font-size: 16px;
+}
+
+.root-page .step-sweep p {
+    margin: 0;
+    max-width: 60ch;
+}
+
+.root-page .step-sweep form { flex: none; }
+
+.root-page .step-sweep .atl-progress { margin-top: 12px; }
+.root-page .step-sweep .atl-progress.is-done .atl-progress-fill { background: var(--oc-good); }
+
 .root-page .bulk-actions {
     align-items: center;
     padding: 12px 14px;
