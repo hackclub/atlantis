@@ -1,0 +1,18 @@
+{# reviewers ranked by how far they sit above or below a scatter's fitted line, in σ, with a bar each side of the line. expects: title, scatter (ranked), empty #}
+<div class="chart sigma-board">
+    <h4>{{ title }}</h4>
+    <p class="chart-note">σ from the best-fit line: above it, their approvals pass more often than their approval rate predicts. Hover a name for both rates.</p>
+    <div class="chart-bars">
+        {% for row in scatter.ranked %}
+        <div class="chart-row sigma-row" title="{{ row.label }}: {{ row.sigma|floatformat:2 }}σ · {{ row.x }}% of their reviews approve · {{ row.y }}% approved at the next stage of {{ row.decided }}">
+            <span class="chart-name"><span class="sigma-rank">{{ forloop.counter }}.</span> {% if row.color %}<span class="sigma-swatch" style="background: {{ row.color }}"></span>{% endif %}{{ row.label }}</span>
+            <span class="sigma-track">
+                <span class="sigma-fill {% if row.sigma < 0 %}below{% endif %}" style="{% if row.sigma < 0 %}right: 50%{% else %}left: 50%{% endif %}; width: {{ row.bar }}%"></span>
+            </span>
+            <span class="chart-val">{% if row.sigma > 0 %}+{% endif %}{{ row.sigma|floatformat:2 }}σ</span>
+        </div>
+        {% empty %}
+        <p class="chart-empty">{{ empty|default:"No data yet." }}</p>
+        {% endfor %}
+    </div>
+</div>

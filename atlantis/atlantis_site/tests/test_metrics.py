@@ -1326,20 +1326,49 @@ class ReviewTrendTests(BaseTestCase):
 		self.assertNotEqual(charts["t1"]["datasets"][1]["color"], charts["t2"]["datasets"][0]["color"])
 
 	def test_the_scatter_fits_a_line_and_places_each_reviewer_from_it(self):
-		row = lambda label, own, rate, decided=4: {"label": label, "own_rate": own, "rate": rate, "decided": decided}
+		row = lambda label, own, rate, decided=4, reviews=5: {
+			"label": label, "own_rate": own, "rate": rate, "decided": decided, "reviews": reviews,
+		}
 		rows = [row("a", 20, 40), row("b", 40, 50), row("c", 60, 80), row("d", 80, 70), row("e", 90, None, 0)]
 		scatter = _rate_scatter(rows)
-		# Worked by hand: slope 1200/2000, through the means (50, 60); residuals
+		self.assertEqual({p["color"] for p in scatter["points"]}, {None})
+		# Equal weights, worked by hand: slope 1200/2000, through the means (50, 60); residuals
 		# -2, -4, 14, -8 over a spread of sqrt(280 / 2).
 		self.assertEqual(scatter["fit"], {"slope": 0.6, "intercept": 30.0, "r": 0.85})
 		self.assertEqual(
 			[(p["label"], p["sigma"]) for p in scatter["points"]],
 			[("a", -0.17), ("b", -0.34), ("c", 1.18), ("d", -0.68)],
 		)
+		# The leaderboard: above the line first, bars against the furthest one.
+		self.assertEqual(
+			[(p["label"], p["bar"]) for p in scatter["ranked"]],
+			[("c", 50.0), ("a", 7.2), ("b", 14.4), ("d", 28.8)],
+		)
+		# a weighs twice what the others do, worked by hand: means (44, 56),
+		# slope 1680/2720, r 1680/sqrt(2720 * 1320); residuals -1.18, -3.53,
+		# 14.12, -8.24 over sqrt(282.35 / 5 * 4 / 2).
+		rows[0]["reviews"] = 10
+		scatter = _rate_scatter(rows, review_weight=1)
+		self.assertEqual(scatter["fit"], {"slope": 0.6176, "intercept": 28.8235, "r": 0.89})
+		self.assertEqual(
+			[(p["label"], p["sigma"]) for p in scatter["points"]],
+			[("a", -0.11), ("b", -0.33), ("c", 1.33), ("d", -0.77)],
+		)
+		# Halfway, a weighs 1 + 9/2 against 1 + 4/2 for the rest: worked from
+		# the weighted normal equations, slope 117/190.
+		scatter = _rate_scatter(rows, review_weight=0.5)
+		self.assertEqual(scatter["fit"], {"slope": 0.6158, "intercept": 28.9474, "r": 0.88})
+		self.assertEqual(
+			[(p["label"], p["sigma"]) for p in scatter["points"]],
+			[("a", -0.12), ("b", -0.33), ("c", 1.31), ("d", -0.76)],
+		)
+		# At 0 the review counts drop out: the equal-weights fit above.
+		self.assertEqual(_rate_scatter(rows, review_weight=0)["fit"], {"slope": 0.6, "intercept": 30.0, "r": 0.85})
 		# Two points always sit on a line, so there is nothing to fit.
 		scatter = _rate_scatter(rows[:2])
 		self.assertIsNone(scatter["fit"])
 		self.assertEqual([p["sigma"] for p in scatter["points"]], [None, None])
+		self.assertEqual(scatter["ranked"], [])
 
 	def test_each_approval_is_judged_by_the_next_desks_first_decision_on_it(self):
 		t1_a, t1_b, t1_c = (make_user(name, slack_id=f"U0{name.upper()}") for name in ("ta", "tb", "tc"))
@@ -1381,8 +1410,17 @@ class ReviewTrendTests(BaseTestCase):
 
 		# tc has turned the return DM off.
 		Profile.objects.filter(user=t1_c).update(return_dms=False)
+		# Only tb may still review, so only tb is on the reviews-per-day charts.
+		grant_perms(t1_b, "t1_review")
 
-		charts = build_metrics(day(8, 12))["reviews"]["next_tier_approval"]
+		reviews = build_metrics(day(8, 12))["reviews"]
+		charts = reviews["next_tier_approval"]
+		# tb keeps the colour those charts gave them; everyone else takes the
+		# markers after it.
+		(desk_band,) = reviews["desk_reviews"]["t1"]["datasets"]
+		markers = {p["label"]: p["color"] for key in ("t1_scatter", "t2_scatter") for p in charts[key]["points"]}
+		self.assertEqual(markers["tb"], desk_band["color"])
+		self.assertNotIn(desk_band["color"], [color for label, color in markers.items() if label != "tb"])
 
 		summary = {
 			desk: [(row["label"], row["rate"], row["sub"], row["own_rate"], row["own_sub"]) for row in rows]
@@ -1413,6 +1451,10 @@ class ReviewTrendTests(BaseTestCase):
 			[("ta", 100.0, 50.0), ("tb", 66.7, 100.0)],
 		)
 		self.assertIsNone(charts["t1_scatter"]["fit"])
+		# Every plotted reviewer has a colour of their own across both plots.
+		colours = [p["color"] for key in ("t1_scatter", "t2_scatter") for p in charts[key]["points"]]
+		self.assertEqual(len(colours), 4)
+		self.assertEqual(len(set(colours)), 4)
 
 		viewer = grant_perms(make_user("watcher", slack_id="U0WATCH"), "metrics")
 		self.client.force_login(viewer)
@@ -1433,3 +1475,9 @@ class ReviewTrendTests(BaseTestCase):
 			},
 		)
 		self.assertContains(response, 'name="approvals_since" id="approvals-since" value="2026-11-03"')
+		# The fit-weight slider: kept between 0 and 1, and the default when it
+		# isn't a number.
+		for given, used in (("0.25", 0.25), ("7", 1.0), ("-1", 0.0), ("lots", 0.5)):
+			response = self.client.get(reverse("metrics"), {"review_weight": given})
+			self.assertEqual(response.context["review_weight"], used)
+		self.assertContains(response, 'id="review-weight" min="0" max="1" step="0.05" value="0.5"')

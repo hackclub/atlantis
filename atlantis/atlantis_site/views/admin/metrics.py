@@ -688,6 +688,9 @@ def _desk_reviews(now, today, holders, names):
     each. Who may review, and who is a baller, is read as it stands now: the
     roles have no history of their own. `holders` is what _permission_holders
     returned, and `names` what _reviewer_names did.
+
+    Returns the charts and the order the reviewers took their colours in, so
+    other charts can give each of them the same one.
     """
     codenames_by_user = defaultdict(set)
     for user_id, codename in holders:
@@ -710,7 +713,7 @@ def _desk_reviews(now, today, holders, names):
         for uid, by_day in by_user.items():
             totals[uid] += sum(by_day.values())
     if not totals:
-        return {}
+        return {}, []
 
     order = sorted(totals, key=lambda uid: (-totals[uid], names[uid].lower()))
     colors = {uid: SERIES_COLORS[i % len(SERIES_COLORS)] for i, uid in enumerate(order)}
@@ -735,7 +738,7 @@ def _desk_reviews(now, today, holders, names):
                 for uid in desk_order
             ],
         } if desk_order else None
-    return charts
+    return charts, order
 
 
 def _rate_row(label, counts):
@@ -754,37 +757,60 @@ def _rate_row(label, counts):
         "approved": approved,
         "decided": decided,
         "waiting": counts["waiting"],
+        "reviews": counts["reviews"],
         "own_rate": _pct(counts["own_approved"], counts["reviews"]),
         "own_sub": f"{counts['own_approved']} of {counts['reviews']} reviews",
     }
 
 
-def _rate_scatter(rows):
+# How much a reviewer's review count weighs in the scatter fit, by default:
+# halfway between every reviewer counting once and counting once per review.
+REVIEW_WEIGHT_DEFAULT = 0.5
+
+
+def _rate_scatter(rows, review_weight=REVIEW_WEIGHT_DEFAULT):
     """The approval-rate rows as points, x the share of a reviewer's own
     reviews that approve and y how often those approvals pass the next stage,
     with the least-squares line through them and Pearson's r. Only reviewers
     with a decided approval have a y. The line and r need three points and
-    some spread on both axes; without them they are None. Each reviewer
-    counts once however many reviews they wrote.
+    some spread on both axes; without them they are None. A row's "color",
+    when it has one, is its reviewer's.
+
+    Each reviewer is weighted by how many reviews they wrote at that stage in
+    the range ("reviews"), in the means, the line, r and the residual spread,
+    scaled by `review_weight` from 0 to 1: their weight is
+    1 + review_weight * (reviews - 1). At 0 every reviewer counts once; at 1 a
+    reviewer with forty reviews pulls the line forty times as hard as one
+    with one.
 
     Each point's "sigma" is how far it sits above (positive) or below the
-    line, in standard deviations of the residuals (n - 2 degrees of freedom,
-    the line's two parameters taken out). None without a line, or when every
-    point is on it."""
+    line, in standard deviations of the residuals: their weighted mean
+    square, scaled by n / (n - 2) for the line's two parameters. None without
+    a line, or when every point is on it.
+
+    "ranked" is the points with a sigma, furthest above the line first: the
+    reviewers whose approvals pass more often than their approval rate
+    predicts. Each carries its sigma as a half-width bar ("bar", a percentage
+    of the furthest point's distance) for a chart centred on the line."""
     points = [
-        {"label": row["label"], "x": row["own_rate"], "y": row["rate"], "decided": row["decided"], "sigma": None}
+        {
+            "label": row["label"], "x": row["own_rate"], "y": row["rate"], "decided": row["decided"],
+            "reviews": row["reviews"], "color": row.get("color"), "sigma": None,
+            "weight": 1 + review_weight * (row["reviews"] - 1),
+        }
         for row in rows
         if row["rate"] is not None
     ]
-    scatter = {"points": points, "fit": None}
+    scatter = {"points": points, "fit": None, "ranked": []}
     n = len(points)
     if n < 3:
         return scatter
-    mean_x = sum(p["x"] for p in points) / n
-    mean_y = sum(p["y"] for p in points) / n
-    sxx = sum((p["x"] - mean_x) ** 2 for p in points)
-    syy = sum((p["y"] - mean_y) ** 2 for p in points)
-    sxy = sum((p["x"] - mean_x) * (p["y"] - mean_y) for p in points)
+    total = sum(p["weight"] for p in points)
+    mean_x = sum(p["weight"] * p["x"] for p in points) / total
+    mean_y = sum(p["weight"] * p["y"] for p in points) / total
+    sxx = sum(p["weight"] * (p["x"] - mean_x) ** 2 for p in points)
+    syy = sum(p["weight"] * (p["y"] - mean_y) ** 2 for p in points)
+    sxy = sum(p["weight"] * (p["x"] - mean_x) * (p["y"] - mean_y) for p in points)
     if not sxx or not syy:
         return scatter
     slope = sxy / sxx
@@ -795,13 +821,21 @@ def _rate_scatter(rows):
         "r": round(sxy / (sxx * syy) ** 0.5, 2),
     }
     residuals = [p["y"] - (slope * p["x"] + intercept) for p in points]
-    spread = (sum(e * e for e in residuals) / (n - 2)) ** 0.5
+    spread = (sum(p["weight"] * e * e for p, e in zip(points, residuals)) / total * n / (n - 2)) ** 0.5
     for point, residual in zip(points, residuals):
         point["sigma"] = round(residual / spread, 2) if spread > 1e-9 else None
+    ranked = sorted(
+        (p for p in points if p["sigma"] is not None), key=lambda p: (-p["sigma"], p["label"].lower()),
+    )
+    furthest = max((abs(p["sigma"]) for p in ranked), default=0)
+    scatter["ranked"] = [
+        {**p, "bar": round(abs(p["sigma"]) / furthest * 50, 1) if furthest else 0}
+        for p in ranked
+    ]
     return scatter
 
 
-def _next_tier_approval(now, names, since=None):
+def _next_tier_approval(now, names, colour_order=(), since=None, review_weight=REVIEW_WEIGHT_DEFAULT):
     """How often each reviewer's approvals are approved by the desk above:
     T1 approvals at T2, and T2 approvals at T3, one bar per reviewer. Beside
     it, how often they approve at all: the share of their own reviews that
@@ -821,7 +855,8 @@ def _next_tier_approval(now, names, since=None):
     sorted by how many have been decided, largest sample first. "t1_scatter"
     and "t2_scatter" plot the two rates against each other. "t1_dms" adds
     up the T1 rows into those who get the DM about a returned approval and
-    those who don't. `names` is what _reviewer_names returned.
+    those who don't. `names` is what _reviewer_names returned, and
+    `colour_order` the order _desk_reviews gave out its colours in.
     """
     reviews_by_ship = defaultdict(list)  # ship id -> [(when, tier, reviewer id, approved)]
     for when, ship_id, reviewer_id, approved in T1.objects.filter(reviewed_at__lte=now).values_list(
@@ -855,12 +890,29 @@ def _next_tier_approval(now, names, since=None):
             if outcome:
                 tallies[tier][reviewer_id][outcome] += 1
 
+    # One colour per reviewer, the same on both scatters: the one the
+    # reviews-per-day charts give them. Anyone those charts leave out, such as
+    # someone who can no longer review, takes the colours after theirs, most
+    # decided approvals first.
+    decided = Counter()
+    for by_reviewer in tallies.values():
+        for uid, counts in by_reviewer.items():
+            decided[uid] += counts["approved"] + counts["not_approved"]
+    plotted = list(colour_order) + sorted(
+        (uid for uid, n in decided.items() if n and uid not in colour_order),
+        key=lambda uid: (-decided[uid], names[uid].lower()),
+    )
+    colours = {
+        uid: {"color": SERIES_COLORS[i % len(SERIES_COLORS)]}
+        for i, uid in enumerate(plotted)
+    }
+
     charts = {}
     for key, tier in (("t1", 1), ("t2", 2)):
-        rows = [_rate_row(names[uid], counts) for uid, counts in tallies[tier].items()]
+        rows = [{**_rate_row(names[uid], counts), **colours.get(uid, {})} for uid, counts in tallies[tier].items()]
         rows.sort(key=lambda row: (-row["decided"], -(row["rate"] or 0), row["label"].lower()))
         charts[key] = rows
-        charts[f"{key}_scatter"] = _rate_scatter(rows)
+        charts[f"{key}_scatter"] = _rate_scatter(rows, review_weight)
 
     dms_on = return_dms_on(tallies[1])
     groups = {True: Counter(), False: Counter()}
@@ -878,7 +930,7 @@ def _next_tier_approval(now, names, since=None):
 
 
 @timezone.override(settings.CHALLENGE_TIMEZONE)
-def build_metrics(now, approvals_since=None):
+def build_metrics(now, approvals_since=None, review_weight=REVIEW_WEIGHT_DEFAULT):
     """Every figure on the metrics page, as it reads at `now`.
 
     All "today"/"per day" windows here are cut in CHALLENGE_TIMEZONE (US
@@ -1546,6 +1598,7 @@ def build_metrics(now, approvals_since=None):
         for suffix, _days in windows:
             baller_share[key + suffix] = _pct(counts[f"ballers{suffix}"], counts[f"all{suffix}"])
 
+    desk_reviews, colour_order = _desk_reviews(now, today, holders, reviewer_names)
     reviews_stats = {
         "baller_share": baller_share,
         "t1_total": t1_total,
@@ -1573,8 +1626,8 @@ def build_metrics(now, approvals_since=None):
         "top_t2": reviewer_leaderboard("t2_reviews"),
         "top_t3": reviewer_leaderboard("t3_reviews"),
         "behind_on_quota": _behind_on_quota(now, holders),
-        "desk_reviews": _desk_reviews(now, today, holders, reviewer_names),
-        "next_tier_approval": _next_tier_approval(now, reviewer_names, approvals_since),
+        "desk_reviews": desk_reviews,
+        "next_tier_approval": _next_tier_approval(now, reviewer_names, colour_order, approvals_since, review_weight),
         "avg_reviews_to_pass_t3": avg_reviews_to_pass_t3,
         "avg_reviews_to_pass_t3_projects": avg_reviews_to_pass_t3_projects,
     }
@@ -1755,12 +1808,20 @@ def metrics(request):
             since_day = None
         if since_day is None:
             approvals_since = ""
+        # How much review counts weigh in the scatter fit, 0 to 1. Live only
+        # too: a snapshot was fitted at the default.
+        try:
+            review_weight = min(1.0, max(0.0, float(request.GET.get("review_weight", ""))))
+        except ValueError:
+            review_weight = REVIEW_WEIGHT_DEFAULT
         context = build_metrics(
             now,
             approvals_since=since_day and datetime.combine(since_day, time.min, tzinfo=weeks.zone()),
+            review_weight=review_weight,
         )
         context["generated_at"] = now
         context["approvals_since"] = approvals_since
+        context["review_weight"] = review_weight
 
     context["snapshot"] = snapshot
     context["snapshot_days"] = list(MetricsSnapshot.objects.values_list("day", flat=True))

@@ -3,7 +3,7 @@
     <h4>{{ title }}</h4>
     {% if scatter.points %}
     <p class="chart-note">
-        {% if scatter.fit %}r = {{ scatter.fit.r }} · {% endif %}{{ scatter.points|length }} reviewer{{ scatter.points|length|pluralize }} · bigger dots have more decided approvals · hover for each reviewer's σ from the line{% if not scatter.fit %} · too few reviewers or too little spread for a line{% endif %}
+        {% if scatter.fit %}r = {{ scatter.fit.r }} · {% endif %}{{ scatter.points|length }} reviewer{{ scatter.points|length|pluralize }} · bigger dots have more reviews{% if not snapshot %} · fit weighted by review count at {{ review_weight|floatformat:2 }}{% endif %} · hover for each reviewer's σ from the line{% if not scatter.fit %} · too few reviewers or too little spread for a line{% endif %}
     </p>
     <div class="line-canvas scatter-canvas"><canvas role="img" aria-label="{{ title }}"></canvas></div>
     {{ scatter|json_script }}
