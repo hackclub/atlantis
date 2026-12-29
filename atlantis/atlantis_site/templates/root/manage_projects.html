@@ -202,7 +202,7 @@
             bar.hidden = false;
             const percent = state.total ? Math.round(100 * state.processed / state.total) : 100;
             fill.style.width = percent + '%';
-            const tally = state.changes_requested + ' sent back for changes, ' + state.skipped + ' kept or skipped'
+            const tally = state.changes_requested + ' sent back for changes, ' + state.kept + ' kept, ' + state.skipped + ' skipped'
                 + (state.failed ? ', ' + state.failed + " couldn't be checked" : '');
             let status;
             if (state.running) status = 'Checking ' + state.processed + ' of ' + state.total + ' ships (' + percent + '%)';

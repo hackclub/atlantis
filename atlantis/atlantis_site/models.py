@@ -627,7 +627,10 @@ class StepSweep(models.Model):
 	ship_ids = models.JSONField(default=list)
 	processed = models.PositiveIntegerField(default=0)
 	changes_requested = models.PositiveIntegerField(default=0)
-	# Exempt projects, and ships that left the queue or aren't in it yet.
+	# Checked, and the Printables page has a STEP file.
+	kept = models.PositiveIntegerField(default=0)
+	# Passed over without a check: exempt projects, and ships that left the
+	# queue or aren't in it yet.
 	skipped = models.PositiveIntegerField(default=0)
 	# Printables couldn't be asked, so nothing was decided.
 	failed = models.PositiveIntegerField(default=0)
