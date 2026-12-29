@@ -37,12 +37,17 @@ logger = logging.getLogger(__name__)
 # The queues a sweep goes through. Nothing outside them is ever changed by it.
 SWEPT_STATUSES = (Ship.ShipStatus.T1_QUEUE, Ship.ShipStatus.T2_QUEUE)
 # How long a running sweep may go without a heartbeat before it counts as
-# stopped and can be picked up again. Longer than any wait inside it.
-STALE_AFTER = timedelta(minutes=3)
+# stopped and can be picked up again. Longer than any wait inside it, the
+# longest being a DM waiting out Slack rate limits.
+STALE_AFTER = timedelta(minutes=10)
 # A rate-limited lookup waits this long and tries again, a few times, before
 # the ship is counted as one that couldn't be checked.
 RATE_LIMIT_WAIT = 60
 RATE_LIMIT_TRIES = 3
+# How many times a DM Slack rate limits is tried again, waiting as long as
+# Slack asks each time. The lookups already space the DMs out, so this only
+# matters when the rest of the site is busy on Slack at the same moment.
+DM_RATE_LIMIT_RETRIES = 5
 
 
 def delay_seconds():
@@ -246,18 +251,37 @@ def check_ship(ship_id, organizer, sweep_id, runner):
 			},
 		)
 
-	dm_owner(ship.project)
+	dm_owner(ship.project, organizer, sweep_id)
 	return "changes_requested"
 
 
-def dm_owner(project):
+def dm_owner(project, organizer, sweep_id):
+	"""DM the owner why their ship was sent back.
+
+	Sent here on the sweep's thread rather than the background pool, so a
+	rate limit can be waited out. One that still doesn't go is logged and left
+	in the audit log, so whoever ran the check can tell the owner another way.
+	"""
 	profile = getattr(project.owner, "hackclub_profile", None)
-	if not profile or not profile.slack_id:
-		return
-	helpers.send_slack_dm(
+	slack_id = profile.slack_id if profile else ""
+	sent = slack_id and helpers.send_slack_dm(
 		f"Changes have been requested on your project <https://atlantis.hackclub.com/projects/{project.id}|{project.title}> "
 		"because its Printables page doesn't have a STEP file. It hasn't been rejected: every Atlantis project needs "
 		"a .step export on Printables so the model can be opened in any CAD program. Add one to your Printables "
 		"page, then resubmit the project from its page and it'll go back into the T1 queue.",
-		profile.slack_id,
+		slack_id,
+		rate_limit_retries=DM_RATE_LIMIT_RETRIES,
+	)
+	if sent:
+		return
+	logger.error("STEP sweep %s couldn't DM the owner of project %s", sweep_id, project.id)
+	AuditLog.objects.create(
+		actor=organizer,
+		action="step_sweep_dm_failed",
+		target=f"Project #{project.id} ({project.title})"[:255],
+		metadata={
+			"sweep_id": sweep_id,
+			"project_id": project.id,
+			"reason": "no Slack account" if not slack_id else "Slack refused the DM",
+		},
 	)

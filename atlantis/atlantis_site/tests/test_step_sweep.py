@@ -111,6 +111,18 @@ class StepSweepTests(BaseTestCase):
 		self.assertEqual(AuditLog.objects.filter(action="step_sweep_changes").count(), 3)
 		self.assertTrue(InternalComment.objects.filter(ship=t1_bare, author=self.organizer).exists())
 
+	def test_dms_wait_out_rate_limits_and_a_dm_that_never_goes_is_recorded(self):
+		sent = self._ship("601", model("a.stl"), slack_id="USENT")
+		dropped = self._ship("602", model("a.stl"), slack_id="UDROP")
+		self.dm.side_effect = lambda text, slack_id, **kwargs: "" if slack_id == "UDROP" else "1.0"
+		self._start()
+		self.assertTrue(all(call.kwargs.get("rate_limit_retries") for call in self.dm.call_args_list))
+		failures = AuditLog.objects.filter(action="step_sweep_dm_failed")
+		self.assertEqual([log.metadata["project_id"] for log in failures], [dropped.project_id])
+		# The ship is still sent back; only the DM needs following up.
+		self.assertEqual(self._status(sent), Ship.ShipStatus.CHANGES_REQUESTED)
+		self.assertEqual(self._status(dropped), Ship.ShipStatus.CHANGES_REQUESTED)
+
 	def test_a_failed_lookup_changes_nothing(self):
 		ship = self._ship("201", ValueError("timeout"))
 		self._start()
