@@ -806,7 +806,8 @@ def _rate_scatter(rows, review_weight=REVIEW_WEIGHT_DEFAULT, hide_few=False):
     predicts. Everyone with a sigma is on it; "few" marks those with under
     SIGMA_BOARD_FEW approvals the next stage also approved who are also in the
     bottom SIGMA_BOARD_FEW_SHARE of the board by that count; with `hide_few`
-    they are left off it, and "hidden_few" says how many were. Each carries its
+    they are left off it and off "points", and "hidden_few" says how many
+    were; the line, r and sigmas still count them. Each carries its
     sigma as a half-width bar ("bar", a percentage of the furthest point's
     distance) for a chart centred on the line."""
     points = [
@@ -852,8 +853,11 @@ def _rate_scatter(rows, review_weight=REVIEW_WEIGHT_DEFAULT, hide_few=False):
     for p in ranked:
         p["few"] = p["approved"] < SIGMA_BOARD_FEW and _in_bottom(p["approved"], counts, SIGMA_BOARD_FEW_SHARE)
     if hide_few:
+        # Off the board and off the plot, though the line, r and every
+        # sigma above were worked out with them in.
         scatter["hidden_few"] = sum(p["few"] for p in ranked)
         ranked = [p for p in ranked if not p["few"]]
+        scatter["points"] = [p for p in points if not p.get("few")]
     furthest = max((abs(p["sigma"]) for p in ranked), default=0)
     scatter["ranked"] = [
         {**p, "bar": round(abs(p["sigma"]) / furthest * 50, 1) if furthest else 0}

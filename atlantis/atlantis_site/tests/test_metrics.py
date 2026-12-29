@@ -1372,7 +1372,8 @@ class ReviewTrendTests(BaseTestCase):
 		self.assertEqual(scatter["fit"], {"slope": 0.6, "intercept": 30.0, "r": 0.85})
 		self.assertEqual(scatter["hidden_few"], 2)
 		self.assertEqual([(p["label"], p["bar"]) for p in scatter["ranked"]], [("c", 50.0), ("d", 28.8)])
-		self.assertEqual(len(scatter["points"]), 4)
+		# They're off the plot too, though the fit above still counts them.
+		self.assertEqual([p["label"] for p in scatter["points"]], ["c", "d"])
 		# a weighs twice what the others do, worked by hand: means (44, 56),
 		# slope 1680/2720, r 1680/sqrt(2720 * 1320); residuals -1.18, -3.53,
 		# 14.12, -8.24 over sqrt(282.35 / 5 * 4 / 2).
