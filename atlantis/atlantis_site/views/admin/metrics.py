@@ -775,10 +775,10 @@ SIGMA_BOARD_FEW, SIGMA_BOARD_FEW_SHARE = 12, 0.3
 
 
 def _in_bottom(count, counts, share):
-    """Whether `count` is in the bottom `share` of `counts`: no more than that
-    share of them are at or below it. Everyone tied with a reviewer counts
-    against them, so a tie at the boundary keeps them all out."""
-    return sum(c <= count for c in counts) <= share * len(counts)
+    """Whether `count` is in the bottom `share` of `counts`: fewer than that
+    share of them are strictly below it. Only those below count against a
+    reviewer, so a tie that straddles the boundary is in it whole."""
+    return sum(c < count for c in counts) < share * len(counts)
 
 
 def _rate_scatter(rows, review_weight=REVIEW_WEIGHT_DEFAULT):

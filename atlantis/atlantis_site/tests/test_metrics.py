@@ -1345,26 +1345,27 @@ class ReviewTrendTests(BaseTestCase):
 			[(p["label"], p["bar"]) for p in scatter["ranked"]],
 			[("c", 50.0), ("a", 7.2), ("b", 14.4), ("d", 28.8)],
 		)
-		# Everyone stays on the board. Of four, a's 3 passed approvals puts 1
-		# at or below it: under 12 and within the bottom 30% (1.2 reviewers),
-		# so it's badged. b's 5 is under 12 too, but with a below it that's 2
-		# of four, past the bottom 30%.
+		# Everyone stays on the board. Of four, a's 3 passed approvals has
+		# none below it and b's 5 has one (25%): both under the bottom 30%
+		# (1.2 reviewers) and under 12, so both are badged. c's 8 has two below
+		# it (50%), past the bottom 30%; d's 14 isn't under 12.
 		few = [dict(r) for r in rows]
-		for r, approved in zip(few, (3, 5, 15, 14)):
+		for r, approved in zip(few, (3, 5, 8, 14)):
 			r["approved"] = approved
 		scatter = _rate_scatter(few)
 		self.assertEqual(scatter["fit"], {"slope": 0.6, "intercept": 30.0, "r": 0.85})
 		self.assertEqual(
 			[(p["label"], p["bar"], p["few"]) for p in scatter["ranked"]],
-			[("c", 50.0, False), ("a", 7.2, True), ("b", 14.4, False), ("d", 28.8, False)],
+			[("c", 50.0, False), ("a", 7.2, True), ("b", 14.4, True), ("d", 28.8, False)],
 		)
-		# Under 12 alone isn't enough: a with 12 is in the bottom 30% but not under it.
+		# Under 12 alone isn't enough: a with 12 is past it, and c's 8 now has
+		# only b below it, so c moves into the bottom 30%.
 		few[0]["approved"] = 12
-		self.assertEqual({p["label"]: p["few"] for p in _rate_scatter(few)["ranked"]}, {"a": False, "b": True, "c": False, "d": False})
-		# Tied at 3, a and b put 2 at or below each: past the bottom 30%, so
-		# neither is badged.
+		self.assertEqual({p["label"]: p["few"] for p in _rate_scatter(few)["ranked"]}, {"a": False, "b": True, "c": True, "d": False})
+		# Tied at 3, a and b straddle the boundary (two of four at or below 3,
+		# none below it): the whole tie is badged; c's 8 has both below it.
 		few[0]["approved"] = few[1]["approved"] = 3
-		self.assertEqual({p["label"]: p["few"] for p in _rate_scatter(few)["ranked"]}, {"a": False, "b": False, "c": False, "d": False})
+		self.assertEqual({p["label"]: p["few"] for p in _rate_scatter(few)["ranked"]}, {"a": True, "b": True, "c": False, "d": False})
 		# a weighs twice what the others do, worked by hand: means (44, 56),
 		# slope 1680/2720, r 1680/sqrt(2720 * 1320); residuals -1.18, -3.53,
 		# 14.12, -8.24 over sqrt(282.35 / 5 * 4 / 2).
