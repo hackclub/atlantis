@@ -13,7 +13,7 @@ from django.utils import timezone
 import csv
 import os
 
-from ... import airtable, challenge, weeks
+from ... import airtable, challenge, step_sweep, weeks
 from ...models import Journal, Permissions, Profile, Project, Ship, Timelapse
 from .shop import address_lookup
 from ..helpers import check_perms, staff_member_required, invite_to_autojoin_channels_in_background, is_valid_image_url, record_audit, normalize_printables_url, PRINTABLES_URL_MESSAGE, is_valid_editor_model_url, format_minutes, INT_FIELD_MAX, INT_FIELD_MIN, field_max_length, too_long
@@ -393,6 +393,7 @@ def manage_projects(request):
     default_pfp_url = os.environ["DEFAULT_PFP"]
 
     return render(request, "root/manage_projects.html", {
+        "step_sweep": sweep_progress(),
         "projects": projects,
         "page": page,
         "default_pfp_url": default_pfp_url,
@@ -413,6 +414,7 @@ def admin_edit_project(request, project_id):
         "printablesUrl": project.printablesUrl,
         "editor_model_url": project.editor_model_url,
         "deleted": project.deleted,
+        "step_exempt": project.step_exempt,
     }
 
     title = request.POST.get("editTitle", "").strip()
@@ -420,6 +422,7 @@ def admin_edit_project(request, project_id):
     printablesUrl = request.POST.get("editPrintablesUrl", "").strip()
     editor_model_url = request.POST.get("editEditorModelUrl", "").strip()
     deleted = request.POST.get("editDeleted") == "1"
+    step_exempt = request.POST.get("editStepExempt") == "1"
 
     if len(title) > 60:
         messages.error(request, "Title too long (max 60 chars)")
@@ -450,6 +453,7 @@ def admin_edit_project(request, project_id):
     project.printablesUrl = printablesUrl
     project.editor_model_url = editor_model_url
     project.deleted = deleted
+    project.step_exempt = step_exempt
 
     project.save()
 
@@ -462,10 +466,66 @@ def admin_edit_project(request, project_id):
             "printablesUrl": project.printablesUrl,
             "editor_model_url": project.editor_model_url,
             "deleted": project.deleted,
+            "step_exempt": project.step_exempt,
         },
     })
 
     return redirect("manage_projects")
+
+
+def sweep_progress():
+    """The latest STEP sweep's progress, setting a stalled one going again.
+
+    A sweep runs on a thread of the worker that started it. If that worker was
+    recycled or redeployed mid-sweep, its heartbeat stops, and whoever looks
+    at the progress next picks it up from the last ship it finished.
+    """
+    sweep = step_sweep.latest()
+    if sweep and sweep.finished_at is None and step_sweep.is_stale(sweep):
+        step_sweep.resume(sweep)
+        sweep.refresh_from_db()
+    return step_sweep.progress(sweep)
+
+
+@staff_member_required
+@require_POST
+@check_perms(["atlantis_site.organizer"])
+def start_step_sweep(request):
+    sweep, started = step_sweep.start(request.user)
+    if started:
+        record_audit(request, "start_step_sweep", target=f"STEP sweep #{sweep.id}", metadata={
+            "sweep_id": sweep.id,
+            "ships": len(sweep.ship_ids),
+        })
+        messages.success(
+            request,
+            f"Checking {len(sweep.ship_ids)} T1 and T2 ship(s) for STEP files. "
+            "Ships without one are sent back for changes and their owners DM'd.",
+        )
+    else:
+        messages.error(request, "A STEP check is already running.")
+    return redirect("manage_projects")
+
+
+@staff_member_required
+@require_POST
+@check_perms(["atlantis_site.organizer"])
+def cancel_step_sweep(request):
+    sweep = step_sweep.current()
+    if sweep:
+        step_sweep.cancel(sweep)
+        record_audit(request, "cancel_step_sweep", target=f"STEP sweep #{sweep.id}", metadata={
+            "sweep_id": sweep.id,
+            "processed": sweep.processed,
+        })
+        messages.success(request, "Stopped the STEP check. Ships it already sent back stay waiting on changes.")
+    return redirect("manage_projects")
+
+
+@staff_member_required
+@check_perms(["atlantis_site.organizer"])
+def step_sweep_status(request):
+    return JsonResponse(sweep_progress())
 
 def _purge_project(project):
     """Hard-delete a project with its journals and ships. Returns audit metadata."""

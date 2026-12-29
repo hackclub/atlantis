@@ -320,6 +320,14 @@ TEST_HCA_ADDRESS = {
 
 TEST_SLACK_TS = "1765123456.000100"
 
+# What Printables answers for a test project's model unless a test says
+# otherwise: one with a STEP file, so it can ship.
+TEST_PRINTABLES_MODEL = {
+	"id": "12345", "slug": "cool-thing", "makesCount": 0,
+	"stls": [], "gcodes": [], "slas": [],
+	"otherFiles": [{"id": "1", "name": "model.step", "folder": ""}],
+}
+
 def fake_slack_permalink(channel, ts):
 	"""What the chat.getPermalink stub hands back for a post."""
 	return f"https://hackclub.slack.com/archives/{channel}/p{ts.replace('.', '')}"
@@ -395,7 +403,7 @@ class BaseTestCase(TestCase):
 
 		self.model_info_mocks = []
 		for target in self.MODEL_INFO_TARGETS:
-			patcher = patch(target, return_value={"makesCount": 0})
+			patcher = patch(target, return_value=dict(TEST_PRINTABLES_MODEL))
 			self.model_info_mocks.append(patcher.start())
 			self.addCleanup(patcher.stop)
 

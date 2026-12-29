@@ -862,10 +862,18 @@ MODEL_INFO_FAILURE_TTL = 60
 _MODEL_INFO_FAILED = "failed"
 
 
-def get_model_info(model_id: str) -> dict:
-    """The Printables model behind model_id, cached; raises when it can't be had."""
+class PrintablesModelMissing(ValueError):
+    """Printables answered, and has no model under that ID."""
+
+
+def get_model_info(model_id: str, fresh: bool = False) -> dict:
+    """The Printables model behind model_id, cached; raises when it can't be had.
+
+    fresh skips the cached copy and asks Printables again, for a decision
+    that has to see a file added a minute ago. The answer is cached either way.
+    """
     cache_key = f"printables-model:{model_id}"
-    cached = cache.get(cache_key)
+    cached = None if fresh else cache.get(cache_key)
     if cached == _MODEL_INFO_FAILED:
         raise ValueError(f"Printables lookup for {model_id} failed recently")
     if cached is not None:
@@ -928,7 +936,7 @@ def _fetch_model_info(model_id: str) -> dict:
     # An ID Printables has no model for comes back as a null print, not an error.
     model = data["data"]["print"]
     if not model:
-        raise ValueError(f"Printables has no model {model_id}")
+        raise PrintablesModelMissing(f"Printables has no model {model_id}")
     return model
 
 # Printables sorts a model's files into these four lists by kind, and a file in
@@ -960,6 +968,19 @@ def printables_files(model: dict) -> list:
         })
     files.sort(key=lambda file: (file["folder"].lower(), file["name"].lower()))
     return files
+
+
+# The extensions a STEP export is saved under.
+STEP_FILE_TYPES = ("STEP", "STP")
+
+
+def printables_has_step(model: dict) -> bool:
+    """Whether any file on a Printables model, in a folder or not, is a STEP file."""
+    return any(
+        file["name"].rsplit(".", 1)[-1].upper() in STEP_FILE_TYPES
+        for kind in PRINTABLES_FILE_LISTS for file in model.get(kind) or []
+        if "." in file["name"]
+    )
 
 
 def printables_files_updated(model: dict):

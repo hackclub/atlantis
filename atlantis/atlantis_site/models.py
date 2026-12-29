@@ -470,6 +470,10 @@ class Project(models.Model):
 	)
 	flagged_at = models.DateTimeField(null=True, blank=True)
 
+	# Set by an organizer to let the project ship, and stay in the queue,
+	# without a STEP file on its Printables page.
+	step_exempt = models.BooleanField(default=False)
+
 	def __str__(self):
 		return f"{self.id}: {self.title}"
 
@@ -603,6 +607,41 @@ class Ship(models.Model):
 			if previous == self.ShipStatus.T1_QUEUE and not self.timelapse_cleared:
 				raise LapsesUnreviewed(self)
 		super().save(*args, **kwargs)
+
+
+class StepSweep(models.Model):
+	"""One pass over the T1 and T2 queues requesting changes on ships whose
+	Printables page has no STEP file. See step_sweep.py.
+
+	The progress lives here rather than in the thread doing the work, so the
+	page shows it after a refresh and a sweep whose thread died with its
+	worker can be picked up where it stopped.
+	"""
+	started_by = models.ForeignKey(
+		User,
+		on_delete=models.PROTECT,
+		related_name="step_sweeps",
+	)
+	started_at = models.DateTimeField(auto_now_add=True)
+	# The queue as it stood when the sweep started, oldest ship first.
+	ship_ids = models.JSONField(default=list)
+	processed = models.PositiveIntegerField(default=0)
+	changes_requested = models.PositiveIntegerField(default=0)
+	# Exempt projects, and ships that left the queue or aren't in it yet.
+	skipped = models.PositiveIntegerField(default=0)
+	# Printables couldn't be asked, so nothing was decided.
+	failed = models.PositiveIntegerField(default=0)
+	# Which thread is working on it, and when it last said so.
+	runner = models.CharField(max_length=32, blank=True, default="")
+	heartbeat_at = models.DateTimeField(null=True, blank=True)
+	finished_at = models.DateTimeField(null=True, blank=True)
+	cancelled = models.BooleanField(default=False)
+
+	class Meta:
+		ordering = ["-started_at"]
+
+	def __str__(self):
+		return f"STEP sweep {self.pk}: {self.processed}/{len(self.ship_ids)}"
 
 
 class LapsesUnreviewed(Exception):
