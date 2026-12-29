@@ -852,9 +852,9 @@ def _fetch_meshes(caller, wanted):
 	found = {"slow": [], "failures": {}}
 	missing = []
 	# One cache query for every source: an assembly can use dozens of Part
-	# Studios, and the database cache spends a query on each read. It has the
-	# failures, and meshes from before they were kept in mesh_store, which
-	# are used until they expire.
+	# Studios, and the database cache spends a query on each read. It has
+	# only the failures: migration 0097 deleted the meshes it used to hold,
+	# since one read of a dozen of them could take Postgres down.
 	remembered = cache.get_many(list(wanted))
 	remembered.update(mesh_store.get_many(key for key in wanted if key not in remembered))
 	for key, source in wanted.items():
@@ -957,7 +957,7 @@ def part_studio_rollback(caller, ref, tab, index):
 	if not isinstance(splines, OnshapeError):
 		_add_splines(bodies, splines)
 	mesh_key = _mesh_key(ref["did"], tab["id"], "", version)
-	now = cache.get(mesh_key) or mesh_store.get(mesh_key) or {}
+	now = mesh_store.get(mesh_key) or {}
 	known = {body.get("id"): body for body in now.get("bodies") or [] if isinstance(body, dict)}
 	for body in bodies:
 		same = known.get(body["id"])
