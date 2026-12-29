@@ -843,7 +843,8 @@
 
         // The approval-rate scatters: a dot per reviewer, in the colour it has
         // on both plots and named in the legend, sized by how many of
-        // their approvals the next stage has decided, and the fitted line
+        // reviews they wrote at that stage (their weight in the fit; older
+        // snapshots size by decided approvals), and the fitted line
         // across the span the dots cover. Snapshots from before these existed
         // have no scatter, so nothing here runs for them.
         document.querySelectorAll('.scatter-chart').forEach((box) => {
@@ -869,8 +870,8 @@
                             data: [p],
                             backgroundColor: (p.color || blue) + 'cc',
                             borderColor: p.color || blue,
-                            pointRadius: 3 + Math.min(9, Math.sqrt(p.decided)),
-                            pointHoverRadius: 5 + Math.min(9, Math.sqrt(p.decided)),
+                            pointRadius: 3 + Math.min(9, Math.sqrt(p.reviews ?? p.decided)),
+                            pointHoverRadius: 5 + Math.min(9, Math.sqrt(p.reviews ?? p.decided)),
                             // A reviewer at 0% or 100% sits on the edge, so
                             // their dot is drawn whole rather than cut in half.
                             clip: false,
@@ -915,7 +916,7 @@
                                 label: (item) => {
                                     const p = item.raw;
                                     return [
-                                        'Own reviews approved: ' + p.x + '%',
+                                        'Own reviews approved: ' + p.x + '%' + (p.reviews === undefined ? '' : ' of ' + p.reviews),
                                         'Approved at the next stage: ' + p.y + '% of ' + p.decided + sigma(p),
                                     ];
                                 },

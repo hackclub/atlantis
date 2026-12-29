@@ -1326,11 +1326,13 @@ class ReviewTrendTests(BaseTestCase):
 		self.assertNotEqual(charts["t1"]["datasets"][1]["color"], charts["t2"]["datasets"][0]["color"])
 
 	def test_the_scatter_fits_a_line_and_places_each_reviewer_from_it(self):
-		row = lambda label, own, rate, decided=4: {"label": label, "own_rate": own, "rate": rate, "decided": decided}
+		row = lambda label, own, rate, decided=4, reviews=5: {
+			"label": label, "own_rate": own, "rate": rate, "decided": decided, "reviews": reviews,
+		}
 		rows = [row("a", 20, 40), row("b", 40, 50), row("c", 60, 80), row("d", 80, 70), row("e", 90, None, 0)]
 		scatter = _rate_scatter(rows)
 		self.assertEqual({p["color"] for p in scatter["points"]}, {None})
-		# Worked by hand: slope 1200/2000, through the means (50, 60); residuals
+		# Equal weights, worked by hand: slope 1200/2000, through the means (50, 60); residuals
 		# -2, -4, 14, -8 over a spread of sqrt(280 / 2).
 		self.assertEqual(scatter["fit"], {"slope": 0.6, "intercept": 30.0, "r": 0.85})
 		self.assertEqual(
@@ -1341,6 +1343,16 @@ class ReviewTrendTests(BaseTestCase):
 		self.assertEqual(
 			[(p["label"], p["bar"]) for p in scatter["ranked"]],
 			[("c", 50.0), ("a", 7.2), ("b", 14.4), ("d", 28.8)],
+		)
+		# a weighs twice what the others do, worked by hand: means (44, 56),
+		# slope 1680/2720, r 1680/sqrt(2720 * 1320); residuals -1.18, -3.53,
+		# 14.12, -8.24 over sqrt(282.35 / 5 * 4 / 2).
+		rows[0]["reviews"] = 10
+		scatter = _rate_scatter(rows)
+		self.assertEqual(scatter["fit"], {"slope": 0.6176, "intercept": 28.8235, "r": 0.89})
+		self.assertEqual(
+			[(p["label"], p["sigma"]) for p in scatter["points"]],
+			[("a", -0.11), ("b", -0.33), ("c", 1.33), ("d", -0.77)],
 		)
 		# Two points always sit on a line, so there is nothing to fit.
 		scatter = _rate_scatter(rows[:2])

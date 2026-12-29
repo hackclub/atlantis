@@ -757,6 +757,7 @@ def _rate_row(label, counts):
         "approved": approved,
         "decided": decided,
         "waiting": counts["waiting"],
+        "reviews": counts["reviews"],
         "own_rate": _pct(counts["own_approved"], counts["reviews"]),
         "own_sub": f"{counts['own_approved']} of {counts['reviews']} reviews",
     }
@@ -767,14 +768,18 @@ def _rate_scatter(rows):
     reviews that approve and y how often those approvals pass the next stage,
     with the least-squares line through them and Pearson's r. Only reviewers
     with a decided approval have a y. The line and r need three points and
-    some spread on both axes; without them they are None. Each reviewer
-    counts once however many reviews they wrote. A row's "color", when it has
-    one, is its reviewer's.
+    some spread on both axes; without them they are None. A row's "color",
+    when it has one, is its reviewer's.
+
+    Each reviewer is weighted by how many reviews they wrote at that stage in
+    the range ("reviews"), in the means, the line, r and the residual spread:
+    a reviewer with forty reviews pulls the line forty times as hard as one
+    with one.
 
     Each point's "sigma" is how far it sits above (positive) or below the
-    line, in standard deviations of the residuals (n - 2 degrees of freedom,
-    the line's two parameters taken out). None without a line, or when every
-    point is on it.
+    line, in standard deviations of the residuals: their weighted mean
+    square, scaled by n / (n - 2) for the line's two parameters. None without
+    a line, or when every point is on it.
 
     "ranked" is the points with a sigma, furthest above the line first: the
     reviewers whose approvals pass more often than their approval rate
@@ -783,7 +788,7 @@ def _rate_scatter(rows):
     points = [
         {
             "label": row["label"], "x": row["own_rate"], "y": row["rate"], "decided": row["decided"],
-            "color": row.get("color"), "sigma": None,
+            "reviews": row["reviews"], "color": row.get("color"), "sigma": None,
         }
         for row in rows
         if row["rate"] is not None
@@ -792,11 +797,12 @@ def _rate_scatter(rows):
     n = len(points)
     if n < 3:
         return scatter
-    mean_x = sum(p["x"] for p in points) / n
-    mean_y = sum(p["y"] for p in points) / n
-    sxx = sum((p["x"] - mean_x) ** 2 for p in points)
-    syy = sum((p["y"] - mean_y) ** 2 for p in points)
-    sxy = sum((p["x"] - mean_x) * (p["y"] - mean_y) for p in points)
+    total = sum(p["reviews"] for p in points)
+    mean_x = sum(p["reviews"] * p["x"] for p in points) / total
+    mean_y = sum(p["reviews"] * p["y"] for p in points) / total
+    sxx = sum(p["reviews"] * (p["x"] - mean_x) ** 2 for p in points)
+    syy = sum(p["reviews"] * (p["y"] - mean_y) ** 2 for p in points)
+    sxy = sum(p["reviews"] * (p["x"] - mean_x) * (p["y"] - mean_y) for p in points)
     if not sxx or not syy:
         return scatter
     slope = sxy / sxx
@@ -807,7 +813,7 @@ def _rate_scatter(rows):
         "r": round(sxy / (sxx * syy) ** 0.5, 2),
     }
     residuals = [p["y"] - (slope * p["x"] + intercept) for p in points]
-    spread = (sum(e * e for e in residuals) / (n - 2)) ** 0.5
+    spread = (sum(p["reviews"] * e * e for p, e in zip(points, residuals)) / total * n / (n - 2)) ** 0.5
     for point, residual in zip(points, residuals):
         point["sigma"] = round(residual / spread, 2) if spread > 1e-9 else None
     ranked = sorted(
