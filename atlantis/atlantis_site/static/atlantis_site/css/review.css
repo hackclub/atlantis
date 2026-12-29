@@ -2210,6 +2210,39 @@
     font-size: 12.5px;
 }
 
+/* The date range over the review decisions. */
+.root-page .rq-dates label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--oc-ink-2);
+    font-size: 13px;
+}
+
+.root-page .rq-dates input[type="date"] {
+    padding: 6px 10px;
+    border: 1px solid var(--oc-line-2);
+    border-radius: 8px;
+    background: var(--oc-shallow);
+    color: var(--oc-ink);
+    font: inherit;
+    font-size: 13px;
+}
+
+.root-page .rq-dates + .rq-hint {
+    margin-bottom: 22px;
+}
+
+/* A totals row, ruled off from the rows it adds up. */
+.root-page .rq-table tfoot td {
+    border-top: 1px solid var(--oc-line-2);
+}
+
+.root-page .rq-error {
+    color: var(--oc-warn);
+    font-size: 13.5px;
+}
+
 /* Lock and flag, top right of the overview panel. */
 .root-page .rv-overview-controls {
     display: flex;

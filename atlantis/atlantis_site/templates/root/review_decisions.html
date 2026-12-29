@@ -1,0 +1,120 @@
+{% extends 'root/_base_root.html' %}
+{% load static %}
+
+{% block page_id %}admin-review-decisions-page{% endblock %}
+{% block title %}Review decisions{% endblock %}
+
+{% block content %}
+<div class="content rq">
+    <header class="rq-header">
+        <h1 class="rq-title">Review decisions</h1>
+        <p class="rq-blurb">How often each reviewer approves or rejects, and the reasons they gave.</p>
+    </header>
+
+    <form class="rq-filters rq-dates" method="get">
+        <label>From <input type="date" name="start" value="{{ start }}"></label>
+        <label>To <input type="date" name="end" value="{{ end }}"></label>
+        {% if outcome %}<input type="hidden" name="outcome" value="{{ outcome }}">{% endif %}
+        <button type="submit" class="rv-btn rv-btn-sm">Show</button>
+        {% for preset in presets %}
+            <a class="rq-filter-clear" href="{% querystring start=preset.start end=None page=None %}">{{ preset.label }}</a>
+        {% endfor %}
+        {% if start or end %}<a class="rq-filter-clear" href="{% querystring start=None end=None page=None %}">All time</a>{% endif %}
+    </form>
+    <p class="rq-hint">Both days are included ({{ zone_name }}). Leave a date blank for no limit.</p>
+
+    {% if error %}
+        <p class="rq-error" role="alert">{{ error }}</p>
+    {% else %}
+        {% for table in tables %}
+            <section class="rq-section">
+                <h2 class="rq-section-title">{{ table.tier }} reviewers</h2>
+                <div class="rq-table-wrap">
+                    <table class="rq-table">
+                        <thead>
+                            <tr>
+                                <th>Reviewer</th>
+                                <th>Reviews</th>
+                                {% for heading in table.headings %}<th>{{ heading }}</th>{% endfor %}
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {% for row in table.rows %}
+                                <tr>
+                                    <td>{{ row.name }}</td>
+                                    <td class="rq-num">{{ row.total }}</td>
+                                    {% for cell in row.cells %}<td class="rq-num">{{ cell.rate }} <span class="rq-quiet">({{ cell.n }})</span></td>{% endfor %}
+                                </tr>
+                            {% empty %}
+                                <tr><td colspan="{{ table.headings|length|add:2 }}" class="rq-empty">No {{ table.tier }} reviews in these dates.</td></tr>
+                            {% endfor %}
+                        </tbody>
+                        {% if table.everyone %}
+                            <tfoot>
+                                <tr>
+                                    <td><strong>{{ table.everyone.name }}</strong></td>
+                                    <td class="rq-num">{{ table.everyone.total }}</td>
+                                    {% for cell in table.everyone.cells %}<td class="rq-num">{{ cell.rate }} <span class="rq-quiet">({{ cell.n }})</span></td>{% endfor %}
+                                </tr>
+                            </tfoot>
+                        {% endif %}
+                    </table>
+                </div>
+            </section>
+        {% endfor %}
+
+        <section class="rq-section" id="reasons">
+            <div class="rq-section-head">
+                <h2 class="rq-section-title">
+                    Reasons
+                    {% if page.paginator.count %}<span class="rq-count">{{ page.paginator.count }}</span>{% endif %}
+                </h2>
+                <form class="rq-search" method="get" action="#reasons">
+                    {% if start %}<input type="hidden" name="start" value="{{ start }}">{% endif %}
+                    {% if end %}<input type="hidden" name="end" value="{{ end }}">{% endif %}
+                    <select name="outcome" aria-label="Decision" data-autosubmit>
+                        <option value="">Everything not approved</option>
+                        {% for value, label in outcome_options %}
+                            <option value="{{ value }}"{% if value == outcome %} selected{% endif %}>{{ label }}</option>
+                        {% endfor %}
+                    </select>
+                    <button type="submit" class="rv-btn rv-btn-sm" data-autosubmit-button>Show</button>
+                    {% if page.paginator.count %}
+                        <a class="rv-btn rv-btn-sm" href="{% url 'rejection_reasons_csv' %}{% querystring page=None %}">Export CSV</a>
+                    {% endif %}
+                </form>
+            </div>
+
+            <div class="rq-table-wrap">
+                <table class="rq-table">
+                    <thead>
+                        <tr><th>Project</th><th>Decision</th><th>Reviewer</th><th>Why</th></tr>
+                    </thead>
+                    <tbody>
+                        {% for row in reasons %}
+                            <tr class="rq-row" tabindex="0" data-href="{{ row.url }}">
+                                <td>
+                                    <a class="rq-project" href="{{ row.url }}">{{ row.project }}</a>
+                                    <span class="rq-desc">Ship #{{ row.ship_id }}</span>
+                                </td>
+                                <td>{{ row.label }}<span class="rq-desc">{{ row.tier }}</span></td>
+                                <td>{{ row.reviewer }}<span class="rq-desc">{{ row.reviewed_at|date:"M j, Y" }}</span></td>
+                                <td class="rq-reasons">
+                                    {% if row.feedback %}<p><strong>Feedback:</strong> {{ row.feedback|truncatechars:600|linebreaksbr }}</p>{% endif %}
+                                    {% if row.notes %}<p><strong>Internal notes:</strong> {{ row.notes|truncatechars:600|linebreaksbr }}</p>{% endif %}
+                                    {% if not row.feedback and not row.notes %}<span class="rq-quiet">No reason given</span>{% endif %}
+                                </td>
+                            </tr>
+                        {% empty %}
+                            <tr><td colspan="4" class="rq-empty">Nothing to show for these dates.</td></tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+
+            {% include "root/_pager.html" with noun="reasons" %}
+        </section>
+    {% endif %}
+</div>
+<script src="{% static 'atlantis_site/review.js' %}" defer></script>
+{% endblock %}
