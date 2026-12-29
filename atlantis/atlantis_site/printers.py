@@ -291,7 +291,8 @@ def sync_printer_items(Item=None):
     if Item is None:
         from .models import Item
 
-    seen, created, updated = set(), 0, 0
+    seen, created, updated = set(), [], []
+    rows = {row.printer_key: row for row in Item.objects.exclude(printer_key="")}
 
     for spec in tracks():
         for entry in spec["printers"]:
@@ -306,21 +307,22 @@ def sync_printer_items(Item=None):
                 "stock": -1,
                 "deleted": False,
             }
-            row = Item.objects.filter(printer_key=key).first()
+            row = rows.get(key)
             if row is None:
-                Item.objects.create(printer_key=key, **fields)
-                created += 1
+                created.append(Item(printer_key=key, **fields))
                 continue
-            changed = [f for f, v in fields.items() if getattr(row, f) != v]
-            if changed:
+            if any(getattr(row, f) != v for f, v in fields.items()):
                 for f, v in fields.items():
                     setattr(row, f, v)
-                row.save(update_fields=changed)
-                updated += 1
+                updated.append(row)
+
+    Item.objects.bulk_create(created)
+    if updated:
+        Item.objects.bulk_update(updated, list(fields))
 
     retired = (
         Item.objects.filter(kind="printer", deleted=False)
         .exclude(printer_key__in=seen)
         .update(deleted=True)
     )
-    return {"created": created, "updated": updated, "retired": retired}
+    return {"created": len(created), "updated": len(updated), "retired": retired}

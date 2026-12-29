@@ -5,7 +5,10 @@ from io import StringIO
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
+from django.contrib.auth.models import Group, Permission
 from django.core.management import call_command
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from ..daily_streak import DAILY_GOAL, daily_streak, streak_from_counts
@@ -139,6 +142,37 @@ class RemindReviewStreakTests(DailyStreakTestCase):
 			ReviewStreakReminder.objects.filter(user=self.reviewer, day=date(2026, 11, 20)).exists()
 		)
 
+		self._run(at(LA, "2026-11-20 23:15"))
+		self.dm.assert_called_once()
+
+	def test_deciding_who_to_dm_costs_the_same_for_everyone(self):
+		"""It runs every ten minutes over everyone who reviewed lately."""
+		def queries():
+			with patch("django.utils.timezone.now", return_value=at(LA, "2026-11-20 23:05")), \
+					CaptureQueriesContext(connection) as captured:
+				call_command("remind_review_streak", "--dry-run", stdout=StringIO())
+			return len(captured)
+
+		self._streak_with_today(3)
+		before = queries()
+		for n in range(4):
+			self.reviewer = grant_perms(make_user(f"rev{n}", slack_id=f"U0R{n}"), "t1_review")
+			Profile.objects.filter(user=self.reviewer).update(timezone=LA)
+			self._streak_with_today(n)
+		self.assertEqual(queries(), before)
+
+	def test_only_people_who_can_still_review_are_told(self):
+		"""Permission can come from a group, as it does for most reviewers."""
+		self._streak_with_today(3)
+		self.reviewer.user_permissions.clear()
+		self._run(at(LA, "2026-11-20 23:05"))
+		self.dm.assert_not_called()
+
+		group = Group.objects.create(name="reviewers")
+		group.permissions.add(Permission.objects.get(
+			content_type__app_label="atlantis_site", codename="t2_review",
+		))
+		self.reviewer.groups.add(group)
 		self._run(at(LA, "2026-11-20 23:15"))
 		self.dm.assert_called_once()
 

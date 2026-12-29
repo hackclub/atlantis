@@ -570,6 +570,18 @@ class T3FinalizationSubmitsTests(BaseTestCase):
 			**t3_checklist(),
 		})
 
+	def test_the_review_page_reads_the_timelapse_review_once(self):
+		"""Its two justifications are the same text until T3 edits one."""
+		with patch.object(
+			submissions, "build_timelapse_audit", wraps=submissions.build_timelapse_audit,
+		) as audit:
+			response = self.client.get(reverse("fraud_review_project", args=[self.ship.id]))
+		self.assertEqual(response.status_code, 200)
+		self.assertEqual(audit.call_count, 1)
+		self.assertEqual(
+			response.context["override_justification"], response.context["generated_justification"],
+		)
+
 	def test_approval_submits_the_project(self):
 		with patch.object(airtable, "create_record", return_value="recABC") as create:
 			response = self._decide()

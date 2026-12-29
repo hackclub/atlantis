@@ -32,7 +32,9 @@ from datetime import date, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.conf import settings
-from django.db.models import Count
+from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
+from django.db.models import Count, Q
 from django.db.models.functions import TruncDate
 from django.utils import timezone
 
@@ -56,6 +58,22 @@ REVIEW_PERMS = (
 def can_keep_streak(user):
     """Can this user make the reviews a streak is counted in?"""
     return any(user.has_perm(perm) for perm in REVIEW_PERMS)
+
+
+def streak_keepers(user_ids):
+    """Which of these users can_keep_streak, as a set of ids, in one query."""
+    perms = Permission.objects.filter(
+        content_type__app_label="atlantis_site",
+        codename__in=[perm.partition(".")[2] for perm in REVIEW_PERMS],
+    )
+    return set(
+        get_user_model().objects
+        .filter(pk__in=user_ids, is_active=True)
+        .filter(
+            Q(is_superuser=True) | Q(user_permissions__in=perms) | Q(groups__permissions__in=perms)
+        )
+        .values_list("pk", flat=True)
+    )
 
 
 def _zone_named(name):
@@ -112,23 +130,24 @@ def ensure_zone(profile, save=True):
     return default_zone()
 
 
-def reviews_by_day(user, zone):
-    """How many T1, T2 and T3 decisions `user` made on each local date.
+def reviews_by_day(user_ids, zone):
+    """{user id: how many T1, T2 and T3 decisions they made on each local
+    date}, for these users.
 
     One grouped query per table, so this is a row per day reviewed rather
     than per review.
     """
-    counts = Counter()
+    counts = {user_id: Counter() for user_id in user_ids}
     for model in (T1, T2, T3):
         rows = (
-            model.objects.filter(reviewer=user)
+            model.objects.filter(reviewer__in=list(counts))
             .annotate(day=TruncDate("reviewed_at", tzinfo=zone))
-            .values("day")
+            .values("reviewer_id", "day")
             .annotate(n=Count("id"))
             .order_by()
         )
         for row in rows:
-            counts[row["day"]] += row["n"]
+            counts[row["reviewer_id"]][row["day"]] += row["n"]
     return counts
 
 
@@ -180,11 +199,18 @@ def streak_from_counts(counts, today):
 def daily_streak(user, now=None, zone=None):
     """Where `user`'s daily streak stands right now."""
     zone = zone or zone_for(user)
+    return daily_streaks([user.pk], zone, now)[user.pk]
+
+
+def daily_streaks(user_ids, zone, now=None):
+    """{user id: DailyStreak} for reviewers whose days are all cut in `zone`."""
     today = (now or timezone.now()).astimezone(zone).date()
-    counts = reviews_by_day(user, zone)
-    return DailyStreak(
-        days=streak_from_counts(counts, today),
-        today=counts.get(today, 0),
-        date=today,
-        zone_name=str(zone),
-    )
+    return {
+        user_id: DailyStreak(
+            days=streak_from_counts(counts, today),
+            today=counts.get(today, 0),
+            date=today,
+            zone_name=str(zone),
+        )
+        for user_id, counts in reviews_by_day(user_ids, zone).items()
+    }

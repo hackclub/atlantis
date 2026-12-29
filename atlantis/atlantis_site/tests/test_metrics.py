@@ -74,11 +74,28 @@ class PresenceTests(BaseTestCase):
 		self.assertFalse(record_seen(user))
 		self.assertEqual(Profile.objects.get(user=user).last_seen, first)
 
+	def test_the_requests_behind_the_first_run_no_query(self):
+		"""Every signed-in request ends here, images included."""
+		user = make_user("builder")
+		record_seen(user)
+
+		with self.assertNumQueries(0):
+			record_seen(user)
+
+	def test_another_process_does_not_write_it_again(self):
+		user = make_user("builder")
+		record_seen(user)
+		first = Profile.objects.get(user=user).last_seen
+
+		with patch.dict("atlantis_site.presence._asked", clear=True):
+			self.assertFalse(record_seen(user))
+
+		self.assertEqual(Profile.objects.get(user=user).last_seen, first)
+
 	def test_the_window_expiring_writes_again(self):
 		user = make_user("builder")
 		record_seen(user)
 
-		cache.clear()
 		later = timezone.now() + timedelta(seconds=WRITE_EVERY + 1)
 		with patch("atlantis_site.presence.timezone.now", return_value=later):
 			self.assertTrue(record_seen(user))
@@ -92,8 +109,8 @@ class PresenceTests(BaseTestCase):
 
 		ActiveDay.objects.create(user=user, day=yesterday)
 		record_seen(user)
-		cache.clear()
-		record_seen(user)
+		with patch.dict("atlantis_site.presence._asked", clear=True):
+			record_seen(user)
 
 		self.assertEqual(
 			sorted(ActiveDay.objects.filter(user=user).values_list("day", flat=True)),
@@ -255,8 +272,8 @@ class MetricsQueryCountTests(BaseTestCase):
 	def test_loading_the_page_runs_no_query_twice(self):
 		"""Every kind of row the page reads, so each section runs its queries,
 		then one load of the page: no query may repeat with only its values
-		changed. The cache table is left out, because the presence middleware
-		and the nav badges each read their own key from it."""
+		changed. The cache table is left out, because several parts of the
+		page each read their own key from it."""
 		cache.clear()
 		organizer = grant_perms(make_user("organizer", slack_id="U0ORG"), "organizer")
 		reviewers_group = Group.objects.create(name="reviewers")

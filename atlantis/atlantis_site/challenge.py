@@ -248,7 +248,7 @@ class ShippedRecording:
 		return format_minutes(self.counted_seconds // 60)
 
 
-def shipped_recordings(user):
+def shipped_recordings(user, extra=None):
 	"""(rows, totals) for every recording on this user's ships, oldest first.
 
 	Rows are ShippedRecording. Totals, in seconds: "tracked" (what adding up
@@ -256,9 +256,11 @@ def shipped_recordings(user):
 	before savers, removals and the cap), "cut" (cuts that count against
 	them), "cut forgiven" (cuts let go under the hour-a-week grace), and one
 	"not counted: ..." entry per reason. Deleted projects are left out, as
-	they are everywhere.
+	they are everywhere. `extra` is their extension_days, looked up if not
+	given.
 	"""
-	extra = extension_days(user)
+	if extra is None:
+		extra = extension_days(user)
 	timelapses = (
 		_logged_timelapses(user)
 		.filter(journal__ship__isnull=False)
@@ -304,13 +306,14 @@ def shipped_recordings(user):
 	return rows, totals
 
 
-def unshipped_minutes(user):
+def unshipped_minutes(user, extra=None):
 	"""Minutes from inside the weeks this user has logged and not shipped:
-	what shipping now would add to the forty, before the cap."""
-	return sum(unshipped_seconds_by_week(user).values()) // 60
+	what shipping now would add to the forty, before the cap. `extra` is their
+	extension_days, looked up if not given."""
+	return sum(unshipped_seconds_by_week(user, extra).values()) // 60
 
 
-def unshipped_seconds_by_week(user):
+def unshipped_seconds_by_week(user, extra=None):
 	"""{week: seconds} of this user's time from inside the weeks that no ship
 	has taken yet — what shipping now would add to shipped_ledger.
 
@@ -325,7 +328,8 @@ def unshipped_seconds_by_week(user):
 		.filter(journal__ship__isnull=True)
 		.exclude(journal__project__locked=True)
 	)
-	extra = extension_days(user)
+	if extra is None:
+		extra = extension_days(user)
 	removed = _removed_seconds(timelapses)
 	out = {}
 	for pk, at, seconds in timelapses.values_list("pk", "at", "tracked_seconds"):
@@ -1001,14 +1005,22 @@ class Standing:
 
 def standing(user, now=None):
 	"""Where `user` stands right now — the one entry point everything reads."""
-	now = now or timezone.now()
-	overrides = {index: row.override for index, row in _overrides(user).items()}
+	return _build_standing(now=now or timezone.now(), **_standing_inputs(user))
+
+
+def _standing_inputs(user):
+	"""Everything _build_standing needs to know about one user, by argument
+	name: all of standing()'s queries and none of its arithmetic."""
 	extra = extension_days(user)
-	return _build_standing(
-		tracked_seconds_by_week(user, extra), saver_hours_by_week(user), overrides, now,
-		makeup=_makeup(user), removed=removed_hours_by_week(user),
-		shipped=shipped_ledger(user).get(user.pk), extra=extra,
-	)
+	return {
+		"tracked": tracked_seconds_by_week(user, extra),
+		"savers": saver_hours_by_week(user),
+		"overrides": {index: row.override for index, row in _overrides(user).items()},
+		"makeup": _makeup(user),
+		"removed": removed_hours_by_week(user),
+		"shipped": shipped_ledger(user, {user.pk: extra}).get(user.pk),
+		"extra": extra,
+	}
 
 
 def standings(now=None):
@@ -1235,14 +1247,15 @@ def _build_standing(
 # ---- gates ---------------------------------------------------------------
 
 # What someone who's been dropped is told, wherever the deck or the shop says so.
-def elimination_reason(user, now=None):
-	"""Why this user is out of the program, or "" if they aren't.
+def elimination_reason(user, now=None, state=None):
+	"""Why this user is out of the program, or "" if they aren't. `state` is
+	their standing, for a caller that has already worked it out.
 
 	Being out is a status, not a wall: journaling and shipping stay open so the
 	pearls for the savers can still be earned. Empty before the program opens,
 	when nothing can have been missed yet.
 	"""
-	state = standing(user, now)
+	state = state or standing(user, now)
 	if not state.started or not state.eliminated:
 		return ""
 
@@ -1311,13 +1324,14 @@ class SaverError(Exception):
 	"""A saver can't be applied, with a sentence saying why."""
 
 
-def target_week(user, kind, now=None):
+def target_week(user, kind, now=None, state=None):
 	"""Which week a saver of `kind` would land on, or raise SaverError.
 
 	The current-week saver wants a week in progress; the missed-week saver
-	wants the oldest week that closed short. Neither invents one.
+	wants the oldest week that closed short. Neither invents one. `state` is
+	the user's standing, for a caller that has already worked it out.
 	"""
-	state = standing(user, now)
+	state = state or standing(user, now)
 	if kind == Item.Kind.SAVER_CURRENT:
 		live = state.current
 		if live is None:
@@ -1346,17 +1360,26 @@ def apply_saver(user, kind, hours=1, order=None, now=None):
 	if hours < 1:
 		raise SaverError("Quantity must be at least one.")
 
+	# Read once, then each hour is added to what was read and the weeks judged
+	# again, rather than asking the database to hand back what was just written.
+	now = now or timezone.now()
+	inputs = _standing_inputs(user)
+	savers = inputs["savers"]
 	applied = []
 	for _ in range(hours):
-		index = target_week(user, kind, now)
-		SaverCredit.objects.create(
+		index = target_week(user, kind, state=_build_standing(now=now, **inputs))
+		savers[index] = savers.get(index, 0) + 1
+		applied.append(index)
+
+	SaverCredit.objects.bulk_create([
+		SaverCredit(
 			user=user,
 			week_index=index,
 			source=SaverCredit.Source.PURCHASE,
 			order=order,
 		)
-		applied.append(index)
-
+		for index in applied
+	])
 	return applied
 
 
@@ -1602,12 +1625,24 @@ def draw_brackets(user, drawn):
 	select_for_update that holds the profile, so two ships finalizing at once
 	can't both spend the same allowance.
 	"""
-	for index, minutes in drawn.items():
-		row, _ = PearlBracket.objects.select_for_update().get_or_create(
-			user=user, week_index=index
-		)
-		row.minutes_paid = min(row.minutes_paid + minutes, weeks.WEEKLY_MINUTES)
-		row.save(update_fields=["minutes_paid"])
+	# Weeks nobody has drawn from yet get their row first, so that every one of
+	# them is there to be locked below.
+	PearlBracket.objects.bulk_create(
+		[PearlBracket(user=user, week_index=index) for index in sorted(drawn)],
+		ignore_conflicts=True,
+	)
+	rows = _locked_brackets(user, drawn)
+	for row in rows:
+		row.minutes_paid = min(row.minutes_paid + drawn[row.week_index], weeks.WEEKLY_MINUTES)
+	PearlBracket.objects.bulk_update(rows, ["minutes_paid"])
+
+
+def _locked_brackets(user, drawn):
+	"""This user's rows for the weeks in `drawn`, locked, in week order."""
+	return list(
+		PearlBracket.objects.select_for_update()
+		.filter(user=user, week_index__in=list(drawn)).order_by("week_index")
+	)
 
 
 def release_brackets(user, drawn):
@@ -1618,12 +1653,10 @@ def release_brackets(user, drawn):
 	against the allowance as it stood, and repricing them would move pearls
 	nobody is undoing.
 	"""
-	for index, minutes in drawn.items():
-		row = PearlBracket.objects.select_for_update().filter(user=user, week_index=index).first()
-		if row is None:
-			continue
-		row.minutes_paid = max(row.minutes_paid - minutes, 0)
-		row.save(update_fields=["minutes_paid"])
+	rows = _locked_brackets(user, drawn)
+	for row in rows:
+		row.minutes_paid = max(row.minutes_paid - drawn[row.week_index], 0)
+	PearlBracket.objects.bulk_update(rows, ["minutes_paid"])
 
 
 def drawn_from_breakdown(breakdown):

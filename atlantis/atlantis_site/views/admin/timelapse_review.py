@@ -594,8 +594,8 @@ def timelapse_decision(request, project_id):
             messages.error(request, "Every lapse on that project has already been reviewed.")
             return redirect("timelapse_review_dash")
 
-        reviews = {
-            journal.id: TimelapseReview.objects.create(
+        reviews = TimelapseReview.objects.bulk_create([
+            TimelapseReview(
                 journal=journal,
                 reviewer=request.user,
                 # One pass, one set of notes, recorded against each lapse it
@@ -605,7 +605,8 @@ def timelapse_decision(request, project_id):
                 internal_notes=internal_notes,
             )
             for journal in pending
-        }
+        ])
+        reviews = {review.journal_id: review for review in reviews}
 
         kept = []
         for removal in removals:
@@ -907,16 +908,19 @@ def lapse_review_save(request, review_id):
             messages.error(request, "Nothing on the review was changed.")
             return back
 
+        written, rewritten = [], []
         for change in description_changes:
             annotation = annotations.get(change["session_id"])
             if annotation is None:
                 # A review from before descriptions were required has none to edit.
-                TimelapseAnnotation.objects.create(
+                written.append(TimelapseAnnotation(
                     review=review, session_id=change["session_id"], description=change["after"],
-                )
+                ))
             else:
                 annotation.description = change["after"]
-                annotation.save(update_fields=["description"])
+                rewritten.append(annotation)
+        TimelapseAnnotation.objects.bulk_create(written)
+        TimelapseAnnotation.objects.bulk_update(rewritten, ["description"])
 
         deleted = [_removal_record(existing[removal_id]) for removal_id in sorted(delete_ids)]
         TimelapseRemoval.objects.filter(id__in=delete_ids).delete()

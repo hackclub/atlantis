@@ -687,6 +687,12 @@ def rate_limit(scope, seconds, methods=("POST",), json=False):
 
 
 def record_audit(request, action, target="", metadata=None):
+    record_audits(request, action, [(target, metadata)])
+
+
+def record_audits(request, action, entries):
+    """record_audit for an action that did the same thing to several targets:
+    one row per (target, metadata) pair, written in one query."""
     form_data = {
         key: request.POST.getlist(key) if len(request.POST.getlist(key)) > 1 else value
         for key, value in request.POST.items()
@@ -699,16 +705,19 @@ def record_audit(request, action, target="", metadata=None):
         }
 
     try:
-        AuditLog.objects.create(
-            actor=request.user if request.user.is_authenticated else None,
-            action=action,
-            target=str(target)[:255],
-            path=request.path,
-            method=request.method,
-            ip_address=get_client_ip(request),
-            form_data=form_data,
-            metadata=metadata or {},
-        )
+        AuditLog.objects.bulk_create([
+            AuditLog(
+                actor=request.user if request.user.is_authenticated else None,
+                action=action,
+                target=str(target)[:255],
+                path=request.path,
+                method=request.method,
+                ip_address=get_client_ip(request),
+                form_data=form_data,
+                metadata=metadata or {},
+            )
+            for target, metadata in entries
+        ])
     except Exception as e:
         messages.error(request, f"Failed to log audit: {e}")
 

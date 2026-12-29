@@ -23,7 +23,7 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from ...daily_streak import (
-    REMIND_HOUR, can_keep_streak, daily_streak, ensure_zone,
+    REMIND_HOUR, daily_streaks, ensure_zone, streak_keepers,
 )
 from ...models import T1, T2, T3, Profile, ReviewStreakReminder
 
@@ -61,22 +61,40 @@ class Command(BaseCommand):
             .exclude(slack_id="")
             .select_related("user")
         )
-        sent = 0
+        # Whose 11pm it is, by zone: a day is cut the same way for everyone in
+        # one, so their streaks can be worked out together.
+        due = {}
         for profile in profiles:
             zone = ensure_zone(profile, save=not dry)
-            local = now.astimezone(zone)
-            if local.hour != REMIND_HOUR:
+            if now.astimezone(zone).hour == REMIND_HOUR:
+                due.setdefault(zone, []).append(profile)
+
+        everyone = [profile.user_id for group in due.values() for profile in group]
+        keepers = streak_keepers(everyone) if everyone else set()
+        reminded = set(
+            ReviewStreakReminder.objects
+            .filter(user__in=everyone, day__in={now.astimezone(zone).date() for zone in due})
+            .values_list("user", "day")
+        ) if everyone else set()
+
+        at_risk = []
+        for zone, group in due.items():
+            day = now.astimezone(zone).date()
+            group = [
+                profile for profile in group
+                if profile.user_id in keepers and (profile.user_id, day) not in reminded
+            ]
+            if not group:
                 continue
+            streaks = daily_streaks([profile.user_id for profile in group], zone, now)
+            at_risk += [
+                (profile, zone, streaks[profile.user_id]) for profile in group
+                if streaks[profile.user_id].at_risk
+            ]
+
+        sent = 0
+        for profile, zone, streak in at_risk:
             user = profile.user
-            if ReviewStreakReminder.objects.filter(user=user, day=local.date()).exists():
-                continue
-            if not can_keep_streak(user):
-                continue
-
-            streak = daily_streak(user, now, zone)
-            if not streak.at_risk:
-                continue
-
             sent += 1
             if dry:
                 self.stdout.write(

@@ -21,7 +21,9 @@ from zoneinfo import ZoneInfo
 
 from django.core.cache import cache
 from django.core.management import call_command
+from django.db import connection
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
@@ -417,6 +419,22 @@ class GraceWeeksTests(BaseTestCase):
             self._log(360, in_week(2))
             challenge.apply_saver(self.user, Item.Kind.SAVER_PAST, hours=2)
             self.assertFalse(challenge.standing(self.user).eliminated)
+
+    def test_savers_bought_together_cost_the_same_as_one(self):
+        """Each hour re-picks its week, without asking the database again."""
+        def queries(hours):
+            with CaptureQueriesContext(connection) as captured:
+                applied = challenge.apply_saver(self.user, Item.Kind.SAVER_PAST, hours=hours)
+            self.assertEqual(len(applied), hours)
+            return len(captured)
+
+        with after_week(4):
+            self._log(600, in_week(1))
+            self._log(180, in_week(3))  # two hours short
+            self.assertEqual(queries(1), queries(4))
+            self.assertEqual(
+                sorted(SaverCredit.objects.values_list("week_index", flat=True)), [3, 3, 4, 4, 4],
+            )
 
     def test_both_weeks_short_need_the_pair_made_up(self):
         with after_week(2):
@@ -1373,6 +1391,49 @@ class CloseWeekCommandTests(BaseTestCase):
             call_command("close_week", dry_run=True)
             self.assertFalse(WeekOutcome.objects.exists())
 
+    def test_it_costs_the_same_however_many_people_there_are(self):
+        """It runs every hour over every account on the site. Everyone here
+        made their hours: a DM is sent one person at a time."""
+        def queries():
+            with CaptureQueriesContext(connection) as captured:
+                call_command("close_week", stdout=StringIO())
+            return len(captured)
+
+        def join(count):
+            for n in range(count):
+                project = make_project(make_user(f"joiner{Profile.objects.count()}-{n}"))
+                make_timelapse(
+                    project, journal=make_journal(project, time_spent=0),
+                    minutes=360, recorded_at=in_week(1),
+                )
+
+        with after_week(1):
+            self._log(360, in_week(1))
+            join(2)
+            settling, idle = queries(), queries()
+            join(6)
+            self.assertEqual(queries(), settling)
+            self.assertEqual(queries(), idle)
+            self.assertEqual(WeekOutcome.objects.filter(week_index=1).count(), Profile.objects.count())
+
+    def test_somebody_who_bought_back_in_during_the_run_is_not_told(self):
+        """The weeks are read at the start, and the DMs ahead of theirs take a
+        while to send."""
+        other = make_user("other", slack_id="U0OTHER")
+
+        def buy_the_other_back_in(text, slack_id):
+            bought = other if slack_id == "U0SHIP" else self.user
+            SaverCredit.objects.bulk_create(
+                [SaverCredit(user=bought, week_index=1) for _ in range(5)]
+            )
+            return True
+
+        with after_week(1), patch(
+            "atlantis_site.views.helpers.send_slack_dm", side_effect=buy_the_other_back_in,
+        ) as dm:
+            call_command("close_week", stdout=StringIO())
+        self.assertEqual(dm.call_count, 1)
+
     def test_somebody_who_bought_their_way_back_in_is_not_told_they_are_out(self):
         with after_week(1):
             self._log(240, in_week(1))
@@ -1415,6 +1476,18 @@ class RemindWeekCommandTests(BaseTestCase):
         self.assertIn("week 3", text)
         self.assertIn("2h 10m of the 5 hours this week", text)
         self.assertIn("2h 50m", text)
+
+    def test_deciding_who_is_short_costs_the_same_for_everyone(self):
+        def queries():
+            with patch("django.utils.timezone.now", return_value=et("2026-10-10 18:05")), \
+                    CaptureQueriesContext(connection) as captured:
+                call_command("remind_week", "--dry-run", stdout=StringIO())
+            return len(captured)
+
+        before = queries()
+        for n in range(5):
+            make_user(f"joiner{n}", slack_id=f"U0J{n}")
+        self.assertEqual(queries(), before)
 
     def _settle_weeks_1_to_6(self):
         self._log(600, et("2026-09-23 10:00"))

@@ -22,7 +22,7 @@ from ...models import (
 from ...checklists import T1_CHECKLIST, T3_CHECKLIST, ticked, unticked, unticked_message
 from ...returned import APPROVED_AT, overturned_approval, return_reasons
 from ...submissions import build_generated_justification, build_override_justification, submit_ship
-from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, find_slack_message, slack_mention, record_audit, get_model_info, printables_model_id, printables_files, printables_files_updated, printables_file_tree, printables_license_terms, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
+from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, find_slack_message, slack_mention, record_audit, record_audits, get_model_info, printables_model_id, printables_files, printables_files_updated, printables_file_tree, printables_license_terms, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
 from ...challenge import brackets_for, draw_brackets, drawn_from_breakdown, release_brackets
 from .streak import record_decision
 from .queue import (
@@ -1091,6 +1091,7 @@ def fraud_review_project(request, ship_id):
     owner = owner_snapshot(ship.project.owner)
     subject = ship_snapshot(ship, journals)
     review_history = build_review_history(ship)
+    generated_justification = build_generated_justification(ship, latest_t2)
     return render(request, "root/fraud_review_project.html", {
         "ship": ship,
         "journals": journals,
@@ -1114,10 +1115,10 @@ def fraud_review_project(request, ship_id):
         # Airtable's override-hours justification: the T2 reviewer's words,
         # then every Lookout on the ship with the ranges cut from it and why.
         # Nothing else shows a T3 reviewer the timelapse review in full.
-        "override_justification": build_override_justification(ship),
+        "override_justification": build_override_justification(ship, generated=generated_justification),
         # What the T3 form's justification starts out as. The reviewer edits it
         # there, and the approval sends their version.
-        "generated_justification": build_generated_justification(ship),
+        "generated_justification": generated_justification,
         "justification_max": T3_JUSTIFICATION_MAX_LENGTH,
         "feedback_max": REVIEW_FEEDBACK_MAX_LENGTH,
         "airtable_submission": AirtableSubmission.objects.filter(ship=ship).first(),
@@ -1681,9 +1682,9 @@ def lock_projects(request):
     )
     Project.objects.filter(id__in=[project.id for project in projects]).update(locked=True)
 
-    for project in projects:
-        # Same action as a single lock, so the audit log reads the same either way.
-        record_audit(request, "lock_project", target=f"Project #{project.id} ({project.title})", metadata={
+    # Same action as a single lock, so the audit log reads the same either way.
+    record_audits(request, "lock_project", [
+        (f"Project #{project.id} ({project.title})", {
             "project_id": project.id,
             "project": project.title,
             "owner": project.owner.username,
@@ -1691,7 +1692,10 @@ def lock_projects(request):
             "batch_ids": project_ids,
             "owner_notified": notify,
         })
+        for project in projects
+    ])
 
+    for project in projects:
         if not notify:
             continue
         owner_profile = getattr(project.owner, "hackclub_profile", None)

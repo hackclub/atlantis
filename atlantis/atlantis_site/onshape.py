@@ -847,8 +847,9 @@ def _fetch_meshes(caller, wanted):
 	link)} not cached yet, all fetched at once (two calls each). Returns
 	{key: bodies}, with [] for a source that couldn't be read; a failure that
 	is about the reviewer's connection is raised instead. The keys of sources
-	Onshape was too slow with are in found["slow"]."""
-	found = {"slow": []}
+	Onshape was too slow with are in found["slow"], and what is remembered
+	about each one that failed is in found["failures"]."""
+	found = {"slow": [], "failures": {}}
 	missing = []
 	# One cache query for every source: an assembly can use dozens of Part
 	# Studios, and the database cache spends a query on each read. It has the
@@ -862,12 +863,13 @@ def _fetch_meshes(caller, wanted):
 			missing.append((key, source))
 		elif cached.get("error"):
 			found[key] = []
+			found["failures"][key] = cached
 		else:
 			found[key] = cached["bodies"]
 	requests_ = [request for _, source in missing for request in _mesh_requests(*source)]
 	results = caller.many(requests_)
 	# Written together at the end, as reads are: the meshes side by side, and
-	# the failures in one query where the cache would spend three on each.
+	# the failures in one query.
 	meshed, failed = {}, {}
 	try:
 		for k, (key, _) in enumerate(missing):
@@ -877,7 +879,7 @@ def _fetch_meshes(caller, wanted):
 					raise result
 			if isinstance(faces, OnshapeError):
 				if failure := _failure(faces):
-					failed[key] = failure
+					failed[key] = found["failures"][key] = failure
 				found[key] = []
 				if faces.kind == "slow":
 					found["slow"].append(key)
@@ -912,8 +914,8 @@ def part_studio(caller, ref, tab):
 	if not bodies and found["slow"]:
 		raise OnshapeError("slow", "Onshape took too long to mesh this Part Studio")
 	if not bodies:
-		failure = cache.get(key)
-		if failure and failure.get("error"):
+		failure = found["failures"].get(key)
+		if failure:
 			raise OnshapeError(failure["error"], failure.get("message", ""))
 	return {"kind": PART_STUDIO, "bodies": bodies, "features": None}
 

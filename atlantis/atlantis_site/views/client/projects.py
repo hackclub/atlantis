@@ -250,9 +250,8 @@ def projects(request):
         .annotate(total=Sum("tracked_seconds"))
     )
 
-    create_blocked_reason = (
-        challenge.project_creation_blocked_reason(request.user) or ship_block_reason(request.user)
-    )
+    closed_reason = challenge.project_creation_blocked_reason(request.user)
+    create_blocked_reason = closed_reason or ship_block_reason(request.user)
 
     for project in projects:
         project.tracked_hours = f"{tracked_seconds.get(project.id, 0) / 3600:.1f}h"
@@ -262,7 +261,7 @@ def projects(request):
         "profile": profile,
         "create_blocked_reason": create_blocked_reason,
         "create_blocked_label": (
-            "closed" if create_blocked_reason == challenge.project_creation_blocked_reason(request.user)
+            "closed" if create_blocked_reason == closed_reason
             else "add address" if create_blocked_reason in ADDRESS_BLOCK_MESSAGES
             else "verify to add"
         ),
@@ -992,8 +991,11 @@ def create_journal(request, project_id):
 
             # A Lapse row is written at the attach: until now the timelapse was
             # nothing of ours, just a recording sitting in somebody's account.
-            for item in selected_lapses:
-                row = Timelapse.objects.create(
+            # Written in one go, which skips Timelapse.save. What that checks,
+            # that the lapse hasn't already been signed off, can't be true of
+            # one made a few lines up.
+            attached += [row.id for row in Timelapse.objects.bulk_create(
+                Timelapse(
                     project=project,
                     owner=request.user,
                     journal=journal,
@@ -1012,7 +1014,8 @@ def create_journal(request, project_id):
                     # It arrived finished; there was no lifecycle to watch.
                     status=Timelapse.Status.COMPLETE,
                 )
-                attached.append(row.id)
+                for item in selected_lapses
+            )]
 
             # The timelapse reviewer who eventually opens this entry needs the
             # inactivity track drawn under each recording, and drawing it is an

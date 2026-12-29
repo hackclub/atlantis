@@ -127,7 +127,7 @@ def _claim_block_reason(user, state):
             "once the eight weeks are over."
         )
     if state.eliminated:
-        return challenge.elimination_reason(user)
+        return challenge.elimination_reason(user, state=state)
     # Only hours recorded inside the eight weeks count, as one total however
     # they're spread: prep time, before or after, doesn't, however much.
     total = weeks.printer_hours()

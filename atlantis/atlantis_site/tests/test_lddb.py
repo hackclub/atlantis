@@ -3,7 +3,9 @@ from io import StringIO
 from unittest.mock import patch
 
 from django.core.management import call_command
+from django.db import connection
 from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from .. import lddb
@@ -306,6 +308,24 @@ class CorrectionPushTests(LddbTestCase):
 		self.assertEqual(body["remove"], [self.note["id"]])
 		self.session.refresh_from_db()
 		self.assertFalse(self.session.lddb_pending)
+
+
+class PullQueryTests(LddbTestCase):
+	def test_our_own_pushes_coming_back_cost_no_query_each(self):
+		"""It runs every two minutes, and most of the feed is what we sent."""
+		def queries():
+			LddbCursor.objects.all().delete()
+			with CaptureQueriesContext(connection) as captured:
+				self.assertEqual(lddb.pull(), 0)
+			return len(captured)
+
+		# Signing off pushes it.
+		self.signed_off(minutes=60)
+		before = queries()
+		for _ in range(4):
+			self.signed_off(minutes=60)
+		self.assertEqual(len(self.fake.events), 5)
+		self.assertEqual(queries(), before)
 
 
 @during_week(2)

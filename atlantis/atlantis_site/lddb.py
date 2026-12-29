@@ -313,12 +313,13 @@ def _link(removals, view):
 	marks = view.get("marks") or []
 	by_id = {m["id"]: m for m in marks}
 	taken = {str(r.lddb_mark_id) for r in removals if r.lddb_mark_id}
+	refreshed, linked = [], []
 	for removal in removals:
 		if removal.lddb_mark_id:
 			mark = by_id.get(str(removal.lddb_mark_id))
 			if mark is not None and removal.lddb_mark is not None:
 				removal.lddb_mark = mark
-				removal.save(update_fields=["lddb_mark"])
+				refreshed.append(removal)
 			continue
 		sent = mark_for(removal)
 		match = next(
@@ -334,7 +335,13 @@ def _link(removals, view):
 		taken.add(match["id"])
 		removal.lddb_mark_id = match["id"]
 		removal.lddb_mark = None
-		removal.save(update_fields=["lddb_mark_id", "lddb_mark"])
+		linked.append(removal)
+	TimelapseRemoval.objects.bulk_update(refreshed, ["lddb_mark"])
+	TimelapseRemoval.objects.bulk_update(linked, ["lddb_mark_id"])
+	# An update rather than bulk_update, which writes None to a JSON column as
+	# JSON's null and not as the NULL save() writes.
+	if linked:
+		TimelapseRemoval.objects.filter(pk__in=[r.pk for r in linked]).update(lddb_mark=None)
 
 
 def _sync_user():
@@ -534,13 +541,17 @@ def pull(limit_pages=20):
 			external_id = item.get("external_id")
 			if external_id:
 				latest[external_id] = max(latest.get(external_id) or 0, item.get("version") or 0)
-		followed = set(
+		known = dict(
 			Timelapse.objects.filter(
 				lapse_id__in=list(latest), source=Timelapse.Source.LAPSE,
 				lddb_version__isnull=False,
-			).values_list("lapse_id", flat=True)
+			).values_list("lapse_id", "lddb_version")
 		)
-		for external_id in followed:
+		for external_id, version in known.items():
+			# Most of the feed is our own pushes coming back round. apply_change
+			# asks this again, but a query at a time.
+			if latest[external_id] <= version:
+				continue
 			if labels is None:
 				labels = _labels()
 			if apply_change(external_id, latest[external_id], labels):

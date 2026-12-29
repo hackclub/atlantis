@@ -151,7 +151,13 @@ def challenge_user(request, user_id):
     target = get_object_or_404(User.objects.select_related("hackclub_profile"), id=user_id)
     outcomes = {row.week_index: row for row in WeekOutcome.objects.filter(user=target)}
     state = challenge.standing(target)
-    recordings, shipped_totals = challenge.shipped_recordings(target)
+    recordings, shipped_totals = challenge.shipped_recordings(target, state.extension_days)
+    prep_extension = (
+        PrepWeeksExtension.objects.filter(user=target).select_related("granted_by").first()
+    )
+    shipping_close = weeks.shipping_closes_at(
+        state.extension_days, prep_extension.days if prep_extension else 0,
+    )
 
     return render(request, "root/challenge_user.html", {
         "target": target,
@@ -175,11 +181,9 @@ def challenge_user(request, user_id):
         # template's |date would put 11:59 PM Eastern on the next day.
         "usual_final_deadline": _eastern(weeks.deadline(weeks.week_count())),
         "final_deadline": _eastern(state.weeks[-1].deadline),
-        "prep_extension": (
-            PrepWeeksExtension.objects.filter(user=target).select_related("granted_by").first()
-        ),
+        "prep_extension": prep_extension,
         "usual_shipping_close": _eastern(weeks.shipping_closes_at() - timedelta(seconds=1)),
-        "shipping_close": _eastern(challenge.shipping_closes_at(target) - timedelta(seconds=1)),
+        "shipping_close": _eastern(shipping_close - timedelta(seconds=1)),
         "recordings": recordings,
         # The user's own sum first, then each thing between it and the panel.
         "shipped_breakdown": [

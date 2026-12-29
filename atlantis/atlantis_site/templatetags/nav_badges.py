@@ -8,10 +8,9 @@ The rail is on every admin page, so the counts are cached for half a minute
 (PENDING_COUNT_TTL). A count doesn't depend on who is asking — permissions only
 decide which badges are drawn — so every desk's count sits in one cache entry
 shared by every reviewer. When it has run out, the next page load counts every
-desk and writes them back together: the database cache spends three queries on
-each write, so a key per desk made a cold rail cost fifteen. That means a
-reviewer who holds one desk can pay for every desk's count, at most once per
-TTL for everyone.
+desk and writes them back together, since the cache is a database table and a
+key per desk would cost a query for each. That means a reviewer who holds one
+desk can pay for every desk's count, at most once per TTL for everyone.
 
 A decision clears the counts on its way to the next item (go_to_next), so the
 reviewer who made it never sees their own work still counted; somebody else's

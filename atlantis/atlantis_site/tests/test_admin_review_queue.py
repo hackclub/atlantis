@@ -6,6 +6,7 @@ part that turns four separate pages into one queue a reviewer works through.
 """
 
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
@@ -934,6 +935,28 @@ class HeartbeatTests(BaseTestCase):
 		response = self._beat()
 		self.assertEqual(response.status_code, 200)
 		self.assertTrue(response.json()["ok"])
+
+	def test_the_desk_does_not_read_your_claim_twice(self):
+		"""It has just read every row's to show who is on what."""
+		self.client.force_login(self.one)
+		claim_review("t1", self.ship.id, self.one)
+		with CaptureQueriesContext(connection) as queries:
+			self.client.get(reverse("review_dash"))
+		reads = [
+			q["sql"] for q in queries
+			if q["sql"].startswith("SELECT") and f"review-claim:t1:{self.ship.id}" in q["sql"]
+		]
+		self.assertEqual(len(reads), 1, reads)
+		self.assertIsNone(claim_holder("t1", self.ship.id))
+
+	def test_renewing_is_one_read_and_one_write(self):
+		"""Every open review sends one of these every ninety seconds."""
+		claim_review("t1", self.ship.id, self.one)
+		with patch("atlantis_site.cache_backend._next_cull_check", float("inf")), \
+				CaptureQueriesContext(connection) as queries:
+			self.assertTrue(claim_review("t1", self.ship.id, self.one))
+		cache_queries = [q["sql"] for q in queries if "atlantis_cache" in q["sql"]]
+		self.assertEqual(len(cache_queries), 2, cache_queries)
 
 	def test_someone_else_s_claim_answers_409(self):
 		claim_review("t1", self.ship.id, self.one)

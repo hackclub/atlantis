@@ -479,12 +479,8 @@ def _purge_project(project):
     }
 
     with transaction.atomic():
-        for journal in project.journals.all():
-            journal.delete()
-
-        for ship in project.ships.all():
-            ship.delete()
-
+        project.journals.all().delete()
+        project.ships.all().delete()
         project.delete()
 
     return metadata
@@ -525,11 +521,13 @@ def db_delete_projects(request):
         messages.error(request, "No projects selected")
         return redirect("manage_projects")
 
-    projects = Project.objects.filter(id__in=project_ids)
+    projects = Project.objects.filter(id__in=project_ids).select_related("owner").order_by("id")
     if not projects:
         messages.error(request, "None of the selected projects exist")
         return redirect("manage_projects")
 
+    # A project at a time on purpose, each in its own transaction, so one that
+    # can't be deleted doesn't keep the rest.
     deleted = 0
     for project in projects:
         title = project.title

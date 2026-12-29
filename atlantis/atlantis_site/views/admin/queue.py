@@ -372,7 +372,7 @@ PENDING_COUNT_TTL = 30
 PENDING_COUNT_KEYS = (*QUEUES, "fulfillment")
 PENDING_COUNTS_CACHE_KEY = "nav-badges"
 # Every desk's hours pending, in one entry for the same reason: the admin home
-# shows them all, and a write on the database cache is three queries.
+# shows them all.
 PENDING_HOURS_CACHE_KEY = "queue-hours"
 
 
@@ -478,36 +478,59 @@ def claim_review(queue_key, item_id, user):
     and a stale claim left behind on another desk holds up a queue nobody can
     see them in.
     """
+    return take_claim(queue_key, item_id, user)[0]
+
+
+def take_claim(queue_key, item_id, user):
+    """claim_review, along with whoever holds the item instead: (True, None)
+    or (False, their holder dict).
+
+    The cache is a database table, so every call here is a query. What this
+    user holds and who holds this item are read together, and a renewal, which
+    every open review sends every CLAIM_HEARTBEAT_SECONDS, writes both back
+    together: two queries in all.
+    """
     holder = {"user_id": user.id, "name": display_name(user)}
-    key = _claim_key(queue_key, item_id)
-    release_claim(user, keep=(queue_key, item_id))
+    place = [queue_key, item_id]
+    key, holder_key = _claim_key(queue_key, item_id), _holder_key(user.id)
+    found = cache.get_many([key, holder_key])
+    held = found.get(holder_key)
+    if held and list(held) != place:
+        _drop_claim(user, held)
 
-    if cache.add(key, holder, CLAIM_TTL):
-        cache.set(_holder_key(user.id), [queue_key, item_id], CLAIM_TTL)
-        return True
-
-    existing = cache.get(key)
+    existing = found.get(key)
+    if existing is None:
+        if cache.add(key, holder, CLAIM_TTL):
+            cache.set(holder_key, place, CLAIM_TTL)
+            return True, None
+        # Somebody took it since the read above.
+        existing = cache.get(key)
     if existing and existing.get("user_id") == user.id:
         # Ours already — a heartbeat, or a reload. Push the expiry back out.
-        cache.set(key, holder, CLAIM_TTL)
-        cache.set(_holder_key(user.id), [queue_key, item_id], CLAIM_TTL)
-        return True
-    return False
+        cache.set_many({key: holder, holder_key: place}, CLAIM_TTL)
+        return True, None
+    return False, existing
 
 
-def release_claim(user, keep=None):
-    """Drop this user's claim, unless it's already on `keep`."""
+def release_claim(user, known=None):
+    """Drop whatever claim this user holds. `known` is {(desk, item id):
+    holder} for claims the page has just read, so theirs isn't read again."""
     held = cache.get(_holder_key(user.id))
     if not held:
         return False
-    queue_key, item_id = held[0], held[1]
-    if keep and list(keep) == [queue_key, item_id]:
-        return False
-    existing = cache.get(_claim_key(queue_key, item_id))
+    _drop_claim(user, held, known)
+    return True
+
+
+def _drop_claim(user, held, known=None):
+    """Let go of `held`, the [desk, item] this user's holder key names."""
+    queue_key, item_id = held
+    existing = (known or {}).get((queue_key, item_id))
+    if existing is None:
+        existing = cache.get(_claim_key(queue_key, item_id))
     if existing and existing.get("user_id") == user.id:
         cache.delete(_claim_key(queue_key, item_id))
     cache.delete(_holder_key(user.id))
-    return True
 
 
 def claims_for(queue_key, item_ids):
@@ -649,9 +672,13 @@ def session_dash_url(queue_key, narrowing):
     return f"{url}?{urlencode(params)}"
 
 
-def session_ids(queue_key, narrowing, user=None):
-    """The ids of the desk's table under `narrowing`, in the table's order."""
-    rows = decorate_rows(queue_key, QUEUES[queue_key].pending(user))
+def session_ids(queue_key, narrowing, user=None, waiting=None):
+    """The ids of the desk's table under `narrowing`, in the table's order.
+    `waiting` is the desk's pending(user), when the caller has already built
+    it: building it asks which of its ships go first (rejected_first)."""
+    if waiting is None:
+        waiting = QUEUES[queue_key].pending(user)
+    rows = decorate_rows(queue_key, waiting)
     if user is not None:
         for row in rows:
             # The reviewer's own lease is on the item they're looking at, which
@@ -670,8 +697,9 @@ def next_item_id(queue_key, skip_ids=(), user=None, items=None, narrowing=None, 
     built it, so a page doesn't build the whole table twice.
     """
     queue = QUEUES[queue_key]
+    waiting = None
     if items is None:
-        items = queue.pending(user)
+        items = waiting = queue.pending(user)
     if narrowing is None:
         items = exclude_held_back(queue_key, items)
     items = exclude_t1_reviewed(queue_key, exclude_own(queue_key, items, user), user)
@@ -679,7 +707,7 @@ def next_item_id(queue_key, skip_ids=(), user=None, items=None, narrowing=None, 
     if narrowing is not None:
         allowed = set(ids)
         if table_ids is None:
-            table_ids = session_ids(queue_key, narrowing, user)
+            table_ids = session_ids(queue_key, narrowing, user, waiting)
         ids = [item_id for item_id in table_ids if item_id in allowed]
     claims = claims_for(queue_key, ids)
     for item_id in ids:
@@ -1231,23 +1259,21 @@ def review_context(request, queue_key, item, claimable=True, waiting_since=None,
     skip_ids = parse_skip(request)
     narrowing = session_narrowing(request, queue_key)
     # Placed in the table the session is walking, when it's walking one.
+    waiting = queue.pending(request.user)
     if narrowing is None:
-        ids = list(exclude_held_back(queue_key, queue.pending(request.user)).values_list("id", flat=True))
+        ids = list(exclude_held_back(queue_key, waiting).values_list("id", flat=True))
     else:
-        ids = session_ids(queue_key, narrowing, request.user)
+        ids = session_ids(queue_key, narrowing, request.user, waiting)
 
-    holder = claim_holder(queue_key, item.id)
-    if peek:
-        claimable = False
-        mine = True
-    elif claimable:
-        mine = claim_review(queue_key, item.id, request.user)
-    else:
-        release_claim(request.user)
-        mine = True
     # Someone else's lease: they keep it, and this reviewer is told rather than
     # bounced, so a deliberate visit (a link from Slack, say) still works.
-    conflict = None if mine else holder
+    conflict = None
+    if peek:
+        claimable = False
+    elif claimable:
+        _, conflict = take_claim(queue_key, item.id, request.user)
+    else:
+        release_claim(request.user)
 
     try:
         position = ids.index(item.id) + 1
@@ -1286,12 +1312,12 @@ def review_context(request, queue_key, item, claimable=True, waiting_since=None,
         "age_bucket": age_bucket(waiting_since or item.created_at, queue.sla_days),
         "prefetch": prefetch_context(
             queue_key, item, skip_ids, request.user, narrowing, claimable,
-            None if narrowing is None else ids,
+            None if narrowing is None else ids, waiting,
         ),
     }
 
 
-def prefetch_context(queue_key, item, skip_ids, user, narrowing, claimable, table_ids):
+def prefetch_context(queue_key, item, skip_ids, user, narrowing, claimable, table_ids, waiting):
     """What root/_rv_prefetch.html tells prefetch.js: the ship on screen,
     whose prefetched files the browser keeps while it is reviewed, and, only
     while working the queue, the next ship and what to fetch for it. A page
@@ -1300,14 +1326,17 @@ def prefetch_context(queue_key, item, skip_ids, user, narrowing, claimable, tabl
         return {}
     context = {"item": f"ship-{item.id}"}
     if claimable:
-        context.update(next_project_prefetch(queue_key, skip_ids + [item.id], user, narrowing, table_ids))
+        context.update(next_project_prefetch(
+            queue_key, skip_ids + [item.id], user, narrowing, table_ids, waiting,
+        ))
     return context
 
 
-def next_project_prefetch(queue_key, skip_ids, user, narrowing, table_ids):
+def next_project_prefetch(queue_key, skip_ids, user, narrowing, table_ids, waiting):
     """What the page fetches ahead for the project Skip or a decision opens
     next, so its CAD card has what it needs by the time the reviewer gets
-    there. `skip_ids` is the list Skip carries, the current item included.
+    there. `skip_ids` is the list Skip carries, the current item included, and
+    `waiting` is the desk's pending(user).
 
     The page keeps what it fetches in browser storage under the next ship's
     key, and deletes it once that ship is decided or stops being next (see
@@ -1315,7 +1344,9 @@ def next_project_prefetch(queue_key, skip_ids, user, narrowing, table_ids):
     """
     if queue_key not in SHIP_STATUS_FOR:
         return {}
-    ship_id = next_item_id(queue_key, skip_ids, user, narrowing=narrowing, table_ids=table_ids)
+    ship_id = next_item_id(
+        queue_key, skip_ids, user, items=waiting, narrowing=narrowing, table_ids=table_ids,
+    )
     if ship_id is None:
         return {}
     project = Project.objects.filter(ships__id=ship_id).only("id", "editor_model_url").first()
@@ -1333,7 +1364,8 @@ def next_project_prefetch(queue_key, skip_ids, user, narrowing, table_ids):
 def dash_context(request, queue_key, rows, extra_stats=()):
     """The header a desk shows above its table."""
     queue = QUEUES[queue_key]
-    release_claim(request.user)  # Back at the desk: not reviewing anything.
+    # Back at the desk: not reviewing anything.
+    release_claim(request.user, {(queue_key, row.id): row.claim for row in rows})
     reviewers = reviewer_options(queue_key)
     reviewer = parse_reviewer(request, queue_key)
     if reviewer and reviewer not in {option["id"] for option in reviewers}:
@@ -1477,15 +1509,11 @@ def _waited_seconds(queue_key, window, as_of):
 def _decisions(queue_key, window):
     """(approved, total) for the decisions this desk made inside `window`."""
     model = REVIEW_MODEL[queue_key]
-    decided = model.objects.filter(reviewed_at__gte=window[0], reviewed_at__lte=window[1])
-    total = decided.count()
-    if not total:
-        return 0, 0
-    if queue_key == "t1":
-        approved = decided.filter(approved=True).count()
-    else:
-        approved = decided.filter(decision=model.Decision.APPROVE).count()
-    return approved, total
+    approval = Q(approved=True) if queue_key == "t1" else Q(decision=model.Decision.APPROVE)
+    counts = model.objects.filter(
+        reviewed_at__gte=window[0], reviewed_at__lte=window[1],
+    ).aggregate(approved=Count("id", filter=approval), total=Count("id"))
+    return counts["approved"], counts["total"]
 
 
 def _reships(window, as_of):
@@ -1506,12 +1534,11 @@ def _reships(window, as_of):
     waiting_ships = Ship.objects.filter(
         status=Ship.ShipStatus.T1_QUEUE, project__deleted=False, created_at__lte=as_of
     )
-    ships = (decided_ships | waiting_ships).distinct()
-
-    total = ships.count()
-    if not total:
-        return 0, 0
-    return ships.filter(earlier_rejection).count(), total
+    # By id, so a ship with two decisions in the window is counted once.
+    counts = Ship.objects.filter(
+        pk__in=(decided_ships | waiting_ships).values("pk")
+    ).aggregate(reships=Count("id", filter=Q(earlier_rejection)), total=Count("id"))
+    return counts["reships"], counts["total"]
 
 
 def _delta(current, prior):
@@ -1871,10 +1898,11 @@ def review_heartbeat(request, queue_key, item_id):
     if not any(request.user.has_perm(perm) for perm in QUEUE_PERMS[queue_key]):
         return JsonResponse({"ok": False, "error": "forbidden"}, status=403)
 
-    if claim_review(queue_key, item_id, request.user):
+    mine, holder = take_claim(queue_key, item_id, request.user)
+    if mine:
         return JsonResponse({"ok": True, "seconds": CLAIM_TTL})
 
-    holder = claim_holder(queue_key, item_id) or {}
+    holder = holder or {}
     return JsonResponse(
         {"ok": False, "error": "claim_lost", "holder": holder.get("name", "")},
         status=409,

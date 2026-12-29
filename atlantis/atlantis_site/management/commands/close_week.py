@@ -18,7 +18,6 @@ hour of it ending without anything having to agree about zones.
 """
 
 from django.core.management.base import BaseCommand
-from django.db import transaction
 from django.utils import timezone
 
 from ... import challenge, weeks
@@ -66,48 +65,66 @@ class Command(BaseCommand):
 
         # Only people who have a profile — the accounts that came through the
         # HCA login and are actually in the program.
-        profiles = Profile.objects.select_related("user")
+        profiles = list(Profile.objects.select_related("user"))
+        # Everyone's weeks and outcomes at once: one at a time it was a dozen
+        # queries for every account on the site, every hour.
+        states = challenge.standings_for([profile.user_id for profile in profiles], now)
+        outcomes = self._outcomes(closed)
         settled = notified = 0
+
+        # A short week is still live until its buffer closes at 2am, and the
+        # first of a grace pair short until the second closes too, so there's
+        # nothing to write down about it yet. Nor about a last week this person
+        # was given extra days on, which closed for everyone else but is still
+        # running for them.
+        finished = {
+            profile.user_id: [
+                week for week in (states[profile.user_id].weeks[index - 1] for index in closed)
+                if week.closed and not week.pending
+            ]
+            for profile in profiles
+        }
+
+        if not dry:
+            unsettled = [
+                (user_id, week) for user_id, over in finished.items() for week in over
+                if (user_id, week.index) not in outcomes
+            ]
+            if unsettled:
+                settled = len(unsettled)
+                self._settle(unsettled)
+                outcomes = self._outcomes(closed)
 
         for profile in profiles:
             user = profile.user
-            state = challenge.standing(user, now)
-            existing = {
-                row.week_index: row
-                for row in WeekOutcome.objects.filter(user=user)
-            }
+            state = states[user.id]
+            untold = []
 
-            for index in closed:
-                week = state.weeks[index - 1]
-                # A short week is still live until its buffer closes at 2am,
-                # and the first of a grace pair short until the second closes
-                # too, so there's nothing to write down about it yet. Nor about
-                # a last week this person was given extra days on, which closed
-                # for everyone else but is still running for them.
-                if week.pending or not week.closed:
-                    continue
-                row = existing.get(index)
+            for week in finished[user.id]:
+                index = week.index
+                row = outcomes.get((user.id, index))
                 if row is None:
+                    # Only on a dry run: anything else has just written it.
                     settled += 1
-                    if not dry:
-                        row = self._settle(user, week)
-                    else:
-                        self.stdout.write(
-                            f"  would settle {user.username} week {index}: "
-                            f"{week.credited_minutes}m, {'met' if week.met else 'MISSED'}"
-                        )
-                        continue
+                    self.stdout.write(
+                        f"  would settle {user.username} week {index}: "
+                        f"{week.credited_minutes}m, {'met' if week.met else 'MISSED'}"
+                    )
+                    continue
 
                 # The DM goes to whoever is out *now*, which is not the same as
                 # whoever missed this week: someone who missed week 3 and bought
                 # their way back in should not be told they are out, and the
                 # marker means they are never told twice.
                 if week.missed and row.notified_at is None and state.eliminated:
-                    notified += 1
                     if not dry:
-                        self._notify(profile, state, row)
+                        untold.append(index)
                     else:
+                        notified += 1
                         self.stdout.write(f"  would DM {user.username} about week {index}")
+
+            if untold:
+                notified += self._notify(profile, untold, now)
 
         verb = "Would settle" if dry else "Settled"
         self.stdout.write(self.style.SUCCESS(
@@ -115,57 +132,77 @@ class Command(BaseCommand):
             f"{'would send' if dry else 'sent'} {notified} DM(s)."
         ))
 
-    @transaction.atomic
-    def _settle(self, user, week):
-        """Write down how a week ended. get_or_create is the idempotency."""
-        row, _ = WeekOutcome.objects.get_or_create(
-            user=user,
-            week_index=week.index,
-            defaults={
-                "real_minutes": week.tracked_minutes,
-                "passed": week.met,
-            },
-        )
-        return row
+    def _outcomes(self, closed):
+        """{(user id, week): WeekOutcome} for the weeks being settled."""
+        return {
+            (row.user_id, row.week_index): row
+            for row in WeekOutcome.objects.filter(week_index__in=closed)
+        }
 
-    def _notify(self, profile, state, row):
-        """One DM per missed week, to someone who is still out because of it."""
+    def _settle(self, unsettled):
+        """Write down how each (user id, week) ended. A row that is already
+        there is left as it was, which is the idempotency."""
+        WeekOutcome.objects.bulk_create(
+            [
+                WeekOutcome(
+                    user_id=user_id,
+                    week_index=week.index,
+                    real_minutes=week.tracked_minutes,
+                    passed=week.met,
+                )
+                for user_id, week in unsettled
+            ],
+            batch_size=1000,
+            ignore_conflicts=True,
+        )
+
+    def _notify(self, profile, indexes, now):
+        """One DM per missed week, to someone who is still out because of it.
+
+        Returns how many of these weeks were still due one. Everyone's weeks
+        were read at the start of the run, and each DM before this one took a
+        call to Slack, so this person's are read again: they may have bought
+        their way back in since, or another run may have told them.
+        """
+        state = challenge.standing(profile.user, now)
+        if not state.eliminated:
+            return 0
+        rows = {row.week_index: row for row in WeekOutcome.objects.filter(user=profile.user)}
+
+        told = 0
+        for index in indexes:
+            week, row = state.weeks[index - 1], rows.get(index)
+            if row is None or row.notified_at is not None or not week.missed:
+                continue
+            # The grace pair missed together, so it gets one DM, not one per week.
+            pair = weeks.grace_pair(index) if week.grace else ()
+            if not any(i in rows and rows[i].notified_at is not None for i in pair):
+                self._send(profile, state, week)
+            # Marked either way. A user with no Slack id has nowhere to be told,
+            # and leaving it null would have every future run try again forever.
+            row.notified_at = timezone.now()
+            row.save(update_fields=["notified_at"])
+            told += 1
+        return told
+
+    def _send(self, profile, state, week):
         # Imported here rather than at module scope so the Slack client isn't
         # built for a --dry-run that will never send anything.
         from ...views.helpers import send_slack_dm
 
+        if not profile.slack_id:
+            return
         hours = state.saver_hours_needed
-        week = state.weeks[row.week_index - 1]
-        sent = False
-
-        # The grace pair missed together, so it gets one DM, not one per week.
         if week.grace:
-            pair = WeekOutcome.objects.filter(
-                user=profile.user, week_index__in=weeks.grace_pair(week.index),
-            )
-            if pair.filter(notified_at__isnull=False).exists():
-                row.notified_at = timezone.now()
-                row.save(update_fields=["notified_at"])
-                return False
-            missed = (
-                f"{weeks.grace_minutes(week.index) // 60} hours across {week.grace_label}"
-            )
+            missed = f"{weeks.grace_minutes(week.index) // 60} hours across {week.grace_label}"
         else:
-            missed = f"{weeks.WEEKLY_HOURS} hours for week {row.week_index}"
-
-        if profile.slack_id:
-            sent = send_slack_dm(
-                f"You didn't hit {missed}, "
-                "so you're out of Atlantis for now. "
-                f"Buying {hours} missed-week streak saver{'s' if hours != 1 else ''} "
-                "in the shop puts you back in: https://atlantis.hackclub.com/shop/ "
-                "You can still make projects, journal and ship while you're out, "
-                "so if you're short on pearls, your ships can earn them.",
-                profile.slack_id,
-            )
-
-        # Marked either way. A user with no Slack id has nowhere to be told, and
-        # leaving it null would have every future run try again forever.
-        row.notified_at = timezone.now()
-        row.save(update_fields=["notified_at"])
-        return sent
+            missed = f"{weeks.WEEKLY_HOURS} hours for week {week.index}"
+        send_slack_dm(
+            f"You didn't hit {missed}, "
+            "so you're out of Atlantis for now. "
+            f"Buying {hours} missed-week streak saver{'s' if hours != 1 else ''} "
+            "in the shop puts you back in: https://atlantis.hackclub.com/shop/ "
+            "You can still make projects, journal and ship while you're out, "
+            "so if you're short on pearls, your ships can earn them.",
+            profile.slack_id,
+        )

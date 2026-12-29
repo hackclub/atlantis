@@ -27,7 +27,7 @@ def shoppable():
     return Item.objects.filter(deleted=False).exclude(kind__in=Item.HIDDEN_KINDS)
 
 
-def _saver_state(user, item, now=None):
+def _saver_state(user, item, state=None):
     """(why it can't be bought, which week it would land on) for an item.
 
     Both empty for a regular item anyone can buy. Being out of the program
@@ -36,21 +36,23 @@ def _saver_state(user, item, now=None):
     before taking anyone's pearls. This is so the shelf can grey a saver out
     and name the week instead of letting someone find out by spending a click,
     or a pearl.
+
+    `state` is the user's standing, for a page that has already worked it out.
     """
     if not item.is_saver:
         return "", ""
     try:
-        index = challenge.target_week(user, item.kind, now)
+        index = challenge.target_week(user, item.kind, state=state)
     except SaverError as err:
         return str(err), ""
     return "", weeks.week_label(index)
 
 
-def _decorate(user, items, now=None):
+def _decorate(user, items, state):
     # Asked once rather than per item: it's the same question for every saver.
     eligible = challenge.loan_eligible(user)
     for item in items:
-        item.blocked_reason, item.saver_target = _saver_state(user, item, now)
+        item.blocked_reason, item.saver_target = _saver_state(user, item, state)
         # How far below zero this item may take the balance, which the order
         # pop-up uses to offer a loan rather than greying the button out.
         item.loan_limit = (
@@ -62,11 +64,12 @@ def _decorate(user, items, now=None):
 @login_required
 def shop(request):
     profile = request.user.hackclub_profile
-    items = _decorate(request.user, list(ShopCategory.order_items(shoppable())))
+    state = challenge.standing(request.user)
+    items = _decorate(request.user, list(ShopCategory.order_items(shoppable())), state)
     return render(request, "atlantis_site/shop.html", {
         "items": items,
         "profile": profile,
-        "standing": challenge.standing(request.user),
+        "standing": state,
         "loan_max_savers": challenge.LOAN_MAX_SAVERS,
         "loan_min_hours": challenge.LOAN_MIN_APPROVED_MINUTES // 60,
     })
@@ -234,8 +237,9 @@ def _order_saver(request, item, quantity, total_cost, user_notes):
         # to apply to, but a week can close (or a rescue can land from another
         # tab) between the page rendering and this POST, and paying for an hour
         # that has nowhere to go would be taking pearls for nothing.
+        state = challenge.standing(request.user)
         try:
-            challenge.target_week(request.user, item.kind)
+            challenge.target_week(request.user, item.kind, state=state)
         except SaverError as err:
             messages.error(request, str(err))
             return redirect("shop")
@@ -244,7 +248,7 @@ def _order_saver(request, item, quantity, total_cost, user_notes):
         # out of weeks part way through and roll the whole order back. Saying
         # the number up front is friendlier than refusing the lot afterwards.
         if item.kind == Item.Kind.SAVER_PAST:
-            outstanding = challenge.standing(request.user).saver_hours_outstanding
+            outstanding = state.saver_hours_outstanding
             if quantity > outstanding:
                 messages.error(
                     request,

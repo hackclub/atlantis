@@ -436,24 +436,38 @@ def pay_underpaid(actor):
         .values_list("id", flat=True)
     )
     rows, _ = underpaid_payouts()
+    rows = [row for row in rows if row.t3.ship_id in locked]
 
-    paid = []
+    # Everyone's balance locked together, in one order, so two of these can't
+    # each hold a row the other is waiting for. Someone with no profile yet
+    # gets one first. An owner with several rows has one object in here, which
+    # each of them adds to.
+    owner_ids = {row.t3.ship.project.owner_id for row in rows}
+    Profile.objects.bulk_create(
+        [
+            Profile(user_id=owner_id) for owner_id in
+            owner_ids - set(Profile.objects.filter(user__in=owner_ids).values_list("user_id", flat=True))
+        ],
+        ignore_conflicts=True,
+    )
+    profiles = {
+        profile.user_id: profile
+        for profile in Profile.objects.select_for_update().filter(user__in=owner_ids).order_by("pk")
+    }
+
+    paid, raised, entries = [], [], []
     for row in rows:
         t3 = row.t3
-        if t3.ship_id not in locked:
-            continue
         owner = t3.ship.project.owner
-        owner_profile, _ = Profile.objects.get_or_create(user=owner)
-        profile = Profile.objects.select_for_update().get(pk=owner_profile.pk)
+        profile = profiles[owner.id]
         if not INT_FIELD_MIN <= profile.layers + row.short <= INT_FIELD_MAX:
             continue
         balance_before = profile.layers
         profile.layers += row.short
-        profile.save(update_fields=["layers"])
         if row.basis == SPLIT:
             t3.payout_layers = row.owed
-            t3.save(update_fields=["payout_layers"])
-        AuditLog.objects.create(
+            raised.append(t3)
+        entries.append(AuditLog(
             actor=actor,
             action=TOP_UP_ACTION,
             target=f"Ship #{t3.ship_id} ({t3.ship.project.title})"[:255],
@@ -469,6 +483,9 @@ def pay_underpaid(actor):
                 "balance_before": balance_before,
                 "balance_after": profile.layers,
             },
-        )
+        ))
         paid.append(row)
+    Profile.objects.bulk_update(profiles.values(), ["layers"])
+    T3.objects.bulk_update(raised, ["payout_layers"])
+    AuditLog.objects.bulk_create(entries)
     return paid

@@ -58,6 +58,10 @@ FIELDS = {
 
 TIMELAPSE_HEADING = "[TIMELAPSE AUDIT]"
 
+# What a review argument is when the caller hasn't looked it up. None can't say
+# that, because it is the answer for a ship with no such review.
+_LOOK_UP = object()
+
 
 class NotFinalized(Exception):
 	"""A ship was handed to the submitter before a T3 reviewer approved it."""
@@ -77,11 +81,9 @@ def latest_t2(ship):
 	return ship.t2_reviews.order_by("-id").first()
 
 
-def airtable_screenshot(ship):
+def airtable_screenshot(ship, t2, t3):
 	"""The screenshot HQ gets: the one the approving T3 reviewer chose for
 	Airtable, else the latest T2 reviewer's, else the project's own."""
-	t3 = approving_t3(ship)
-	t2 = latest_t2(ship)
 	return (
 		(t3.airtable_screenshot if t3 else "")
 		or (t2.airtable_screenshot if t2 else "")
@@ -117,8 +119,9 @@ def download_url(value):
 		return default_storage.url(value)
 
 
-def build_timelapse_audit(ship):
-	"""The internal timelapse review of this ship, written out for HQ.
+def build_timelapse_audit(ship, t2):
+	"""The internal timelapse review of this ship, written out for HQ, with
+	what `t2`, its latest T2 review, deducted.
 
 	The journals covered are every one the payout covers, not only the ones
 	shipped under this ship: a rejected ship pays nothing, so the lapses it
@@ -191,7 +194,6 @@ def build_timelapse_audit(ship):
 				)
 		blocks.append("\n".join(lines))
 
-	t2 = latest_t2(ship)
 	deductions = t2.deductions if t2 else 0
 
 	# No "Submitted hours" here: this is the text the T3 reviewer edits before
@@ -206,7 +208,7 @@ def build_timelapse_audit(ship):
 	return "\n".join([TIMELAPSE_HEADING, *summary, "", *blocks]).strip()
 
 
-def build_generated_justification(ship):
+def build_generated_justification(ship, t2=_LOOK_UP):
 	"""The justification as the earlier reviews wrote it, before T3 edits it.
 
 	The T2 reviewer's justification comes first and is copied character for
@@ -216,15 +218,17 @@ def build_generated_justification(ship):
 
 	The latest T2 review is the one quoted — it is the decision that stands, and
 	the same one whose deductions the T3 page shows. Superseded T2 passes stay
-	where they already are, in the review history.
+	where they already are, in the review history. `t2` is that review, for a
+	caller that has already read it.
 	"""
-	t2 = latest_t2(ship)
+	if t2 is _LOOK_UP:
+		t2 = latest_t2(ship)
 	original = (t2.justification if t2 else "").strip()
-	audit = build_timelapse_audit(ship)
+	audit = build_timelapse_audit(ship, t2)
 	return "\n\n".join(part for part in (original, audit) if part)
 
 
-def build_override_justification(ship):
+def build_override_justification(ship, t2=_LOOK_UP, t3=_LOOK_UP, generated=None):
 	"""The full "Optional - Override Hours Spent Justification" for a ship.
 
 	HQ reads this field as the unified justification. It is whatever the
@@ -232,10 +236,16 @@ def build_override_justification(ship):
 	that could be edited sends the generated text instead. Either way the hours
 	actually submitted close it, read from the T3 row so they can't disagree
 	with the hours column.
+
+	The rest is for a caller that already has it: the reviews latest_t2 and
+	approving_t3 return, and build_generated_justification's text.
 	"""
-	t3 = approving_t3(ship)
+	if t3 is _LOOK_UP:
+		t3 = approving_t3(ship)
 	edited = (t3.justification if t3 else "").strip()
-	body = edited or build_generated_justification(ship)
+	body = edited or generated
+	if body is None:
+		body = build_generated_justification(ship, t2)
 	if not t3:
 		return body
 	return "\n\n".join(part for part in (body, f"Submitted hours: {_hours(t3.airtable_time)}") if part)
@@ -280,8 +290,8 @@ def build_fields(ship, notes=None):
 
 	first_name = address.get("first_name") or owner.first_name
 	last_name = address.get("last_name") or owner.last_name
-	screenshot = download_url(airtable_screenshot(ship))
-	t3 = approving_t3(ship)
+	t2, t3 = latest_t2(ship), approving_t3(ship)
+	screenshot = download_url(airtable_screenshot(ship, t2, t3))
 
 	fields = {
 		FIELDS["code"]: project.printables_canonical_url,
@@ -299,7 +309,7 @@ def build_fields(ship, notes=None):
 		FIELDS["zip"]: address.get("postal_code") or "",
 		FIELDS["birthday"]: birthday,
 		FIELDS["override_hours"]: _hours(t3.airtable_time if t3 else 0),
-		FIELDS["override_justification"]: build_override_justification(ship),
+		FIELDS["override_justification"]: build_override_justification(ship, t2, t3),
 	}
 
 	# Empty values are dropped rather than sent as "": Airtable's date and

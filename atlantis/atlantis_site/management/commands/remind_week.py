@@ -56,12 +56,16 @@ class Command(BaseCommand):
         # Everyone who came through the HCA login and has somewhere to be told,
         # whether or not they've logged anything yet: the people with nothing
         # on the bar are exactly who a nudge is for.
-        for profile in Profile.objects.select_related("user").exclude(slack_id=""):
-            user = profile.user
-            if user.id in already:
-                continue
+        profiles = list(
+            Profile.objects.select_related("user").exclude(slack_id="").exclude(user_id__in=already)
+        )
+        # Everyone at once: this runs every few minutes, and one at a time it
+        # was a dozen queries for every account on the site.
+        states = challenge.standings_for([profile.user_id for profile in profiles], now)
 
-            state = challenge.standing(user, now)
+        for profile in profiles:
+            user = profile.user
+            state = states[user.id]
             week = state.current
             # Whoever is out already got the elimination DM; a full bar needs
             # no nudge.
