@@ -99,7 +99,7 @@ class StepSweepTests(BaseTestCase):
 		self.assertIsNotNone(sweep.finished_at)
 		# The queue as it stood: T1 and T2 ships only, held one included.
 		self.assertEqual(len(sweep.ship_ids), 6)
-		self.assertEqual((sweep.processed, sweep.changes_requested, sweep.skipped, sweep.failed), (6, 3, 3, 0))
+		self.assertEqual((sweep.processed, sweep.changes_requested, sweep.kept, sweep.skipped, sweep.failed), (6, 3, 1, 2, 0))
 
 		# Each owner is DM'd, and nothing goes to the checkpoint channel.
 		self.assertEqual(sorted(call.args[1] for call in self.dm.call_args_list), ["UOWNER", "UOWNER", "UT2"])
@@ -141,6 +141,7 @@ class StepSweepTests(BaseTestCase):
 		state = self.client.get(reverse("step_sweep_status")).json()
 		self.assertFalse(state["running"])
 		self.assertEqual((state["total"], state["processed"], state["changes_requested"]), (2, 2, 1))
+		self.assertEqual((state["kept"], state["skipped"]), (0, 0))
 		# Picked up where it stopped: the first ship isn't looked at again.
 		self.assertEqual(self._status(ship), Ship.ShipStatus.T1_QUEUE)
 		self.assertEqual(self._status(other), Ship.ShipStatus.CHANGES_REQUESTED)

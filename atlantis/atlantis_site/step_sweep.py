@@ -79,6 +79,7 @@ def progress(sweep):
 		"total": len(sweep.ship_ids),
 		"processed": sweep.processed,
 		"changes_requested": sweep.changes_requested,
+		"kept": sweep.kept,
 		"skipped": sweep.skipped,
 		"failed": sweep.failed,
 		"started_at": sweep.started_at.isoformat(),
@@ -154,7 +155,7 @@ def _still_mine(sweep_id, runner, **changes):
 def run(sweep_id, runner):
 	sweep = StepSweep.objects.select_related("started_by").get(pk=sweep_id)
 	organizer = sweep.started_by
-	counts = {"changes_requested": sweep.changes_requested, "skipped": sweep.skipped, "failed": sweep.failed}
+	counts = {"changes_requested": sweep.changes_requested, "kept": sweep.kept, "skipped": sweep.skipped, "failed": sweep.failed}
 	first = True
 	for index in range(sweep.processed, len(sweep.ship_ids)):
 		if not first:
@@ -188,7 +189,8 @@ def sweepable(ship):
 def check_ship(ship_id, organizer, sweep_id, runner):
 	"""Look one ship up and request changes on it if it has no STEP file.
 
-	Returns "changes_requested", "skipped" or "failed", or None when the sweep was
+	Returns "changes_requested", "kept" (checked, and it has one), "skipped"
+	(passed over without a check) or "failed", or None when the sweep was
 	cancelled or taken over while this waited on Printables.
 	"""
 	ship = Ship.objects.select_related("project", "project__owner__hackclub_profile").filter(pk=ship_id).first()
@@ -219,7 +221,7 @@ def check_ship(ship_id, organizer, sweep_id, runner):
 		has_step = False
 
 	if has_step:
-		return "skipped"
+		return "kept"
 
 	with transaction.atomic():
 		# Checked again under the lock: a reviewer may have decided it, or an
