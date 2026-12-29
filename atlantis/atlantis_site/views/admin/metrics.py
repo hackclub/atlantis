@@ -759,6 +759,48 @@ def _rate_row(label, counts):
     }
 
 
+def _rate_scatter(rows):
+    """The approval-rate rows as points, x the share of a reviewer's own
+    reviews that approve and y how often those approvals pass the next stage,
+    with the least-squares line through them and Pearson's r. Only reviewers
+    with a decided approval have a y. The line and r need three points and
+    some spread on both axes; without them they are None. Each reviewer
+    counts once however many reviews they wrote.
+
+    Each point's "sigma" is how far it sits above (positive) or below the
+    line, in standard deviations of the residuals (n - 2 degrees of freedom,
+    the line's two parameters taken out). None without a line, or when every
+    point is on it."""
+    points = [
+        {"label": row["label"], "x": row["own_rate"], "y": row["rate"], "decided": row["decided"], "sigma": None}
+        for row in rows
+        if row["rate"] is not None
+    ]
+    scatter = {"points": points, "fit": None}
+    n = len(points)
+    if n < 3:
+        return scatter
+    mean_x = sum(p["x"] for p in points) / n
+    mean_y = sum(p["y"] for p in points) / n
+    sxx = sum((p["x"] - mean_x) ** 2 for p in points)
+    syy = sum((p["y"] - mean_y) ** 2 for p in points)
+    sxy = sum((p["x"] - mean_x) * (p["y"] - mean_y) for p in points)
+    if not sxx or not syy:
+        return scatter
+    slope = sxy / sxx
+    intercept = mean_y - slope * mean_x
+    scatter["fit"] = {
+        "slope": round(slope, 4),
+        "intercept": round(intercept, 4),
+        "r": round(sxy / (sxx * syy) ** 0.5, 2),
+    }
+    residuals = [p["y"] - (slope * p["x"] + intercept) for p in points]
+    spread = (sum(e * e for e in residuals) / (n - 2)) ** 0.5
+    for point, residual in zip(points, residuals):
+        point["sigma"] = round(residual / spread, 2) if spread > 1e-9 else None
+    return scatter
+
+
 def _next_tier_approval(now, names, since=None):
     """How often each reviewer's approvals are approved by the desk above:
     T1 approvals at T2, and T2 approvals at T3, one bar per reviewer. Beside
@@ -776,7 +818,8 @@ def _next_tier_approval(now, names, since=None):
 
     Each row carries the counts as well as the percentages, so a reviewer
     with three decided approvals can't pass for one with thirty; the rows are
-    sorted by how many have been decided, largest sample first. "t1_dms" adds
+    sorted by how many have been decided, largest sample first. "t1_scatter"
+    and "t2_scatter" plot the two rates against each other. "t1_dms" adds
     up the T1 rows into those who get the DM about a returned approval and
     those who don't. `names` is what _reviewer_names returned.
     """
@@ -817,6 +860,7 @@ def _next_tier_approval(now, names, since=None):
         rows = [_rate_row(names[uid], counts) for uid, counts in tallies[tier].items()]
         rows.sort(key=lambda row: (-row["decided"], -(row["rate"] or 0), row["label"].lower()))
         charts[key] = rows
+        charts[f"{key}_scatter"] = _rate_scatter(rows)
 
     dms_on = return_dms_on(tallies[1])
     groups = {True: Counter(), False: Counter()}
