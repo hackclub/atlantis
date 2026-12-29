@@ -220,7 +220,7 @@
     height: 280px;
 }
 
-.scatter-canvas { height: 320px; }
+.scatter-canvas { height: 380px; }
 
 .chart-note {
     color: var(--mviz-muted);

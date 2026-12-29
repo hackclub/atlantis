@@ -839,7 +839,8 @@
         });
         Promise.all(['10px ', '11px '].map((size) => document.fonts.load(size + family))).then(drawRates, drawRates);
 
-        // The approval-rate scatters: a dot per reviewer, sized by how many of
+        // The approval-rate scatters: a marker per reviewer, in the colour and
+        // shape it has on both plots and named in the legend, sized by how many of
         // their approvals the next stage has decided, and the fitted line
         // across the span the dots cover. Snapshots from before these existed
         // have no scatter, so nothing here runs for them.
@@ -852,28 +853,34 @@
             const line = fit ? [Math.min(...xs), Math.max(...xs)].map((x) => ({
                 x, y: Math.min(100, Math.max(0, fit.slope * x + fit.intercept)),
             })) : [];
+            const shapes = ['circle', 'triangle', 'rect', 'rectRot', 'star', 'crossRot'];
+            const fitIndex = points.length;
             const sigma = (p) => (p.sigma === null || p.sigma === undefined ? ''
                 : ' · ' + (p.sigma > 0 ? '+' : p.sigma < 0 ? '−' : '') + Math.abs(p.sigma).toFixed(2) + 'σ');
             new Chart(canvas, {
                 type: 'scatter',
                 data: {
                     datasets: [
-                        {
-                            label: 'Reviewers',
-                            data: points,
+                        // One dataset per reviewer, so the legend names each
+                        // marker. Snapshots from before markers fall back to blue.
+                        ...points.map((p) => ({
+                            label: p.label,
+                            data: [p],
+                            backgroundColor: (p.color || blue) + 'cc',
+                            borderColor: p.color || blue,
+                            pointStyle: shapes[(p.shape || 0) % shapes.length],
+                            pointRadius: 3 + Math.min(9, Math.sqrt(p.decided)),
+                            pointHoverRadius: 5 + Math.min(9, Math.sqrt(p.decided)),
                             // A reviewer at 0% or 100% sits on the edge, so
-                            // their dot is drawn whole rather than cut in half.
+                            // their marker is drawn whole rather than cut in half.
                             clip: false,
-                            backgroundColor: blue + 'aa',
-                            borderColor: blue,
-                            pointRadius: points.map((p) => 3 + Math.min(9, Math.sqrt(p.decided))),
-                            pointHoverRadius: points.map((p) => 5 + Math.min(9, Math.sqrt(p.decided))),
-                        },
+                        })),
                         {
                             label: 'Best fit',
                             type: 'line',
                             data: line,
-                            borderColor: good,
+                            // Grey, so it can't be taken for a reviewer's colour.
+                            borderColor: muted,
                             borderWidth: 2,
                             borderDash: [6, 4],
                             pointRadius: 0,
@@ -891,9 +898,18 @@
                              title: { display: true, text: 'Approved at the next stage', font: { size: 11 } } },
                     },
                     plugins: {
-                        legend: { display: false },
+                        legend: {
+                            position: 'bottom',
+                            labels: {
+                                usePointStyle: true, boxWidth: 8, boxHeight: 8, font: { size: 11 },
+                                filter: (item) => item.datasetIndex !== fitIndex,
+                            },
+                            // Clicking a name hides that reviewer, which would
+                            // leave the line and r describing dots not shown.
+                            onClick: () => {},
+                        },
                         tooltip: {
-                            filter: (item) => item.datasetIndex === 0,
+                            filter: (item) => item.datasetIndex !== fitIndex,
                             callbacks: {
                                 title: (items) => items[0].raw.label,
                                 label: (item) => {
@@ -907,6 +923,14 @@
                         },
                     },
                 },
+                // The plot keeps its height however many names the legend
+                // wraps onto; Chart.js follows its container's size.
+                plugins: [{
+                    afterLayout(chart) {
+                        const height = 300 + chart.legend.height + 'px';
+                        if (canvas.parentNode.style.height !== height) canvas.parentNode.style.height = height;
+                    },
+                }],
             });
         });
     })();

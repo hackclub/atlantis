@@ -765,14 +765,18 @@ def _rate_scatter(rows):
     with the least-squares line through them and Pearson's r. Only reviewers
     with a decided approval have a y. The line and r need three points and
     some spread on both axes; without them they are None. Each reviewer
-    counts once however many reviews they wrote.
+    counts once however many reviews they wrote. A row's "color" and "shape",
+    when it has them, are its reviewer's marker.
 
     Each point's "sigma" is how far it sits above (positive) or below the
     line, in standard deviations of the residuals (n - 2 degrees of freedom,
     the line's two parameters taken out). None without a line, or when every
     point is on it."""
     points = [
-        {"label": row["label"], "x": row["own_rate"], "y": row["rate"], "decided": row["decided"], "sigma": None}
+        {
+            "label": row["label"], "x": row["own_rate"], "y": row["rate"], "decided": row["decided"],
+            "color": row.get("color"), "shape": row.get("shape", 0), "sigma": None,
+        }
         for row in rows
         if row["rate"] is not None
     ]
@@ -855,9 +859,24 @@ def _next_tier_approval(now, names, since=None):
             if outcome:
                 tallies[tier][reviewer_id][outcome] += 1
 
+    # One marker per reviewer, the same on both scatters: a colour, and once
+    # the colours run out a different shape as well. The reviewers with the
+    # most decided approvals get the first ones.
+    decided = Counter()
+    for by_reviewer in tallies.values():
+        for uid, counts in by_reviewer.items():
+            decided[uid] += counts["approved"] + counts["not_approved"]
+    plotted = sorted(
+        (uid for uid, n in decided.items() if n), key=lambda uid: (-decided[uid], names[uid].lower()),
+    )
+    markers = {
+        uid: {"color": SERIES_COLORS[i % len(SERIES_COLORS)], "shape": i // len(SERIES_COLORS)}
+        for i, uid in enumerate(plotted)
+    }
+
     charts = {}
     for key, tier in (("t1", 1), ("t2", 2)):
-        rows = [_rate_row(names[uid], counts) for uid, counts in tallies[tier].items()]
+        rows = [{**_rate_row(names[uid], counts), **markers.get(uid, {})} for uid, counts in tallies[tier].items()]
         rows.sort(key=lambda row: (-row["decided"], -(row["rate"] or 0), row["label"].lower()))
         charts[key] = rows
         charts[f"{key}_scatter"] = _rate_scatter(rows)
