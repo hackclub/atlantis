@@ -1366,6 +1366,13 @@ class ReviewTrendTests(BaseTestCase):
 		# none below it): the whole tie is badged; c's 8 has both below it.
 		few[0]["approved"] = few[1]["approved"] = 3
 		self.assertEqual({p["label"]: p["few"] for p in _rate_scatter(few)["ranked"]}, {"a": True, "b": True, "c": False, "d": False})
+		# Hiding the few leaves c and d, with bars against the furthest of
+		# those two (from the sigmas shown), and the fit as it was.
+		scatter = _rate_scatter(few, hide_few=True)
+		self.assertEqual(scatter["fit"], {"slope": 0.6, "intercept": 30.0, "r": 0.85})
+		self.assertEqual(scatter["hidden_few"], 2)
+		self.assertEqual([(p["label"], p["bar"]) for p in scatter["ranked"]], [("c", 50.0), ("d", 28.8)])
+		self.assertEqual(len(scatter["points"]), 4)
 		# a weighs twice what the others do, worked by hand: means (44, 56),
 		# slope 1680/2720, r 1680/sqrt(2720 * 1320); residuals -1.18, -3.53,
 		# 14.12, -8.24 over sqrt(282.35 / 5 * 4 / 2).
@@ -1503,3 +1510,9 @@ class ReviewTrendTests(BaseTestCase):
 			response = self.client.get(reverse("metrics"), {"review_weight": given})
 			self.assertEqual(response.context["review_weight"], used)
 		self.assertContains(response, 'id="review-weight" form="approval-rate" min="0" max="1" step="0.05" value="0.5"')
+		# The hide-few checkbox: off by default, on only for hide_few=1.
+		self.assertFalse(response.context["hide_few"])
+		self.assertNotContains(response, 'value="1" checked')
+		response = self.client.get(reverse("metrics"), {"hide_few": "1"})
+		self.assertTrue(response.context["hide_few"])
+		self.assertContains(response, 'name="hide_few" id="hide-few" form="approval-rate" value="1" checked')

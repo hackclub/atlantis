@@ -781,7 +781,7 @@ def _in_bottom(count, counts, share):
     return sum(c < count for c in counts) < share * len(counts)
 
 
-def _rate_scatter(rows, review_weight=REVIEW_WEIGHT_DEFAULT):
+def _rate_scatter(rows, review_weight=REVIEW_WEIGHT_DEFAULT, hide_few=False):
     """The approval-rate rows as points, x the share of a reviewer's own
     reviews that approve and y how often those approvals pass the next stage,
     with the least-squares line through them and Pearson's r. Only reviewers
@@ -805,7 +805,8 @@ def _rate_scatter(rows, review_weight=REVIEW_WEIGHT_DEFAULT):
     reviewers whose approvals pass more often than their approval rate
     predicts. Everyone with a sigma is on it; "few" marks those with under
     SIGMA_BOARD_FEW approvals the next stage also approved who are also in the
-    bottom SIGMA_BOARD_FEW_SHARE of the board by that count. Each carries its
+    bottom SIGMA_BOARD_FEW_SHARE of the board by that count; with `hide_few`
+    they are left off it, and "hidden_few" says how many were. Each carries its
     sigma as a half-width bar ("bar", a percentage of the furthest point's
     distance) for a chart centred on the line."""
     points = [
@@ -848,18 +849,20 @@ def _rate_scatter(rows, review_weight=REVIEW_WEIGHT_DEFAULT):
         (p for p in points if p["sigma"] is not None),
         key=lambda p: (-p["sigma"], p["label"].lower()),
     )
+    for p in ranked:
+        p["few"] = p["approved"] < SIGMA_BOARD_FEW and _in_bottom(p["approved"], counts, SIGMA_BOARD_FEW_SHARE)
+    if hide_few:
+        scatter["hidden_few"] = sum(p["few"] for p in ranked)
+        ranked = [p for p in ranked if not p["few"]]
     furthest = max((abs(p["sigma"]) for p in ranked), default=0)
     scatter["ranked"] = [
-        {
-            **p, "few": p["approved"] < SIGMA_BOARD_FEW and _in_bottom(p["approved"], counts, SIGMA_BOARD_FEW_SHARE),
-            "bar": round(abs(p["sigma"]) / furthest * 50, 1) if furthest else 0,
-        }
+        {**p, "bar": round(abs(p["sigma"]) / furthest * 50, 1) if furthest else 0}
         for p in ranked
     ]
     return scatter
 
 
-def _next_tier_approval(now, names, colour_order=(), since=None, review_weight=REVIEW_WEIGHT_DEFAULT):
+def _next_tier_approval(now, names, colour_order=(), since=None, review_weight=REVIEW_WEIGHT_DEFAULT, hide_few=False):
     """How often each reviewer's approvals are approved by the desk above:
     T1 approvals at T2, and T2 approvals at T3, one bar per reviewer. Beside
     it, how often they approve at all: the share of their own reviews that
@@ -936,7 +939,7 @@ def _next_tier_approval(now, names, colour_order=(), since=None, review_weight=R
         rows = [{**_rate_row(names[uid], counts), **colours.get(uid, {})} for uid, counts in tallies[tier].items()]
         rows.sort(key=lambda row: (-row["decided"], -(row["rate"] or 0), row["label"].lower()))
         charts[key] = rows
-        charts[f"{key}_scatter"] = _rate_scatter(rows, review_weight)
+        charts[f"{key}_scatter"] = _rate_scatter(rows, review_weight, hide_few)
 
     dms_on = return_dms_on(tallies[1])
     groups = {True: Counter(), False: Counter()}
@@ -954,7 +957,7 @@ def _next_tier_approval(now, names, colour_order=(), since=None, review_weight=R
 
 
 @timezone.override(settings.CHALLENGE_TIMEZONE)
-def build_metrics(now, approvals_since=None, review_weight=REVIEW_WEIGHT_DEFAULT):
+def build_metrics(now, approvals_since=None, review_weight=REVIEW_WEIGHT_DEFAULT, hide_few=False):
     """Every figure on the metrics page, as it reads at `now`.
 
     All "today"/"per day" windows here are cut in CHALLENGE_TIMEZONE (US
@@ -1651,7 +1654,7 @@ def build_metrics(now, approvals_since=None, review_weight=REVIEW_WEIGHT_DEFAULT
         "top_t3": reviewer_leaderboard("t3_reviews"),
         "behind_on_quota": _behind_on_quota(now, holders),
         "desk_reviews": desk_reviews,
-        "next_tier_approval": _next_tier_approval(now, reviewer_names, colour_order, approvals_since, review_weight),
+        "next_tier_approval": _next_tier_approval(now, reviewer_names, colour_order, approvals_since, review_weight, hide_few),
         "avg_reviews_to_pass_t3": avg_reviews_to_pass_t3,
         "avg_reviews_to_pass_t3_projects": avg_reviews_to_pass_t3_projects,
     }
@@ -1838,14 +1841,18 @@ def metrics(request):
             review_weight = min(1.0, max(0.0, float(request.GET.get("review_weight", ""))))
         except ValueError:
             review_weight = REVIEW_WEIGHT_DEFAULT
+        hide_few = request.GET.get("hide_few") == "1"
         context = build_metrics(
             now,
             approvals_since=since_day and datetime.combine(since_day, time.min, tzinfo=weeks.zone()),
             review_weight=review_weight,
+            # Off unless asked: leaves the badged reviewers off the σ leaderboards.
+            hide_few=hide_few,
         )
         context["generated_at"] = now
         context["approvals_since"] = approvals_since
         context["review_weight"] = review_weight
+        context["hide_few"] = hide_few
 
     context["snapshot"] = snapshot
     context["snapshot_days"] = list(MetricsSnapshot.objects.values_list("day", flat=True))
