@@ -508,7 +508,7 @@
             <label for="approvals-since">Approval rates from</label>
             <input type="date" name="approvals_since" id="approvals-since" value="{{ approvals_since }}">
             <button type="submit">Go</button>
-            {% if approvals_since %}<a href="{% url 'metrics' %}?review_weight={{ review_weight }}#approval-rate">All time</a>{% endif %}
+            {% if approvals_since %}<a href="{% url 'metrics' %}?review_weight={{ review_weight }}{% if hide_few %}&amp;hide_few=1{% endif %}#approval-rate">All time</a>{% endif %}
         </form>
         {% endif %}
         <div class="chart-grid fill">
@@ -525,6 +525,10 @@
                 <output id="review-weight-value" for="review-weight">{{ review_weight|floatformat:2 }}</output>
             </span>
             <span class="picker-hint">0: every reviewer counts once · 1: once per review</span>
+            <label class="picker-group">
+                <input type="checkbox" name="hide_few" id="hide-few" form="approval-rate" value="1"{% if hide_few %} checked{% endif %}>
+                Leave <span class="sigma-badge">few</span> reviewers off the leaderboards and scatters
+            </label>
         </div>
         {% endif %}
         <div class="chart-grid fill">
@@ -867,6 +871,12 @@
                 weight.form.requestSubmit();
             });
         }
+        // The same for the checkbox that hides the few from the leaderboards.
+        const hideFew = document.getElementById('hide-few');
+        if (hideFew) hideFew.addEventListener('change', () => {
+            hideFew.form.action = '#fit-weight';
+            hideFew.form.requestSubmit();
+        });
 
         // The approval-rate scatters: a dot per reviewer, in the colour it has
         // on both plots and named in the legend, sized by how many of
