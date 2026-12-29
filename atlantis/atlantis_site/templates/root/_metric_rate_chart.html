@@ -1,8 +1,8 @@
-{# horizontal bar chart of percentages, drawn by Chart.js (see metrics.html). expects: title, anchor, rows (label, sub, rate or None), empty #}
+{# horizontal bar chart of percentages, drawn by Chart.js (see metrics.html). expects: title, anchor, rows (label, sub, rate or None, own_rate, own_sub), empty #}
 <div class="chart rate-chart" id="{{ anchor }}">
     <h4>{{ title }}</h4>
     {% if rows %}
-    <div class="line-canvas" style="height: calc({% widthratio rows|length 1 26 %}px + 30px)"><canvas role="img" aria-label="{{ title }}"></canvas></div>
+    <div class="line-canvas" style="height: calc({% widthratio rows|length 1 40 %}px + 56px)"><canvas role="img" aria-label="{{ title }}"></canvas></div>
     {{ rows|json_script }}
     {% else %}
     <p class="chart-empty">{{ empty|default:"No data yet." }}</p>

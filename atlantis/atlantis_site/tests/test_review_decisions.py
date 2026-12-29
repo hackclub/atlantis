@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from django.test import override_settings
 from django.urls import reverse
 
-from ..models import AuditLog, T1, T2, T3
+from ..models import AuditLog, Profile, T1, T2, T3
 from .base import BaseTestCase, grant_perms, make_project, make_ship, make_user
 
 EASTERN = ZoneInfo("America/New_York")
@@ -70,6 +70,19 @@ class ReviewDecisionsTests(BaseTestCase):
 		])
 		everyone = self.page().context["tables"][0]["everyone"]
 		self.assertEqual((everyone["total"], [c["n"] for c in everyone["cells"]]), (5, [2, 1, 2]))
+
+	def test_each_reviewer_shows_whether_they_get_return_dms(self):
+		self.t1("approved")
+		self.t1("denied", reviewer=self.bob)
+		carol = make_user("carol", slack_id="")
+		self.t1("approved", reviewer=carol)
+		Profile.objects.filter(user=self.bob).update(return_dms=False)
+		(table,) = [t for t in self.page().context["tables"] if t["tier"] == "T1"]
+		# Without a Slack account nobody can be DM'd, whatever the setting says.
+		self.assertEqual(
+			{row["name"]: row["dms_on"] for row in table["rows"]},
+			{"alice": True, "bob": False, "carol": False},
+		)
 
 	def test_t2_and_t3_have_their_own_tables(self):
 		for decision in (T2.Decision.APPROVE, T2.Decision.CHANGES, T2.Decision.RETURN_T1):

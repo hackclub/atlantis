@@ -1363,21 +1363,30 @@ class ReviewTrendTests(BaseTestCase):
 		# Nothing decided yet: listed, but with no rate.
 		self._t1(self._ship(day(7, 9)), day(7, 10), t1_c, approved=True)
 
+		# tc has turned the return DM off.
+		Profile.objects.filter(user=t1_c).update(return_dms=False)
+
 		charts = build_metrics(day(8, 12))["reviews"]["next_tier_approval"]
 
 		summary = {
-			desk: [(row["label"], row["rate"], row["sub"]) for row in rows]
+			desk: [(row["label"], row["rate"], row["sub"], row["own_rate"], row["own_sub"]) for row in rows]
 			for desk, rows in charts.items()
 		}
+		# The own rate counts every review at the desk, superseded approvals
+		# and rejections included; returns and changes aren't approvals.
 		self.assertEqual(summary, {
 			"t1": [
-				("ta", 50.0, "2 of 4 · 1 waiting"),
-				("tb", 100.0, "1 of 1"),
-				("tc", None, "0 of 0 · 1 waiting"),
+				("ta", 50.0, "2 of 4 · 1 waiting", 100.0, "5 of 5 reviews"),
+				("tb", 100.0, "1 of 1", 66.7, "2 of 3 reviews"),
+				("tc", None, "0 of 0 · 1 waiting", 100.0, "1 of 1 reviews"),
 			],
 			"t2": [
-				("sb", 100.0, "1 of 1"),
-				("sa", 0.0, "0 of 1 · 2 waiting"),
+				("sb", 100.0, "1 of 1", 100.0, "1 of 1 reviews"),
+				("sa", 0.0, "0 of 1 · 2 waiting", 60.0, "3 of 5 reviews"),
+			],
+			"t1_dms": [
+				("DMs on", 60.0, "2 reviewers · 3 of 5 · 1 waiting", 87.5, "7 of 8 reviews"),
+				("DMs off", None, "1 reviewer · 0 of 0 · 1 waiting", 100.0, "1 of 1 reviews"),
 			],
 		})
 
@@ -1392,8 +1401,11 @@ class ReviewTrendTests(BaseTestCase):
 		self.assertEqual(
 			{desk: [(row["label"], row["sub"]) for row in desk_rows] for desk, desk_rows in rows.items()},
 			{
-				"t1": [("ta", "2 of 2 · 1 waiting"), ("tc", "0 of 0 · 1 waiting")],
+				# tb's only reviews in range are an approval nothing judged and
+				# a rejection: no next-stage rate, but an own rate.
+				"t1": [("ta", "2 of 2 · 1 waiting"), ("tb", "0 of 0"), ("tc", "0 of 0 · 1 waiting")],
 				"t2": [("sa", "0 of 0 · 2 waiting")],
+				"t1_dms": [("DMs on", "2 reviewers · 2 of 2 · 1 waiting"), ("DMs off", "1 reviewer · 0 of 0 · 1 waiting")],
 			},
 		)
 		self.assertContains(response, 'name="approvals_since" id="approvals-since" value="2026-11-03"')

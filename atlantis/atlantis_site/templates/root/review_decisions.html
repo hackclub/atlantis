@@ -8,7 +8,7 @@
 <div class="content rq">
     <header class="rq-header">
         <h1 class="rq-title">Review decisions</h1>
-        <p class="rq-blurb">How often each reviewer approves or rejects, and the reasons they gave.</p>
+        <p class="rq-blurb">How often each reviewer approves or rejects, and the reasons they gave. Return DMs says who gets a Slack DM when a later tier returns a ship they approved.</p>
     </header>
 
     <form class="rq-filters rq-dates" method="get">
@@ -36,6 +36,7 @@
                                 <th>Reviewer</th>
                                 <th>Reviews</th>
                                 {% for heading in table.headings %}<th>{{ heading }}</th>{% endfor %}
+                                <th title="Whether they get a Slack DM when a later tier returns a ship they approved">Return DMs</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -44,9 +45,10 @@
                                     <td>{{ row.name }}</td>
                                     <td class="rq-num">{{ row.total }}</td>
                                     {% for cell in row.cells %}<td class="rq-num">{{ cell.rate }} <span class="rq-quiet">({{ cell.n }})</span></td>{% endfor %}
+                                    <td>{% if row.dms_on %}On{% else %}<span class="rq-quiet">Off</span>{% endif %}</td>
                                 </tr>
                             {% empty %}
-                                <tr><td colspan="{{ table.headings|length|add:2 }}" class="rq-empty">No {{ table.tier }} reviews in these dates.</td></tr>
+                                <tr><td colspan="{{ table.headings|length|add:3 }}" class="rq-empty">No {{ table.tier }} reviews in these dates.</td></tr>
                             {% endfor %}
                         </tbody>
                         {% if table.everyone %}
@@ -55,6 +57,7 @@
                                     <td><strong>{{ table.everyone.name }}</strong></td>
                                     <td class="rq-num">{{ table.everyone.total }}</td>
                                     {% for cell in table.everyone.cells %}<td class="rq-num">{{ cell.rate }} <span class="rq-quiet">({{ cell.n }})</span></td>{% endfor %}
+                                    <td></td>
                                 </tr>
                             </tfoot>
                         {% endif %}

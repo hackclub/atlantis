@@ -17,7 +17,7 @@ review rows, so a rolled-back review drops out by itself.
 
 from django.db.models import CharField, Count, OuterRef, Subquery, Value
 
-from .models import T1, T2, T3
+from .models import Profile, T1, T2, T3
 
 RETURNS = {
     "T2": T2.objects.filter(decision=T2.Decision.RETURN_T1),
@@ -32,6 +32,17 @@ APPROVALS = {
 
 # The tier whose approval a return overturns, by the tier that returned it.
 APPROVED_AT = {"T2": "T1", "T3": "T2"}
+
+
+def return_dms_on(user_ids):
+    """Which of `user_ids` would be DM'd about a returned approval: the DM is
+    on and Slack knows who they are. Read as it stands now; the setting keeps
+    no history."""
+    return set(
+        Profile.objects.filter(user__in=user_ids, return_dms=True)
+        .exclude(slack_id="")
+        .values_list("user_id", flat=True)
+    )
 
 
 def overturned_approval(review, tier):
