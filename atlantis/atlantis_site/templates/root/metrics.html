@@ -508,7 +508,14 @@
             <label for="approvals-since">Approval rates from</label>
             <input type="date" name="approvals_since" id="approvals-since" value="{{ approvals_since }}">
             <button type="submit">Go</button>
-            {% if approvals_since %}<a href="{% url 'metrics' %}#approval-rate">All time</a>{% endif %}
+            {% if approvals_since %}<a href="{% url 'metrics' %}?review_weight={{ review_weight }}#approval-rate">All time</a>{% endif %}
+            <span class="picker-group">
+                <label for="review-weight">Weight fits by review count</label>
+                <input type="range" name="review_weight" id="review-weight" min="0" max="1" step="0.05" value="{{ review_weight }}"
+                       aria-describedby="review-weight-value">
+                <output id="review-weight-value" for="review-weight">{{ review_weight|floatformat:2 }}</output>
+            </span>
+            <span class="picker-hint">0: every reviewer counts once · 1: once per review</span>
         </form>
         {% endif %}
         <div class="chart-grid fill">
@@ -840,6 +847,15 @@
             });
         });
         Promise.all(['10px ', '11px '].map((size) => document.fonts.load(size + family))).then(drawRates, drawRates);
+
+        // The fit-weight slider shows its value as it moves and refits the
+        // scatters when let go.
+        const weight = document.getElementById('review-weight');
+        if (weight) {
+            const shown = document.getElementById('review-weight-value');
+            weight.addEventListener('input', () => { shown.value = Number(weight.value).toFixed(2); });
+            weight.addEventListener('change', () => weight.form.requestSubmit());
+        }
 
         // The approval-rate scatters: a dot per reviewer, in the colour it has
         // on both plots and named in the legend, sized by how many of

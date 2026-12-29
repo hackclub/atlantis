@@ -26,11 +26,18 @@
 
 .metrics-picker {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     font-size: 13px;
     color: var(--mviz-ink-2);
 }
+
+/* A label, its control and its readout wrap as one. */
+.metrics-picker .picker-group { display: inline-flex; align-items: center; gap: 8px; margin-left: 16px; }
+.metrics-picker .picker-group input[type="range"] { width: 120px; }
+.metrics-picker output { font-variant-numeric: tabular-nums; min-width: 4ch; }
+.metrics-picker .picker-hint { color: var(--mviz-muted); font-size: 12px; }
 
 .metrics-snapshot-note {
     border: 1px solid var(--mviz-border);

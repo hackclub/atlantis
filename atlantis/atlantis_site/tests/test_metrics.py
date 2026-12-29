@@ -1348,12 +1348,22 @@ class ReviewTrendTests(BaseTestCase):
 		# slope 1680/2720, r 1680/sqrt(2720 * 1320); residuals -1.18, -3.53,
 		# 14.12, -8.24 over sqrt(282.35 / 5 * 4 / 2).
 		rows[0]["reviews"] = 10
-		scatter = _rate_scatter(rows)
+		scatter = _rate_scatter(rows, review_weight=1)
 		self.assertEqual(scatter["fit"], {"slope": 0.6176, "intercept": 28.8235, "r": 0.89})
 		self.assertEqual(
 			[(p["label"], p["sigma"]) for p in scatter["points"]],
 			[("a", -0.11), ("b", -0.33), ("c", 1.33), ("d", -0.77)],
 		)
+		# Halfway, a weighs 1 + 9/2 against 1 + 4/2 for the rest: worked from
+		# the weighted normal equations, slope 117/190.
+		scatter = _rate_scatter(rows, review_weight=0.5)
+		self.assertEqual(scatter["fit"], {"slope": 0.6158, "intercept": 28.9474, "r": 0.88})
+		self.assertEqual(
+			[(p["label"], p["sigma"]) for p in scatter["points"]],
+			[("a", -0.12), ("b", -0.33), ("c", 1.31), ("d", -0.76)],
+		)
+		# At 0 the review counts drop out: the equal-weights fit above.
+		self.assertEqual(_rate_scatter(rows, review_weight=0)["fit"], {"slope": 0.6, "intercept": 30.0, "r": 0.85})
 		# Two points always sit on a line, so there is nothing to fit.
 		scatter = _rate_scatter(rows[:2])
 		self.assertIsNone(scatter["fit"])
@@ -1465,3 +1475,9 @@ class ReviewTrendTests(BaseTestCase):
 			},
 		)
 		self.assertContains(response, 'name="approvals_since" id="approvals-since" value="2026-11-03"')
+		# The fit-weight slider: kept between 0 and 1, and the default when it
+		# isn't a number.
+		for given, used in (("0.25", 0.25), ("7", 1.0), ("-1", 0.0), ("lots", 0.5)):
+			response = self.client.get(reverse("metrics"), {"review_weight": given})
+			self.assertEqual(response.context["review_weight"], used)
+		self.assertContains(response, 'id="review-weight" min="0" max="1" step="0.05" value="0.5"')
