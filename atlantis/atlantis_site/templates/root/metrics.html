@@ -523,8 +523,8 @@
             {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t2" title="T2 approval rates: approved at T3, and of their own reviews" rows=reviews.next_tier_approval.t2 empty="No T2 reviews in this range" %}
             {% include "root/_metric_scatter_chart.html" with anchor="approval-scatter-t1" title="T1: approved at T2 against share of reviews that approve" scatter=reviews.next_tier_approval.t1_scatter empty="No decided T1 approvals in this range" %}
             {% include "root/_metric_scatter_chart.html" with anchor="approval-scatter-t2" title="T2: approved at T3 against share of reviews that approve" scatter=reviews.next_tier_approval.t2_scatter empty="No decided T2 approvals in this range" %}
-            {% include "root/_metric_sigma_board.html" with title="T1 reviewers by σ from the line" scatter=reviews.next_tier_approval.t1_scatter empty="Needs at least three T1 reviewers with decided approvals" %}
-            {% include "root/_metric_sigma_board.html" with title="T2 reviewers by σ from the line" scatter=reviews.next_tier_approval.t2_scatter empty="Needs at least three T2 reviewers with decided approvals" %}
+            {% include "root/_metric_sigma_board.html" with title="T1 reviewers by σ from the line" scatter=reviews.next_tier_approval.t1_scatter empty="Needs at least three T1 reviewers with decided approvals, and one with five passed at T2" %}
+            {% include "root/_metric_sigma_board.html" with title="T2 reviewers by σ from the line" scatter=reviews.next_tier_approval.t2_scatter empty="Needs at least three T2 reviewers with decided approvals, and one with five passed at T3" %}
             {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t1-dms" title="T1 approval rates by whether the reviewer gets return DMs" rows=reviews.next_tier_approval.t1_dms empty="No T1 reviews in this range" %}
         </div>
     </section>
@@ -907,6 +907,9 @@
                 },
                 options: {
                     maintainAspectRatio: false,
+                    // Each reviewer is a dataset of their own, so the default
+                    // hover, the nearest one dot, hides any dot under it.
+                    interaction: { mode: 'point', intersect: true },
                     layout: { padding: { top: 12, right: 14 } },
                     scales: {
                         x: { min: 0, max: 100, grid: { color: grid }, ticks: { font: { size: 10 }, callback: (v) => v + '%' },
@@ -928,13 +931,16 @@
                         tooltip: {
                             filter: (item) => item.datasetIndex !== fitIndex,
                             callbacks: {
-                                title: (items) => items[0].raw.label,
+                                // Every reviewer under the pointer, since dots
+                                // can sit on top of each other: one block each.
+                                title: (items) => (items.length > 1 ? '' : items[0].raw.label),
                                 label: (item) => {
                                     const p = item.raw;
-                                    return [
+                                    const lines = [
                                         'Own reviews approved: ' + p.x + '%' + (p.reviews === undefined ? '' : ' of ' + p.reviews),
                                         'Approved at the next stage: ' + p.y + '% of ' + p.decided + sigma(p),
                                     ];
+                                    return item.chart.tooltip.dataPoints.length > 1 ? [p.label, ...lines.map((l) => '   ' + l)] : lines;
                                 },
                             },
                         },

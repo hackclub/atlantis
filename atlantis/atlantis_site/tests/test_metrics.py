@@ -1326,8 +1326,9 @@ class ReviewTrendTests(BaseTestCase):
 		self.assertNotEqual(charts["t1"]["datasets"][1]["color"], charts["t2"]["datasets"][0]["color"])
 
 	def test_the_scatter_fits_a_line_and_places_each_reviewer_from_it(self):
-		row = lambda label, own, rate, decided=4, reviews=5: {
+		row = lambda label, own, rate, decided=4, reviews=5, approved=20: {
 			"label": label, "own_rate": own, "rate": rate, "decided": decided, "reviews": reviews,
+			"approved": approved,
 		}
 		rows = [row("a", 20, 40), row("b", 40, 50), row("c", 60, 80), row("d", 80, 70), row("e", 90, None, 0)]
 		scatter = _rate_scatter(rows)
@@ -1343,6 +1344,19 @@ class ReviewTrendTests(BaseTestCase):
 		self.assertEqual(
 			[(p["label"], p["bar"]) for p in scatter["ranked"]],
 			[("c", 50.0), ("a", 7.2), ("b", 14.4), ("d", 28.8)],
+		)
+		# Under 5 approvals passed at the next stage, a is left off the board
+		# but still in the fit and its sigmas; under 15 gets the badge. The
+		# bars now scale against the furthest reviewer listed.
+		few = [dict(r) for r in rows]
+		for r, approved in zip(few, (4, 5, 15, 14)):
+			r["approved"] = approved
+		scatter = _rate_scatter(few)
+		self.assertEqual(scatter["fit"], {"slope": 0.6, "intercept": 30.0, "r": 0.85})
+		self.assertEqual([p["label"] for p in scatter["points"]], ["a", "b", "c", "d"])
+		self.assertEqual(
+			[(p["label"], p["bar"], p["few"]) for p in scatter["ranked"]],
+			[("c", 50.0, False), ("b", 14.4, True), ("d", 28.8, True)],
 		)
 		# a weighs twice what the others do, worked by hand: means (44, 56),
 		# slope 1680/2720, r 1680/sqrt(2720 * 1320); residuals -1.18, -3.53,
