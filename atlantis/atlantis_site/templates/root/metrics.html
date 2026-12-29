@@ -933,7 +933,7 @@
                             callbacks: {
                                 // Every reviewer under the pointer, since dots
                                 // can sit on top of each other: one block each.
-                                title: (items) => (items.length > 1 ? items.length + ' reviewers here' : items[0].raw.label),
+                                title: (items) => (items.length > 1 ? '' : items[0].raw.label),
                                 label: (item) => {
                                     const p = item.raw;
                                     const lines = [
