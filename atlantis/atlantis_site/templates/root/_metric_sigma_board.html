@@ -5,7 +5,7 @@
     <div class="chart-bars">
         {% for row in scatter.ranked %}
         <div class="chart-row sigma-row" title="{{ row.label }}: {{ row.sigma|floatformat:2 }}σ · {{ row.x }}% of their reviews approve · {{ row.y }}% approved at the next stage of {{ row.decided }}">
-            <span class="chart-name"><span class="sigma-rank">{{ forloop.counter }}.</span> {% if row.color %}<span class="sigma-swatch shape-{{ row.shape }}" style="background: {{ row.color }}"></span>{% endif %}{{ row.label }}</span>
+            <span class="chart-name"><span class="sigma-rank">{{ forloop.counter }}.</span> {% if row.color %}<span class="sigma-swatch" style="background: {{ row.color }}"></span>{% endif %}{{ row.label }}</span>
             <span class="sigma-track">
                 <span class="sigma-fill {% if row.sigma < 0 %}below{% endif %}" style="{% if row.sigma < 0 %}right: 50%{% else %}left: 50%{% endif %}; width: {{ row.bar }}%"></span>
             </span>

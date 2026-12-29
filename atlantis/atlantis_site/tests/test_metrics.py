@@ -1329,7 +1329,7 @@ class ReviewTrendTests(BaseTestCase):
 		row = lambda label, own, rate, decided=4: {"label": label, "own_rate": own, "rate": rate, "decided": decided}
 		rows = [row("a", 20, 40), row("b", 40, 50), row("c", 60, 80), row("d", 80, 70), row("e", 90, None, 0)]
 		scatter = _rate_scatter(rows)
-		self.assertEqual({(p["color"], p["shape"]) for p in scatter["points"]}, {(None, 0)})
+		self.assertEqual({p["color"] for p in scatter["points"]}, {None})
 		# Worked by hand: slope 1200/2000, through the means (50, 60); residuals
 		# -2, -4, 14, -8 over a spread of sqrt(280 / 2).
 		self.assertEqual(scatter["fit"], {"slope": 0.6, "intercept": 30.0, "r": 0.85})
@@ -1429,10 +1429,10 @@ class ReviewTrendTests(BaseTestCase):
 			[("ta", 100.0, 50.0), ("tb", 66.7, 100.0)],
 		)
 		self.assertIsNone(charts["t1_scatter"]["fit"])
-		# Every plotted reviewer has a marker of their own across both plots.
-		markers = [(p["color"], p["shape"]) for key in ("t1_scatter", "t2_scatter") for p in charts[key]["points"]]
-		self.assertEqual(len(markers), 4)
-		self.assertEqual(len(set(markers)), 4)
+		# Every plotted reviewer has a colour of their own across both plots.
+		colours = [p["color"] for key in ("t1_scatter", "t2_scatter") for p in charts[key]["points"]]
+		self.assertEqual(len(colours), 4)
+		self.assertEqual(len(set(colours)), 4)
 
 		viewer = grant_perms(make_user("watcher", slack_id="U0WATCH"), "metrics")
 		self.client.force_login(viewer)

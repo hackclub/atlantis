@@ -272,11 +272,6 @@
     vertical-align: 1px;
 }
 
-/* The shapes the scatter gives reviewers once the colours repeat. */
-.sigma-swatch.shape-1 { border-radius: 0; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
-.sigma-swatch.shape-2 { border-radius: 0; }
-.sigma-swatch.shape-3 { border-radius: 0; clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
-
 .chart-note {
     color: var(--mviz-muted);
     font-size: 12px;

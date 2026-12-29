@@ -768,8 +768,8 @@ def _rate_scatter(rows):
     with the least-squares line through them and Pearson's r. Only reviewers
     with a decided approval have a y. The line and r need three points and
     some spread on both axes; without them they are None. Each reviewer
-    counts once however many reviews they wrote. A row's "color" and "shape",
-    when it has them, are its reviewer's marker.
+    counts once however many reviews they wrote. A row's "color", when it has
+    one, is its reviewer's.
 
     Each point's "sigma" is how far it sits above (positive) or below the
     line, in standard deviations of the residuals (n - 2 degrees of freedom,
@@ -783,7 +783,7 @@ def _rate_scatter(rows):
     points = [
         {
             "label": row["label"], "x": row["own_rate"], "y": row["rate"], "decided": row["decided"],
-            "color": row.get("color"), "shape": row.get("shape", 0), "sigma": None,
+            "color": row.get("color"), "sigma": None,
         }
         for row in rows
         if row["rate"] is not None
@@ -876,11 +876,10 @@ def _next_tier_approval(now, names, colour_order=(), since=None):
             if outcome:
                 tallies[tier][reviewer_id][outcome] += 1
 
-    # One marker per reviewer, the same on both scatters: the colour the
-    # reviews-per-day charts give them, and a different shape as well where
-    # those colours repeat. Anyone those charts leave out, such as someone who
-    # can no longer review, takes the markers after theirs, most decided
-    # approvals first.
+    # One colour per reviewer, the same on both scatters: the one the
+    # reviews-per-day charts give them. Anyone those charts leave out, such as
+    # someone who can no longer review, takes the colours after theirs, most
+    # decided approvals first.
     decided = Counter()
     for by_reviewer in tallies.values():
         for uid, counts in by_reviewer.items():
@@ -889,14 +888,14 @@ def _next_tier_approval(now, names, colour_order=(), since=None):
         (uid for uid, n in decided.items() if n and uid not in colour_order),
         key=lambda uid: (-decided[uid], names[uid].lower()),
     )
-    markers = {
-        uid: {"color": SERIES_COLORS[i % len(SERIES_COLORS)], "shape": i // len(SERIES_COLORS)}
+    colours = {
+        uid: {"color": SERIES_COLORS[i % len(SERIES_COLORS)]}
         for i, uid in enumerate(plotted)
     }
 
     charts = {}
     for key, tier in (("t1", 1), ("t2", 2)):
-        rows = [{**_rate_row(names[uid], counts), **markers.get(uid, {})} for uid, counts in tallies[tier].items()]
+        rows = [{**_rate_row(names[uid], counts), **colours.get(uid, {})} for uid, counts in tallies[tier].items()]
         rows.sort(key=lambda row: (-row["decided"], -(row["rate"] or 0), row["label"].lower()))
         charts[key] = rows
         charts[f"{key}_scatter"] = _rate_scatter(rows)
