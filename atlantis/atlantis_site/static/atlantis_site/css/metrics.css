@@ -265,6 +265,22 @@
 /* One width for every value, so the line sits in the same place on each row. */
 .sigma-row { grid-template-columns: minmax(0, 40%) minmax(40px, 1fr) 7ch; }
 
+/* The name gives way first, so a badge stays in view. */
+.sigma-name { display: flex; align-items: center; gap: 6px; }
+.sigma-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sigma-name .sigma-swatch, .sigma-name .sigma-badge, .sigma-name .sigma-rank { flex: none; margin-right: 0; }
+
+.sigma-badge {
+    display: inline-block;
+    padding: 0 5px;
+    border-radius: 4px;
+    border: 1px solid var(--mviz-warn);
+    color: var(--mviz-warn);
+    font-size: 10px;
+    line-height: 14px;
+    vertical-align: 1px;
+}
+
 .sigma-rank {
     color: var(--mviz-muted);
     font-variant-numeric: tabular-nums;

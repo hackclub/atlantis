@@ -767,6 +767,12 @@ def _rate_row(label, counts):
 # halfway between every reviewer counting once and counting once per review.
 REVIEW_WEIGHT_DEFAULT = 0.5
 
+# The σ leaderboards leave off reviewers with fewer approvals the next stage
+# also approved than SIGMA_BOARD_MIN, and badge those under SIGMA_BOARD_FEW: on
+# so few, where someone sits says little about them.
+SIGMA_BOARD_MIN = 5
+SIGMA_BOARD_FEW = 15
+
 
 def _rate_scatter(rows, review_weight=REVIEW_WEIGHT_DEFAULT):
     """The approval-rate rows as points, x the share of a reviewer's own
@@ -790,18 +796,24 @@ def _rate_scatter(rows, review_weight=REVIEW_WEIGHT_DEFAULT):
 
     "ranked" is the points with a sigma, furthest above the line first: the
     reviewers whose approvals pass more often than their approval rate
-    predicts. Each carries its sigma as a half-width bar ("bar", a percentage
-    of the furthest point's distance) for a chart centred on the line."""
+    predicts. Only reviewers with at least SIGMA_BOARD_MIN approvals the next
+    stage also approved are on it, and "few" marks those under
+    SIGMA_BOARD_FEW; the points, the line, r and every sigma still count
+    everyone. Each carries its sigma as a half-width bar ("bar", a percentage
+    of the furthest listed point's distance) for a chart centred on the line."""
     points = [
         {
             "label": row["label"], "x": row["own_rate"], "y": row["rate"], "decided": row["decided"],
-            "reviews": row["reviews"], "color": row.get("color"), "sigma": None,
+            "approved": row["approved"], "reviews": row["reviews"], "color": row.get("color"), "sigma": None,
             "weight": 1 + review_weight * (row["reviews"] - 1),
         }
         for row in rows
         if row["rate"] is not None
     ]
-    scatter = {"points": points, "fit": None, "ranked": []}
+    scatter = {
+        "points": points, "fit": None, "ranked": [],
+        "board_min": SIGMA_BOARD_MIN, "board_few": SIGMA_BOARD_FEW,
+    }
     n = len(points)
     if n < 3:
         return scatter
@@ -825,11 +837,14 @@ def _rate_scatter(rows, review_weight=REVIEW_WEIGHT_DEFAULT):
     for point, residual in zip(points, residuals):
         point["sigma"] = round(residual / spread, 2) if spread > 1e-9 else None
     ranked = sorted(
-        (p for p in points if p["sigma"] is not None), key=lambda p: (-p["sigma"], p["label"].lower()),
+        (p for p in points if p["sigma"] is not None and p["approved"] >= SIGMA_BOARD_MIN), key=lambda p: (-p["sigma"], p["label"].lower()),
     )
     furthest = max((abs(p["sigma"]) for p in ranked), default=0)
     scatter["ranked"] = [
-        {**p, "bar": round(abs(p["sigma"]) / furthest * 50, 1) if furthest else 0}
+        {
+            **p, "few": p["approved"] < SIGMA_BOARD_FEW,
+            "bar": round(abs(p["sigma"]) / furthest * 50, 1) if furthest else 0,
+        }
         for p in ranked
     ]
     return scatter
