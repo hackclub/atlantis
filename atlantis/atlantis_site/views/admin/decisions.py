@@ -18,6 +18,7 @@ from django.utils import timezone
 
 from ... import weeks
 from ...models import T1, T2, T3
+from ...returned import return_dms_on
 from ..helpers import check_perms, display_name, record_audit, staff_member_required
 from .misc import _parse_day
 from .queue import QUEUES
@@ -119,20 +120,24 @@ def _names(user_ids):
     }
 
 
-def _table_row(name, outcomes, by_outcome):
+def _table_row(name, outcomes, by_outcome, dms_on=None):
     total = sum(by_outcome.values())
     cells = []
     for outcome in outcomes:
         n = by_outcome.get(outcome, 0)
         cells.append({"n": n, "rate": f"{100 * n / total:.1f}%"})
-    return {"name": name, "total": total, "cells": cells}
+    return {"name": name, "total": total, "cells": cells, "dms_on": dms_on}
 
 
-def _tables(counts, names):
-    """One table per tier, whoever reviewed most first, and everyone's total."""
+def _tables(counts, names, dms_on):
+    """One table per tier, whoever reviewed most first, and everyone's total.
+    `dms_on` is who gets the Slack DM about a returned approval."""
     tables = []
     for tier, outcomes in TIER_OUTCOMES.items():
-        rows = [_table_row(names[user_id], outcomes, n) for user_id, n in counts[tier].items()]
+        rows = [
+            _table_row(names[user_id], outcomes, n, dms_on=user_id in dms_on)
+            for user_id, n in counts[tier].items()
+        ]
         rows.sort(key=lambda row: (-row["total"], row["name"].lower()))
         everyone = {
             outcome: sum(n.get(outcome, 0) for n in counts[tier].values()) for outcome in outcomes
@@ -183,10 +188,11 @@ def review_decisions(request):
     if not error:
         today = timezone.localdate(timezone=weeks.zone())
         counts = _counts(window)
-        names = _names({user_id for by_reviewer in counts.values() for user_id in by_reviewer})
+        reviewer_ids = {user_id for by_reviewer in counts.values() for user_id in by_reviewer}
+        names = _names(reviewer_ids)
         page = Paginator(_reasons(window, outcome), REASONS_PER_PAGE).get_page(request.GET.get("page"))
         context.update({
-            "tables": _tables(counts, names),
+            "tables": _tables(counts, names, return_dms_on(reviewer_ids)),
             "page": page,
             "reasons": [
                 {

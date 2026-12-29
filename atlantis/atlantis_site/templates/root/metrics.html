@@ -512,8 +512,9 @@
         </form>
         {% endif %}
         <div class="chart-grid fill">
-            {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t1" title="T1 approvals then approved at T2" rows=reviews.next_tier_approval.t1 empty="No T1 approvals in this range" %}
-            {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t2" title="T2 approvals then approved at T3" rows=reviews.next_tier_approval.t2 empty="No T2 approvals in this range" %}
+            {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t1" title="T1 approval rates: approved at T2, and of their own reviews" rows=reviews.next_tier_approval.t1 empty="No T1 reviews in this range" %}
+            {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t2" title="T2 approval rates: approved at T3, and of their own reviews" rows=reviews.next_tier_approval.t2 empty="No T2 reviews in this range" %}
+            {% include "root/_metric_rate_chart.html" with anchor="approval-rate-t1-dms" title="T1 approval rates by whether the reviewer gets return DMs" rows=reviews.next_tier_approval.t1_dms empty="No T1 reviews in this range" %}
         </div>
     </section>
 
@@ -707,11 +708,14 @@
             });
         });
 
-        // The approval-rate charts: one horizontal bar per reviewer, its
-        // rate and counts at the bar's end so a small sample shows at a glance.
+        // The approval-rate charts: for each reviewer, one horizontal bar for
+        // how their approvals fared at the next desk and one for how often
+        // they approve at all, each with its rate and counts at the bar's end
+        // so a small sample shows at a glance.
         // Drawn once the web font is in: Chart.js sizes the name column by
         // measuring the names, and the fallback font's widths are wrong for it.
         const good = css.getPropertyValue('--mviz-good').trim();
+        const blue = css.getPropertyValue('--mviz-blue').trim();
         const family = Chart.defaults.font.family;
         const drawRates = () => document.querySelectorAll('.rate-chart').forEach((box) => {
             const source = box.querySelector('script[type="application/json"]');
@@ -720,8 +724,24 @@
             const rows = JSON.parse(source.textContent);
             // Snapshots from before these were Chart.js bars have `bar` instead.
             rows.forEach((r) => { if (r.rate === undefined) r.rate = r.decided ? r.bar : null; });
+            // Snapshots from before the second bar have no own rate.
+            const paired = rows.some((r) => r.own_rate !== undefined);
+            const series = [
+                { label: 'Approved at the next stage', color: good, value: (r) => r.rate,
+                  text: (r) => (r.rate === null ? '' : r.rate + '% · ') + r.sub },
+                { label: 'Share of their reviews that approve', color: blue, value: (r) => r.own_rate,
+                  text: (r) => r.own_rate + '% · ' + r.own_sub },
+            ].slice(0, paired ? 2 : 1);
             const ink = css.getPropertyValue('--mviz-ink-2').trim();
-            const text = (r) => (r.rate === null ? '' : r.rate + '% · ') + r.sub;
+            // The height of each reviewer's row, with the labels beside the
+            // bars or under them, and the room for the axis and legend.
+            const rowHeight = (under) => (paired ? (under ? 72 : 40) : (under ? 38 : 26));
+            const extra = paired ? 56 : 30;
+            // Where each bar sits in its row: side by side with a little gap,
+            // or far enough apart for a line of text under each.
+            const spacing = (under) => (paired
+                ? { categoryPercentage: under ? 0.9 : 0.8, barPercentage: under ? 0.34 : 0.7 }
+                : { barThickness: 12 });
             let under = false;
             const shorten = (ctx, name, width) => {
                 ctx.save();
@@ -735,16 +755,17 @@
                 ctx.restore();
                 return short;
             };
-            new Chart(canvas, {
+            const chart = new Chart(canvas, {
                 type: 'bar',
                 data: {
                     labels: rows.map((r) => r.label),
-                    datasets: [{
-                        data: rows.map((r) => r.rate),
-                        backgroundColor: good,
+                    datasets: series.map((s) => ({
+                        label: s.label,
+                        data: rows.map(s.value),
+                        backgroundColor: s.color,
                         borderRadius: 3,
-                        barThickness: 12,
-                    }],
+                        ...spacing(false),
+                    })),
                 },
                 options: {
                     indexAxis: 'y',
@@ -756,31 +777,41 @@
                         } } },
                     },
                     plugins: {
-                        legend: { display: false },
+                        legend: {
+                            display: paired,
+                            position: 'bottom',
+                            labels: { boxWidth: 10, boxHeight: 10, font: { size: 11 } },
+                        },
                         tooltip: {
                             callbacks: {
                                 title: (items) => rows[items[0].dataIndex].label,
-                                label: (item) => text(rows[item.dataIndex]),
+                                label: (item) => series[item.datasetIndex].label + ': '
+                                    + series[item.datasetIndex].text(rows[item.dataIndex]),
                             },
                         },
                     },
                 },
                 // The rate and counts in small text after each bar, or inside
                 // its end when only that has room. If some bar has room in
-                // neither, the whole chart puts them on a line under the bars.
+                // neither, the whole chart puts them on a line under each bar.
                 plugins: [{
                     afterLayout(chart) {
                         const { ctx, chartArea, scales } = chart;
                         ctx.save();
                         ctx.font = '10px ' + family;
-                        under = rows.some((r) => {
-                            const end = scales.x.getPixelForValue(r.rate || 0);
-                            const width = ctx.measureText(text(r)).width;
+                        const was = under;
+                        under = rows.some((r) => series.some((s) => {
+                            const end = scales.x.getPixelForValue(s.value(r) || 0);
+                            const width = ctx.measureText(s.text(r)).width;
                             return end + 6 + width > chart.width && end - 6 - width < chartArea.left + 4;
-                        });
+                        }));
                         ctx.restore();
                         // Chart.js follows its container's size.
-                        canvas.parentNode.style.height = rows.length * (under ? 38 : 26) + 30 + 'px';
+                        canvas.parentNode.style.height = rows.length * rowHeight(under) + extra + 'px';
+                        if (under !== was) requestAnimationFrame(() => {
+                            chart.data.datasets.forEach((d) => Object.assign(d, spacing(under)));
+                            chart.update();
+                        });
                     },
                     afterDatasetsDraw(chart) {
                         const { ctx, chartArea } = chart;
@@ -790,15 +821,15 @@
                         // baseline sits off the middle of the bar in this font.
                         const digits = ctx.measureText('0');
                         const drop = (digits.actualBoundingBoxAscent - digits.actualBoundingBoxDescent) / 2;
-                        chart.getDatasetMeta(0).data.forEach((bar, i) => {
-                            const label = text(rows[i]);
-                            const end = rows[i].rate === null ? chartArea.left : bar.x;
+                        series.forEach((s, d) => chart.getDatasetMeta(d).data.forEach((bar, i) => {
+                            const label = s.text(rows[i]);
+                            const end = s.value(rows[i]) === null ? chartArea.left : bar.x;
                             const inside = !under && end + 6 + ctx.measureText(label).width > chart.width;
-                            ctx.fillStyle = inside ? '#0b0b0b' : ink;
+                            ctx.fillStyle = inside ? (d ? '#ffffff' : '#0b0b0b') : ink;
                             ctx.textAlign = inside ? 'right' : 'left';
                             const x = under ? chartArea.left : inside ? end - 6 : end + 6;
-                            ctx.fillText(label, x, bar.y + drop + (under ? 14 : 0));
-                        });
+                            ctx.fillText(label, x, bar.y + drop + (under ? (paired ? 12 : 14) : 0));
+                        }));
                         ctx.restore();
                     },
                 }],

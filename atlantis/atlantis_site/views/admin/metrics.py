@@ -34,6 +34,7 @@ from ...models import (
     detect_editor,
 )
 from ... import challenge, weeks
+from ...returned import return_dms_on
 from .review import T1_DECIDE_PERMS, T2_DECIDE_PERMS
 from ..helpers import (
     add_bars,
@@ -737,11 +738,33 @@ def _desk_reviews(now, today, holders, names):
     return charts
 
 
+def _rate_row(label, counts):
+    """One bar pair of the approval-rate charts from a reviewer's (or a
+    group's) counts: how their approvals fared at the next desk, and how many
+    of their own reviews were approvals."""
+    approved, decided = counts["approved"], counts["approved"] + counts["not_approved"]
+    sub = f"{approved} of {decided}"
+    if counts["waiting"]:
+        sub += f" · {counts['waiting']} waiting"
+    return {
+        "label": label,
+        "sub": sub,
+        # None draws no bar: nothing decided is not 0% approved.
+        "rate": _pct(approved, decided) if decided else None,
+        "approved": approved,
+        "decided": decided,
+        "waiting": counts["waiting"],
+        "own_rate": _pct(counts["own_approved"], counts["reviews"]),
+        "own_sub": f"{counts['own_approved']} of {counts['reviews']} reviews",
+    }
+
+
 def _next_tier_approval(now, names, since=None):
     """How often each reviewer's approvals are approved by the desk above:
-    T1 approvals at T2, and T2 approvals at T3, one bar per reviewer.
-    `since` counts only approvals given from then on; the decisions that judge
-    them are read whenever they came.
+    T1 approvals at T2, and T2 approvals at T3, one bar per reviewer. Beside
+    it, how often they approve at all: the share of their own reviews that
+    were approvals. `since` counts only reviews written from then on; the
+    decisions that judge them are read whenever they came.
 
     An approval is judged by the next desk's first decision on the same ship
     after it: an approval there counts as approved, any other decision (a
@@ -751,10 +774,11 @@ def _next_tier_approval(now, names, since=None):
     entirely, since nothing judged it. A rolled-back review is deleted, so it
     neither counts nor judges.
 
-    Each row carries the counts as well as the percentage, so a reviewer with
-    three decided approvals can't pass for one with thirty; the rows are
-    sorted by how many have been decided, largest sample first. `names` is
-    what _reviewer_names returned.
+    Each row carries the counts as well as the percentages, so a reviewer
+    with three decided approvals can't pass for one with thirty; the rows are
+    sorted by how many have been decided, largest sample first. "t1_dms" adds
+    up the T1 rows into those who get the DM about a returned approval and
+    those who don't. `names` is what _reviewer_names returned.
     """
     reviews_by_ship = defaultdict(list)  # ship id -> [(when, tier, reviewer id, approved)]
     for when, ship_id, reviewer_id, approved in T1.objects.filter(reviewed_at__lte=now).values_list(
@@ -771,8 +795,12 @@ def _next_tier_approval(now, names, since=None):
     for reviews in reviews_by_ship.values():
         reviews.sort(key=lambda review: review[:2])
         for index, (_when, tier, reviewer_id, approved) in enumerate(reviews):
-            if tier == 3 or not approved or (since and _when < since):
+            if tier == 3 or (since and _when < since):
                 continue
+            tallies[tier][reviewer_id]["reviews"] += 1
+            if not approved:
+                continue
+            tallies[tier][reviewer_id]["own_approved"] += 1
             outcome = "waiting"
             for _later, later_tier, _reviewer, later_approved in reviews[index + 1:]:
                 if later_tier == tier + 1:
@@ -786,23 +814,22 @@ def _next_tier_approval(now, names, since=None):
 
     charts = {}
     for key, tier in (("t1", 1), ("t2", 2)):
-        rows = []
-        for uid, counts in tallies[tier].items():
-            approved, decided = counts["approved"], counts["approved"] + counts["not_approved"]
-            sub = f"{approved} of {decided}"
-            if counts["waiting"]:
-                sub += f" · {counts['waiting']} waiting"
-            rows.append({
-                "label": names[uid],
-                "sub": sub,
-                # None draws no bar: nothing decided is not 0% approved.
-                "rate": _pct(approved, decided) if decided else None,
-                "approved": approved,
-                "decided": decided,
-                "waiting": counts["waiting"],
-            })
+        rows = [_rate_row(names[uid], counts) for uid, counts in tallies[tier].items()]
         rows.sort(key=lambda row: (-row["decided"], -(row["rate"] or 0), row["label"].lower()))
         charts[key] = rows
+
+    dms_on = return_dms_on(tallies[1])
+    groups = {True: Counter(), False: Counter()}
+    reviewers = Counter()
+    for uid, counts in tallies[1].items():
+        groups[uid in dms_on].update(counts)
+        reviewers[uid in dms_on] += 1
+    charts["t1_dms"] = []
+    for on in (True, False):
+        if reviewers[on]:
+            row = _rate_row(f"DMs {'on' if on else 'off'}", groups[on])
+            row["sub"] = f"{reviewers[on]} reviewer{'' if reviewers[on] == 1 else 's'} · {row['sub']}"
+            charts["t1_dms"].append(row)
     return charts
 
 
