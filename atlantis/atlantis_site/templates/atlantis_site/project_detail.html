@@ -351,7 +351,7 @@
         {% if uploadable_files %}
         <div class="slip" id="slip-printables" data-hash-open hidden>
             <h2>Printables files</h2>
-            <p>To help us review your project faster, download the STEP and printable files from Printables and upload them here. The files should match the ones on the Printables page exactly, otherwise you won't be able to upload them here. We will be prioritising projects with uploaded files as it helps us review faster.</p>
+            <p>To help us review your project faster, download the STEP, STL and 3MF files from Printables and upload them here. The files should match the ones on the Printables page exactly, otherwise you won’t be able to upload them here - you should redownload the files from printables directly and upload them here or it might not be accepted. We will be prioritising projects with uploaded files as it helps us review faster.</p>
             <ul class="slip-blockers">
                 {% for file in uploadable_files %}
                     <li><span class="slip-blocker-text">{% if file.held %}&#10003;{% else %}&ndash;{% endif %} {% if file.folder %}{{ file.folder }}/{% endif %}{{ file.name }}{% if file.held %} <span class="dim">uploaded</span>{% endif %}</span></li>
