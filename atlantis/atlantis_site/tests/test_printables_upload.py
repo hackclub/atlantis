@@ -9,7 +9,7 @@ from django.urls import reverse
 
 from ..models import PrintablesUpload, Ship
 from ..views.helpers import multipart_etag
-from .base import BaseTestCase, grant_perms, make_project, make_ship, make_user, message_texts
+from .base import BaseTestCase, grant_perms, make_journal, make_project, make_ship, make_user, message_texts, ship_checklist
 
 PART = 8 * 1024 * 1024
 
@@ -84,13 +84,66 @@ class UploadPrintablesFilesTests(BaseTestCase):
 		self.assertEqual(PrintablesUpload.objects.count(), 1)
 		self.assertIn("We already have body.step.", message_texts(response))
 
-	def test_a_changed_file_on_printables_is_a_new_version(self):
+	def test_a_file_changed_on_printables_replaces_the_old_copy(self):
 		self._upload(SimpleUploadedFile("body.step", b"solid"))
+		old_key = PrintablesUpload.objects.get().storage_key
 		self.model["stls"][0] = listed("1", "body.step", ONE_PART_ETAG, PART)
-		self._upload(SimpleUploadedFile("body.step", b"a" * PART))
-		self.assertEqual(
-			sorted(PrintablesUpload.objects.values_list("etag", flat=True)), sorted([SMALL_ETAG, ONE_PART_ETAG])
+		response = self._upload(SimpleUploadedFile("body.step", b"a" * PART))
+		self.assertEqual(list(PrintablesUpload.objects.values_list("etag", flat=True)), [ONE_PART_ETAG])
+		self.assertFalse(default_storage.exists(old_key))
+		self.assertIn("body.step changed on Printables, so your old copy was removed.", message_texts(response))
+
+	def _ship(self):
+		cache.clear()  # shipping is rate limited too
+		return self.client.post(reverse("ship_project", args=[self.project.id]), ship_checklist())
+
+	def _ready_to_reship(self):
+		make_ship(self.project, status=Ship.ShipStatus.FINALIZED)
+		make_journal(self.project, time_spent=200)
+
+	def test_a_first_ship_needs_no_uploads(self):
+		make_journal(self.project, time_spent=200)
+		self._ship()
+		self.assertEqual(Ship.objects.count(), 1)
+
+	def test_a_reship_needs_every_current_file_uploaded(self):
+		self._ready_to_reship()
+		response = self._ship()
+		self.assertEqual(Ship.objects.count(), 1)
+		self.assertTrue(any("before you reship" in text for text in message_texts(response)))
+		blockers = self.client.get(reverse("project_detail", args=[self.project.id])).context["ship_blockers"]
+		self.assertIn("slip-printables", [blocker.get("slip") for blocker in blockers])
+
+		self._upload(
+			SimpleUploadedFile("body.step", b"solid"), SimpleUploadedFile("lid.stp", b"a" * PART + b"bbb"),
+			SimpleUploadedFile("mesh.stl", b"mesh!"), SimpleUploadedFile("plate.3mf", b"pk3mf"),
 		)
+		self._ship()
+		self.assertEqual(Ship.objects.count(), 2)
+
+	def test_a_reship_drops_copies_of_files_changed_on_printables(self):
+		self._upload(SimpleUploadedFile("body.step", b"solid"), SimpleUploadedFile("mesh.stl", b"mesh!"))
+		stale = PrintablesUpload.objects.get(printables_file_id="1")
+		self.model["stls"][0] = listed("1", "body.step", ONE_PART_ETAG, PART)
+		self._ready_to_reship()
+		response = self._ship()
+		self.assertEqual(Ship.objects.count(), 1)
+		self.assertEqual(list(PrintablesUpload.objects.values_list("printables_file_id", flat=True)), ["3"])
+		self.assertFalse(default_storage.exists(stale.storage_key))
+		self.assertTrue(any("body.step" in text and "Still missing" in text for text in message_texts(response)))
+
+	def test_nothing_is_deleted_on_a_failed_or_partial_lookup(self):
+		self._upload(SimpleUploadedFile("body.step", b"solid"))
+		self._ready_to_reship()
+		# body.step is gone from this answer, but the answer lacks a file list.
+		self.model = {**self.model, "stls": self.model["stls"][1:]}
+		del self.model["gcodes"]
+		response = self._ship()
+		self.assertTrue(any("whole Printables file list" in text for text in message_texts(response)))
+		self.lookup.side_effect = ValueError("rate limited")
+		self._ship()
+		self.assertEqual(PrintablesUpload.objects.count(), 1)
+		self.assertEqual(Ship.objects.count(), 1)
 
 	def test_only_the_owner_can_upload(self):
 		self.client.force_login(make_user("someone-else"))
@@ -113,18 +166,8 @@ class UploadPrintablesFilesTests(BaseTestCase):
 		with patch("atlantis_site.views.client.projects.get_model_info", return_value=self.model):
 			return self.client.get(reverse("project_detail", args=[self.project.id])).content.decode()
 
-	def test_finalized_project_gets_no_upload_and_refuses_one(self):
+	def test_a_finalized_project_can_still_upload(self):
 		make_ship(self.project, status=Ship.ShipStatus.FINALIZED)
-		page = self._page()
-		self.assertNotIn('id="slip-printables"', page)
-		self.assertNotIn('data-slip="slip-printables"', page)
-		response = self._upload(SimpleUploadedFile("body.step", b"solid"))
-		self.assertFalse(PrintablesUpload.objects.exists())
-		self.assertTrue(any("has been finalized" in text for text in message_texts(response)))
-
-	def test_a_reship_after_finalizing_opens_it_again(self):
-		make_ship(self.project, status=Ship.ShipStatus.FINALIZED)
-		make_ship(self.project, status=Ship.ShipStatus.T1_QUEUE)
 		self.assertIn('id="slip-printables"', self._page())
 		self._upload(SimpleUploadedFile("body.step", b"solid"))
 		self.assertEqual(PrintablesUpload.objects.count(), 1)
@@ -173,12 +216,13 @@ class UploadReminderTests(BaseTestCase):
 
 		self.client.post(reverse("start_printables_check"))
 		looked_up = {call.args[0] for call in self.lookup.call_args_list}
-		self.assertEqual(looked_up, {"101", "102", "103", "104", "107"})
+		self.assertEqual(looked_up, {"101", "102", "103", "104", "105", "107"})
 
 		page = self.client.get(reverse("manage_projects")).content.decode()
-		# Four projects with files to upload, one of them complete.
-		self.assertIn("<strong>25%</strong> of projects have all their files uploaded (1 of 4)", page)
-		self.assertIn("and 1 without a Slack account", page)
+		# Five projects with files to upload (the finalized one too), one complete.
+		self.assertIn("<strong>20%</strong> of projects have all their files uploaded (1 of 5)", page)
+		self.assertIn("(1 finalized, which aren't DM'd)", page)
+		self.assertIn("and 1 has no Slack account", page)
 		self.assertIn('name="people" value="2"', page)
 
 		# A count the organizer didn't confirm sends nothing.
@@ -191,10 +235,19 @@ class UploadReminderTests(BaseTestCase):
 		self.assertIn(f"https://atlantis.hackclub.com/projects/{partly.id}/#slip-printables", sent["U1"])
 		self.assertEqual(sent["U1"].count("#slip-printables"), 1)
 		self.assertIn(f"/projects/{bare.id}/#slip-printables", sent["U2"])
+		# Counted in the figures, but never in a DM.
 		self.assertNotIn(f"/projects/{finalized.id}/", sent["U2"])
 
 		self.client.post(reverse("remind_printables_uploads"), {"people": "2"})
 		self.assertEqual(self.dm.call_count, 2)
+
+	def test_the_check_drops_copies_that_no_longer_match(self):
+		owner = make_user("one", slack_id="U1")
+		current, old = listed("11", "a.step", "e11-2", 5), listed("11", "a.step", "e11-1", 5)
+		project = self._project("101", owner, [current], held=[old])
+		self.client.post(reverse("start_printables_check"))
+		self.assertFalse(PrintablesUpload.objects.filter(project=project).exists())
+		self.assertIn("(0 of 1)", self.client.get(reverse("manage_projects")).content.decode())
 
 	def test_reminders_are_organizers_only(self):
 		self._project("101", make_user("one", slack_id="U1"), [listed("11", "a.step", "e11-1", 5)])

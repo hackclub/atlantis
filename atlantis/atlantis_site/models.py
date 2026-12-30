@@ -614,8 +614,9 @@ class PrintablesUpload(models.Model):
 	on the project's Printables page, as checked against that file's ETag.
 
 	Kept so the published files can be sliced later from our own copy. A file
-	changed on Printables gets a new ETag, so it is a new row when the owner
-	uploads it again; the rows for the old version stay.
+	changed or removed on Printables no longer matches, and its row and stored
+	copy are deleted the next time Printables is asked in full (an upload, a
+	reship, or the organizers' file check); see prune_expired_uploads.
 	"""
 	project = models.ForeignKey(
 		Project,

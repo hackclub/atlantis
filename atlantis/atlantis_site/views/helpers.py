@@ -3,6 +3,7 @@ from django.contrib.auth.decorators import user_passes_test
 from django.conf import settings
 from django.contrib import messages
 from django.core.cache import cache
+from django.core.files.storage import default_storage
 from django.db import connections
 from django.db.models import Count, Exists, F, IntegerField, OuterRef, Q, Subquery, Sum
 from django.db.models.functions import Coalesce
@@ -13,7 +14,7 @@ from django.urls import reverse
 from django.utils.dateparse import parse_datetime
 from django.utils.http import url_has_allowed_host_and_scheme
 from ..models import (
-    AuditLog, InternalComment, Journal, Ship, T1, T2, T3, Timelapse, TimelapseRemoval,
+    AuditLog, InternalComment, Journal, PrintablesUpload, Ship, T1, T2, T3, Timelapse, TimelapseRemoval,
     TimelapseReview,
     ALLOWED_URL_PORTS, MAX_URL_LENGTH, PAYOUT_MULTIPLIER_DEFAULT, PEARLS_PER_HOUR,
     detect_editor, is_editor_model_file, normalize_printables_url, printables_model_id
@@ -1013,6 +1014,54 @@ def multipart_etag(file) -> str:
         digests.append(hashlib.md5(part).digest())
     file.seek(0)
     return f"{hashlib.md5(b''.join(digests)).hexdigest()}-{len(digests)}"
+
+
+def printables_listing_complete(model: dict) -> bool:
+    """Whether a Printables answer lists every file list in full, so that a
+    file missing from it really is gone. Nothing is deleted on less."""
+    return all(isinstance(model.get(kind), list) for kind in PRINTABLES_FILE_LISTS) and all(
+        file.get("id") and file.get("name")
+        for kind in PRINTABLES_FILE_LISTS for file in model[kind]
+    )
+
+
+def printables_required_files(model: dict) -> list:
+    """The files on a Printables model an owner has to have uploaded: the
+    STEP, STL and 3MF files, each with the ETag an upload is matched by."""
+    return [file for file in printables_files_of_type(model, UPLOADABLE_FILE_TYPES) if file.get("etag")]
+
+
+def prune_expired_uploads(project, model: dict) -> list:
+    """Delete the project's uploads that are no longer a file on its
+    Printables page as it is now: the file was changed (a new ETag) or
+    removed. Only on a complete listing; returns the names deleted.
+
+    model has to come from a lookup that succeeded, so a failed or rate
+    limited one never gets here.
+    """
+    if not printables_listing_complete(model):
+        return []
+    current = {(file["id"], file["etag"]) for file in printables_required_files(model)}
+    expired = [
+        upload for upload in project.printables_uploads.all()
+        if (upload.printables_file_id, upload.etag) not in current
+    ]
+    if not expired:
+        return []
+    PrintablesUpload.objects.filter(pk__in=[upload.pk for upload in expired]).delete()
+    for upload in expired:
+        try:
+            default_storage.delete(upload.storage_key)
+        except Exception:
+            logger.warning("Couldn't delete expired upload %s", upload.storage_key, exc_info=True)
+    return [upload.name for upload in expired]
+
+
+def printables_missing_uploads(project, model: dict) -> list:
+    """The files on the project's Printables page whose current version
+    hasn't been uploaded, as Printables lists them."""
+    held = set(project.printables_uploads.values_list("printables_file_id", "etag"))
+    return [file for file in printables_required_files(model) if (file["id"], file["etag"]) not in held]
 
 
 def printables_files_updated(model: dict):

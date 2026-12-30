@@ -4,14 +4,16 @@ and DM those owners a link to each project's upload box.
 An organizer starts a check from the projects page. Like the STEP check
 (step_sweep.py) it asks Printables about one project at a time with a pause
 between lookups, on a thread of its own with a heartbeat, so a check whose
-worker went away is picked up where it stopped. It only records which STEP,
-STL and 3MF files each project's Printables page lists; what has been uploaded
+worker went away is picked up where it stopped. It records which STEP, STL
+and 3MF files each project's Printables page lists, and deletes uploads that
+no longer match one of them (only after a complete answer); what is uploaded
 is compared against that whenever the page is drawn, so the figures move as
 owners upload without asking Printables again.
 
 Once a check has finished, the organizer can DM every owner with a project
-still missing files, once per check. A project counts while its owner can
-still upload: not deleted, not locked, and its latest ship not finalized.
+still missing files, once per check. Finalized projects count towards the
+figures but are never in the DMs. A project counts while its owner can
+still upload: not deleted and not locked.
 """
 
 import logging
@@ -48,17 +50,11 @@ def delay_seconds():
 
 def open_project_ids(project_ids=None):
 	"""The projects whose owners can still upload files: not deleted or
-	locked, with a Printables link, and not finalized on their latest ship."""
+	locked, with a Printables link."""
 	projects = Project.objects.filter(deleted=False, locked=False).exclude(printablesUrl="")
 	if project_ids is not None:
 		projects = projects.filter(id__in=project_ids)
-	ids = set(projects.values_list("id", flat=True))
-	latest_status = {}
-	for project_id, status in (
-		Ship.objects.filter(project_id__in=ids).order_by("project_id", "-created_at").values_list("project_id", "status")
-	):
-		latest_status.setdefault(project_id, status)
-	return {pid for pid in ids if latest_status.get(pid) != Ship.ShipStatus.FINALIZED}
+	return set(projects.values_list("id", flat=True))
 
 
 def latest():
@@ -175,11 +171,21 @@ def _listed_files(project_id, check_id, runner):
 		except Exception as exc:
 			logger.warning("Printables file check couldn't look up project %s: %s", project_id, exc)
 			return False
-	return [
-		[file["id"], file["etag"]]
-		for file in helpers.printables_files_of_type(model, helpers.UPLOADABLE_FILE_TYPES)
-		if file.get("etag")
-	]
+	# Copies of files since changed or removed on Printables go, so the
+	# figures count only what matches the page now.
+	helpers.prune_expired_uploads(project, model)
+	return [[file["id"], file["etag"]] for file in helpers.printables_required_files(model)]
+
+
+def finalized_project_ids(project_ids):
+	"""The projects among project_ids whose latest ship is finalized."""
+	latest_status = {}
+	for project_id, status in (
+		Ship.objects.filter(project_id__in=project_ids).order_by("project_id", "-created_at")
+		.values_list("project_id", "status")
+	):
+		latest_status.setdefault(project_id, status)
+	return {pid for pid, status in latest_status.items() if status == Ship.ShipStatus.FINALIZED}
 
 
 def summary(check):
@@ -188,6 +194,8 @@ def summary(check):
 	Counts only projects that can still upload and have files to upload.
 	complete is how many have every listed file uploaded; missing maps each
 	owner with a project short of files to those projects, oldest first.
+	Finalized projects (latest ship finalized) count towards the figures but
+	are left out of missing, so their owners aren't DM'd about them.
 	"""
 	if check is None or check.finished_at is None:
 		return None
@@ -199,8 +207,12 @@ def summary(check):
 	):
 		held.setdefault(project_id, set()).add((file_id, etag))
 	short = sorted(pid for pid in counted if listed[pid] - held.get(pid, set()))
+	finalized = finalized_project_ids(short)
 	missing = {}
-	for project in Project.objects.filter(id__in=short).select_related("owner__hackclub_profile").order_by("id"):
+	for project in (
+		Project.objects.filter(id__in=short).exclude(id__in=finalized)
+		.select_related("owner__hackclub_profile").order_by("id")
+	):
 		missing.setdefault(project.owner, []).append(project)
 	reachable = [owner for owner in missing if _slack_id(owner)]
 	total = len(counted)
@@ -209,6 +221,7 @@ def summary(check):
 		"complete": total - len(short),
 		"percent": round(100 * (total - len(short)) / total) if total else None,
 		"missing_projects": len(short),
+		"missing_finalized": len(finalized),
 		"missing": missing,
 		"people": len(reachable),
 		"people_without_slack": len(missing) - len(reachable),

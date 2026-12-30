@@ -54,7 +54,7 @@
         <div class="step-sweep-head">
             <div>
                 <h2>Printables file uploads</h2>
-                <p class="muted">Checks every project that can still upload files (not finalized, locked or deleted) for the STEP, STL and 3MF files on its Printables page, then shows how many have uploaded all of them here. Owners still missing files can be DM'd a link to each project's upload box, once per check.</p>
+                <p class="muted">Checks every project that can still upload files (not locked or deleted) for the STEP, STL and 3MF files on its Printables page, then shows how many have uploaded all of them here. Owners still missing files can be DM'd a link to each project's upload box, once per check; finalized projects count here but aren't in the DMs.</p>
             </div>
             <form method="POST" action="{% url 'start_printables_check' %}"{% if file_check_progress.running %} hidden{% endif %}>
                 {% csrf_token %}
@@ -76,7 +76,7 @@
                 {% if s.total %}<strong>{{ s.percent }}%</strong> of projects have all their files uploaded ({{ s.complete }} of {{ s.total }}).{% else %}No project that can still upload has files on Printables.{% endif %}
             </p>
             <p class="muted">
-                {{ s.missing_projects }} project{{ s.missing_projects|pluralize }} still missing files, owned by {{ s.people }} {{ s.people|pluralize:"person,people" }} on Slack{% if s.people_without_slack %} and {{ s.people_without_slack }} without a Slack account{% endif %}.
+                {{ s.missing_projects }} project{{ s.missing_projects|pluralize }} still missing files{% if s.missing_finalized %} ({{ s.missing_finalized }} finalized, which aren't DM'd){% endif %}. {{ s.people }} {{ s.people|pluralize:"person,people" }} on Slack can be reminded{% if s.people_without_slack %}, and {{ s.people_without_slack }} {{ s.people_without_slack|pluralize:"has,have" }} no Slack account{% endif %}.
                 Checked {{ file_check.finished_at|date:"M j, H:i" }}{% if file_check.cancelled %}, stopped after {{ file_check.processed }} of {{ file_check.project_ids|length }} projects{% endif %}{% if file_check.failed %}; {{ file_check.failed }} couldn't be looked up{% endif %}.
             </p>
             {% if file_check.reminded_at %}
