@@ -64,6 +64,30 @@
         </div>
     {% endif %}
 
+    {% if queue_deferral_url %}
+        <div class="rv-banner">
+            {% if queue_deferral %}
+                <form method="post" action="{{ queue_deferral_url }}">
+                    {% csrf_token %}
+                    <input type="hidden" name="action" value="undo">
+                    <strong>Deferred</strong> · {{ queue_deferral.reason }}
+                    <button class="rv-btn rv-btn-ghost" type="submit">Undo deferral</button>
+                </form>
+            {% else %}
+                <details>
+                    <summary>Defer up to 10 places</summary>
+                    <form method="post" action="{{ queue_deferral_url }}">
+                        {% csrf_token %}
+                        <input type="hidden" name="action" value="defer">
+                        <label>Operational reason <input name="reason" maxlength="240" required></label>
+                        <button class="rv-btn" type="submit">Defer</button>
+                        <small>Only within the current priority band. One deferral per ship and desk, expires in 24 hours. Do not use for ordinary questions or complaints.</small>
+                    </form>
+                </details>
+            {% endif %}
+        </div>
+    {% endif %}
+
     {% block banners %}{% endblock %}
 
     <div class="rv-body">
