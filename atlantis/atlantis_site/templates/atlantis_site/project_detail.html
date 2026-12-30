@@ -351,7 +351,7 @@
         {% if step_files %}
         <div class="slip" id="slip-step" hidden>
             <h2>STEP files</h2>
-            <p>Upload the STEP files from your Printables page, exactly as you published them. A file that differs from the one on Printables in any way is turned away.</p>
+            <p>Download the STEP files from your Printables page and upload them as they are. Don't re-save, re-export or change them in any way: a file that differs from the one on Printables by a single byte is turned away.</p>
             <ul class="slip-blockers">
                 {% for file in step_files %}
                     <li><span class="slip-blocker-text">{% if file.held %}&#10003;{% else %}&ndash;{% endif %} {% if file.folder %}{{ file.folder }}/{% endif %}{{ file.name }}{% if file.held %} <span class="dim">uploaded</span>{% endif %}</span></li>

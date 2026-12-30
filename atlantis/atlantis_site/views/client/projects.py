@@ -531,7 +531,8 @@ def upload_step_files(request, project_id):
             messages.error(
                 request,
                 f"{upload.name} isn't any of the STEP files on your Printables page. "
-                "Upload the exact file you published there.",
+                "Download the file from Printables and upload it as it is, "
+                "without re-saving, re-exporting or changing it.",
             )
             continue
         held = set(project.step_uploads.filter(etag=matches[0]["etag"]).values_list("printables_file_id", flat=True))
