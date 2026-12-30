@@ -1,13 +1,18 @@
 import io
+from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
+
+import requests
 
 from django.core.cache import cache
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.urls import reverse
+from django.utils import timezone
 
-from ..models import PrintablesFileCheck, PrintablesUpload, Ship
+from ..models import PrintablesFileCheck, PrintablesListing, PrintablesUpload, Ship
 from .. import printables_check
 from ..views.helpers import multipart_etag
 from .base import BaseTestCase, grant_perms, make_journal, make_project, make_ship, make_user, message_texts, ship_checklist
@@ -214,14 +219,19 @@ class UploadReminderTests(BaseTestCase):
 		make_ship(finalized, status=Ship.ShipStatus.FINALIZED)
 		self._project("106", two, [listed("61", "f.step", "e61-1", 5)], locked=True)
 		self._project("107", two, [listed("71", "g.gcode", "e71-1", 5)])
+		h1 = listed("81", "h.step", "e81-1", 5)
+		self._project("108", make_user("done", slack_id="U4"), [h1], held=[h1])
 
 		self.client.post(reverse("start_printables_check"))
 		looked_up = {call.args[0] for call in self.lookup.call_args_list}
-		self.assertEqual(looked_up, {"101", "102", "103", "104", "105", "107"})
+		self.assertEqual(looked_up, {"101", "102", "103", "104", "105", "107", "108"})
 
 		page = self.client.get(reverse("manage_projects")).content.decode()
-		# Five projects with files to upload (the finalized one too), one complete.
-		self.assertIn("<strong>20%</strong> of projects have all their files uploaded (1 of 5)", page)
+		# Six projects with files to upload (the finalized one too), two complete.
+		self.assertIn("<strong>33%</strong> of projects have all their files uploaded (2 of 6)", page)
+		# Four owners, Slack or not. One has a complete and an incomplete
+		# project, so only the owner of 108 counts as done.
+		self.assertIn("<strong>25%</strong> of people have uploaded all their files (1 of 4)", page)
 		self.assertIn("(1 finalized, which aren't DM'd)", page)
 		self.assertIn("and 1 has no Slack account", page)
 		self.assertIn('name="people" value="2"', page)
@@ -249,6 +259,42 @@ class UploadReminderTests(BaseTestCase):
 		self.client.post(reverse("start_printables_check"))
 		self.assertFalse(PrintablesUpload.objects.filter(project=project).exists())
 		self.assertIn("(0 of 1)", self.client.get(reverse("manage_projects")).content.decode())
+
+	def test_figures_show_without_a_check_from_lists_the_refresh_keeps_current(self):
+		owner = make_user("one", slack_id="U1")
+		a1 = listed("11", "a.step", "e11-1", 5)
+		self._project("101", owner, [a1], held=[a1])
+		self._project("102", owner, [listed("21", "b.step", "e21-1", 5)])
+		self._project("103", owner, [listed("31", "c.step", "e31-1", 5)])
+		# 102's list is fresh, 103's is a day and a half old, 101 has none.
+		PrintablesListing.objects.create(model_id="102", files=[["21", "e21-1"]], fetched_at=timezone.now())
+		PrintablesListing.objects.create(
+			model_id="103", files=[["31", "e31-1"]], fetched_at=timezone.now() - timedelta(hours=36),
+		)
+		page = self.client.get(reverse("manage_projects")).content.decode()
+		self.assertIn("(0 of 2)", page)
+		self.assertIn("1 project not looked up yet", page)
+		# Reminders still wait for a check, so they go out on fresh lists.
+		self.assertNotIn('name="people"', page)
+
+		limited = requests.HTTPError(response=SimpleNamespace(status_code=429))
+		answers = {"101": self.answers["101"], "103": limited}
+
+		def answer(model_id, fresh=False):
+			if isinstance(answers[model_id], Exception):
+				raise answers[model_id]
+			return answers[model_id]
+
+		self.lookup.side_effect = answer
+		with patch("atlantis_site.printables_check.time.sleep"):
+			# The missing one goes first; Printables then rate limits the stale one.
+			self.assertEqual(printables_check.refresh_stale_listings(limit=10), 1)
+			self.assertEqual([call.args[0] for call in self.lookup.call_args_list], ["101", "103"])
+			answers["103"] = self.answers["103"]
+			self.lookup.reset_mock()
+			self.assertEqual(printables_check.refresh_stale_listings(limit=10), 1)
+		self.assertEqual([call.args[0] for call in self.lookup.call_args_list], ["103"])
+		self.assertIn("(1 of 3)", self.client.get(reverse("manage_projects")).content.decode())
 
 	def _three_owners_missing_files(self):
 		for n in (1, 2, 3):

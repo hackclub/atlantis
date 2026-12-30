@@ -41,6 +41,12 @@ SYNC_LDDB_EVERY="${SYNC_LDDB_EVERY:-120}"
 # Each pass runs ffmpeg over whole videos, so it is bounded rather than left to
 # work through a backlog in one go and hold the container for an hour.
 CHECK_ACTIVITY_LIMIT="${CHECK_ACTIVITY_LIMIT:-20}"
+# Keeps the stored Printables file lists behind the organizers' upload figures
+# under a day old. A run looks up at most the limit, 3 s apart (about two and a
+# half minutes), and stops at the first rate limit; 50 every half hour covers
+# 2,400 projects a day.
+REFRESH_PRINTABLES_EVERY="${REFRESH_PRINTABLES_EVERY:-1800}"
+REFRESH_PRINTABLES_LIMIT="${REFRESH_PRINTABLES_LIMIT:-50}"
 
 STATE_DIR="${SCHEDULER_STATE_DIR:-/tmp/scheduler}"
 mkdir -p "$STATE_DIR"
@@ -132,5 +138,7 @@ while true; do
 	run_due sync_lddb "$SYNC_LDDB_EVERY" sync_lddb
 	run_due check_activity "$CHECK_ACTIVITY_EVERY" \
 		check_timelapse_activity --limit "$CHECK_ACTIVITY_LIMIT"
+	run_due refresh_printables "$REFRESH_PRINTABLES_EVERY" \
+		refresh_printables_listings --limit "$REFRESH_PRINTABLES_LIMIT"
 	sleep "$TICK"
 done

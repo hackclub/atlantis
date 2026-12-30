@@ -397,7 +397,7 @@ def manage_projects(request):
         "step_sweep": sweep_progress(),
         "file_check": file_check,
         "file_check_progress": file_check_progress(file_check),
-        "file_check_summary": printables_check.summary(file_check),
+        "file_check_summary": printables_check.summary(),
         "projects": projects,
         "page": page,
         "default_pfp_url": default_pfp_url,

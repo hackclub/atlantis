@@ -651,13 +651,28 @@ class PrintablesUpload(models.Model):
 		return f"{self.project_id}: {self.name}"
 
 
+class PrintablesListing(models.Model):
+	"""The STEP, STL and 3MF files a Printables model listed when it was last
+	looked up in full, as [file id, etag] pairs. Rewritten by every lookup
+	that succeeds (views.helpers.get_model_info), and kept from going stale
+	by the refresh_printables_listings command. The organizers' upload
+	figures are read from these.
+	"""
+	model_id = models.CharField(max_length=32, unique=True)
+	files = models.JSONField(default=list)
+	fetched_at = models.DateTimeField()
+
+	def __str__(self):
+		return f"Printables model {self.model_id}: {len(self.files)} file(s)"
+
+
 class PrintablesFileCheck(models.Model):
 	"""One pass over the projects that can still upload Printables files,
 	noting which STEP, STL and 3MF files each one's Printables page lists.
 	See printables_check.py.
 
-	What has been uploaded is read live against it, so the projects page's
-	figures move as owners upload without asking Printables again.
+	The lookups refresh each project's PrintablesListing; the figures are
+	read from those, not from the check.
 	"""
 	started_by = models.ForeignKey(
 		User,
@@ -669,9 +684,6 @@ class PrintablesFileCheck(models.Model):
 	processed = models.PositiveIntegerField(default=0)
 	# Printables couldn't be asked about these, so they aren't counted.
 	failed = models.PositiveIntegerField(default=0)
-	# Project id (as a string) to the [file id, etag] pairs listed for it, for
-	# projects with at least one file to upload.
-	files = models.JSONField(default=dict)
 	runner = models.CharField(max_length=32, blank=True, default="")
 	heartbeat_at = models.DateTimeField(null=True, blank=True)
 	finished_at = models.DateTimeField(null=True, blank=True)
