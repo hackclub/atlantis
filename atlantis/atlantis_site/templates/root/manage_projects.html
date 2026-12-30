@@ -65,11 +65,17 @@
                 <button type="submit">Stop</button>
             </form>
         </div>
+        {% comment %}
+        One bar for whichever the server is doing: the lookups while the check
+        runs, then the reminder DMs once they are sent. Drawn from the saved
+        progress on every load and polled while either runs, like the STEP check.
+        {% endcomment %}
+        <div class="atl-progress" id="fileCheckProgress"{% if not file_check_progress.running and not file_check.reminded_at %} hidden{% endif %}>
+            <div class="atl-progress-track"><div class="atl-progress-fill" id="fileCheckFill" style="width: 0"></div></div>
+            <span class="atl-progress-label" id="fileCheckLabel"></span>
+        </div>
+        {{ file_check_progress|json_script:"fileCheckInitial" }}
         {% if file_check_progress.running %}
-            <div class="atl-progress">
-                <div class="atl-progress-track"><div class="atl-progress-fill" style="width: {% widthratio file_check_progress.processed file_check_progress.total 100 %}%"></div></div>
-                <span class="atl-progress-label">Checking {{ file_check_progress.processed }} of {{ file_check_progress.total }} projects</span>
-            </div>
         {% elif file_check_summary %}
             {% with s=file_check_summary %}
             <p class="file-check-figure">
@@ -80,7 +86,7 @@
                 Checked {{ file_check.finished_at|date:"M j, H:i" }}{% if file_check.cancelled %}, stopped after {{ file_check.processed }} of {{ file_check.project_ids|length }} projects{% endif %}{% if file_check.failed %}; {{ file_check.failed }} couldn't be looked up{% endif %}.
             </p>
             {% if file_check.reminded_at %}
-                <p class="muted">{{ file_check.reminded_people }} {{ file_check.reminded_people|pluralize:"person was,people were" }} DM'd on {{ file_check.reminded_at|date:"M j, H:i" }}. Run a new check to remind again.</p>
+                <p class="muted">Reminders started {{ file_check.reminded_at|date:"M j, H:i" }}. Run a new check to remind again.</p>
             {% elif s.people %}
                 <form method="POST" action="{% url 'remind_printables_uploads' %}" class="file-check-remind"
                       data-confirm="DM {{ s.people }} {{ s.people|pluralize:'person,people' }} asking them to upload their Printables files? Each gets one DM linking the upload box of every project of theirs still missing files." data-confirm-ok="Send {{ s.people }} DM{{ s.people|pluralize }}" data-confirm-danger>
@@ -272,21 +278,53 @@
         if (initial.running) setTimeout(poll, 2000);
     })();
 
-    // The file check runs on the server; while it does, the page reloads
-    // once it finishes so the figures are drawn from it.
+    // The file check and its reminder DMs run on the server whether or not
+    // this page is open. The bar follows whichever is going; when the lookups
+    // finish the page reloads, so the figures are drawn from them.
     (function () {
         const panel = document.getElementById('fileCheck');
-        if (!panel || panel.dataset.running !== '1') return;
-        function poll() {
+        if (!panel) return;
+        const bar = document.getElementById('fileCheckProgress');
+        const fill = document.getElementById('fileCheckFill');
+        const label = document.getElementById('fileCheckLabel');
+        const people = (n) => n + (n === 1 ? ' person' : ' people');
+
+        function draw(state) {
+            if (!state || !state.id || (!state.running && !state.reminders_total)) {
+                bar.hidden = true;
+                return;
+            }
+            bar.hidden = false;
+            let done, total, text;
+            if (state.running) {
+                done = state.processed; total = state.total;
+                text = 'Checking ' + done + ' of ' + total + ' projects';
+            } else {
+                done = state.reminders_sent; total = state.reminders_total;
+                const failed = state.reminders_failed
+                    ? ' · ' + state.reminders_failed + " couldn't be sent (see the audit log)" : '';
+                text = (state.reminding ? 'DMing ' + done + ' of ' + people(total) : 'DM\'d ' + people(total)) + failed;
+            }
+            const percent = total ? Math.round(100 * done / total) : 100;
+            fill.style.width = percent + '%';
+            label.textContent = text + (state.running || state.reminding ? ' (' + percent + '%)' : '');
+            bar.classList.toggle('is-done', !state.running && !state.reminding);
+        }
+
+        function poll(wasRunning) {
             fetch(panel.dataset.statusUrl, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
                 .then((response) => response.ok ? response.json() : null)
                 .then((state) => {
-                    if (state && !state.running) window.location.reload();
-                    else setTimeout(poll, 3000);
+                    if (state && wasRunning && !state.running) return window.location.reload();
+                    if (state) draw(state);
+                    if (!state || state.running || state.reminding) setTimeout(() => poll(state ? state.running : wasRunning), 2000);
                 })
-                .catch(() => setTimeout(poll, 5000));
+                .catch(() => setTimeout(() => poll(wasRunning), 5000));
         }
-        setTimeout(poll, 3000);
+
+        const initial = JSON.parse(document.getElementById('fileCheckInitial').textContent);
+        draw(initial);
+        if (initial.running || initial.reminding) setTimeout(() => poll(initial.running), 2000);
     })();
 
     (function () {

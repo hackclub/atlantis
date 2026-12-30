@@ -686,6 +686,16 @@ class PrintablesFileCheck(models.Model):
 		related_name="+",
 	)
 	reminded_people = models.PositiveIntegerField(default=0)
+	# The reminder DMs, sent one at a time on a thread of their own: who gets
+	# one ([user id, Slack id, [[project id, title], ...]]), and how far along.
+	# reminders_sent is moved past a person before their DM goes, so a run
+	# that dies mid-send can skip one person but never DMs anyone twice.
+	reminder_recipients = models.JSONField(default=list)
+	reminders_sent = models.PositiveIntegerField(default=0)
+	reminders_failed = models.PositiveIntegerField(default=0)
+	reminder_runner = models.CharField(max_length=32, blank=True, default="")
+	reminder_heartbeat_at = models.DateTimeField(null=True, blank=True)
+	reminders_finished_at = models.DateTimeField(null=True, blank=True)
 
 	class Meta:
 		ordering = ["-started_at"]

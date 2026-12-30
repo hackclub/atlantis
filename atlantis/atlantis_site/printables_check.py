@@ -95,10 +95,18 @@ def resume(check):
 
 
 def resume_if_stale(check):
-	if check and check.finished_at is None and (
-		check.heartbeat_at is None or check.heartbeat_at < timezone.now() - STALE_AFTER
-	):
+	"""Set going again whatever the check's worker left half done: the
+	lookups, or the reminder DMs."""
+	if not check:
+		return check
+	stale = timezone.now() - STALE_AFTER
+	if check.finished_at is None and (check.heartbeat_at is None or check.heartbeat_at < stale):
 		resume(check)
+		check.refresh_from_db()
+	if check.reminded_at and check.reminders_finished_at is None and (
+		check.reminder_heartbeat_at is None or check.reminder_heartbeat_at < stale
+	):
+		resume_reminders(check)
 		check.refresh_from_db()
 	return check
 
@@ -233,12 +241,21 @@ def _slack_id(user):
 	return profile.slack_id if profile else ""
 
 
+def reminder_delay_seconds():
+	"""The pause between two reminder DMs. Each is a chat.postMessage to a
+	new DM, and Slack allows about one post a second to any channel with
+	bursts above that workspace-wide; 1.2 s keeps a run near 50 a minute.
+	A DM Slack still rate limits waits as long as its Retry-After asks."""
+	return getattr(settings, "PRINTABLES_REMINDER_DELAY_SECONDS", 1.2)
+
+
 def remind(check, organizer, expected_people):
-	"""DM every reachable owner still missing files, once per check.
+	"""Start DMing every reachable owner still missing files, once per check.
 
 	expected_people is the count the organizer confirmed; when it no longer
-	holds, nothing is sent and the error says to look again. Returns an error
-	message, or "" once the DMs are on their way.
+	holds, nothing is sent and the error says to look again. Claiming the
+	check is one conditional update, so a double click or two organizers at
+	once start one run. Returns an error message, or "" once it has started.
 	"""
 	state = summary(check)
 	if state is None:
@@ -247,32 +264,72 @@ def remind(check, organizer, expected_people):
 		return "The number of people to DM has changed since the page loaded. Reload and confirm again."
 	if not state["people"]:
 		return "Nobody needs a reminder."
+	recipients = [
+		[owner.id, _slack_id(owner), [[project.id, project.title] for project in projects]]
+		for owner, projects in state["missing"].items() if _slack_id(owner)
+	]
 	claimed = PrintablesFileCheck.objects.filter(pk=check.pk, reminded_at__isnull=True).update(
-		reminded_at=timezone.now(), reminded_by=organizer, reminded_people=state["people"]
+		reminded_at=timezone.now(), reminded_by=organizer, reminded_people=len(recipients),
+		reminder_recipients=recipients,
 	)
 	if not claimed:
 		return "Those owners have already been reminded for this check. Run a new check to remind them again."
-	recipients = [
-		(owner.id, _slack_id(owner), [(project.id, project.title) for project in projects])
-		for owner, projects in state["missing"].items() if _slack_id(owner)
-	]
-	_start_thread(_send_reminders, check.pk, organizer.id, recipients)
+	check.refresh_from_db()
+	resume_reminders(check)
 	return ""
 
 
-def _send_reminders(check_id, organizer_id, recipients):
-	"""Send each reminder, waiting out Slack rate limits. One that still
-	doesn't go is left in the audit log."""
-	for owner_id, slack_id, projects in recipients:
+def resume_reminders(check):
+	"""Send the check's reminders on a thread of their own, unless something
+	already is; a run whose heartbeat has gone stale is taken over."""
+	runner = uuid.uuid4().hex
+	now = timezone.now()
+	claimed = PrintablesFileCheck.objects.filter(
+		pk=check.pk, reminded_at__isnull=False, reminders_finished_at__isnull=True,
+	).filter(
+		Q(reminder_runner="") | Q(reminder_heartbeat_at__lt=now - STALE_AFTER)
+	).update(reminder_runner=runner, reminder_heartbeat_at=now)
+	if claimed:
+		_start_thread(send_reminders, check.pk, runner)
+	return bool(claimed)
+
+
+def _reminders_mine(check_id, runner, **changes):
+	return bool(PrintablesFileCheck.objects.filter(
+		pk=check_id, reminder_runner=runner, reminders_finished_at__isnull=True,
+	).update(reminder_heartbeat_at=timezone.now(), **changes))
+
+
+def send_reminders(check_id, runner):
+	"""Send each reminder in turn, paced, waiting out Slack rate limits. One
+	that still doesn't go is counted and left in the audit log."""
+	check = PrintablesFileCheck.objects.get(pk=check_id)
+	failed = check.reminders_failed
+	for index in range(check.reminders_sent, len(check.reminder_recipients)):
+		if index > check.reminders_sent:
+			time.sleep(reminder_delay_seconds())
+		if not connection.in_atomic_block:
+			close_old_connections()
+		# Past this person before the DM goes, and only if still ours.
+		moved = PrintablesFileCheck.objects.filter(
+			pk=check_id, reminder_runner=runner, reminders_finished_at__isnull=True, reminders_sent=index,
+		).update(reminders_sent=index + 1, reminder_heartbeat_at=timezone.now())
+		if not moved:
+			return
+		owner_id, slack_id, projects = check.reminder_recipients[index]
 		links = "\n".join(f"• <{PROJECT_URL.format(id=pid)}|{title}>" for pid, title in projects)
 		sent = helpers.send_slack_dm(
 			REMINDER_TEXT.format(links=links), slack_id, rate_limit_retries=DM_RATE_LIMIT_RETRIES,
 		)
 		if not sent:
+			failed += 1
 			logger.error("Printables file check %s couldn't DM user %s", check_id, owner_id)
 			AuditLog.objects.create(
-				actor_id=organizer_id,
+				actor_id=check.reminded_by_id,
 				action="printables_reminder_dm_failed",
 				target=f"User #{owner_id}",
 				metadata={"check_id": check_id, "user_id": owner_id, "project_ids": [pid for pid, _ in projects]},
 			)
+		if not _reminders_mine(check_id, runner, reminders_failed=failed):
+			return
+	_reminders_mine(check_id, runner, reminders_finished_at=timezone.now())

@@ -7,7 +7,8 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.urls import reverse
 
-from ..models import PrintablesUpload, Ship
+from ..models import PrintablesFileCheck, PrintablesUpload, Ship
+from .. import printables_check
 from ..views.helpers import multipart_etag
 from .base import BaseTestCase, grant_perms, make_journal, make_project, make_ship, make_user, message_texts, ship_checklist
 
@@ -177,7 +178,7 @@ def printables_model(*files):
 	return {"id": "1", "slug": "thing", "makesCount": 0, "stls": list(files), "gcodes": [], "slas": [], "otherFiles": []}
 
 
-@override_settings(PRINTABLES_CHECK_DELAY_SECONDS=0)
+@override_settings(PRINTABLES_CHECK_DELAY_SECONDS=0, PRINTABLES_REMINDER_DELAY_SECONDS=0)
 class UploadReminderTests(BaseTestCase):
 	def setUp(self):
 		super().setUp()
@@ -248,6 +249,53 @@ class UploadReminderTests(BaseTestCase):
 		self.client.post(reverse("start_printables_check"))
 		self.assertFalse(PrintablesUpload.objects.filter(project=project).exists())
 		self.assertIn("(0 of 1)", self.client.get(reverse("manage_projects")).content.decode())
+
+	def _three_owners_missing_files(self):
+		for n in (1, 2, 3):
+			self._project(f"10{n}", make_user(f"owner{n}", slack_id=f"U{n}"), [listed(f"{n}1", "a.step", f"e{n}-1", 5)])
+		self.client.post(reverse("start_printables_check"))
+		return PrintablesFileCheck.objects.get()
+
+	def test_dms_are_paced_wait_out_rate_limits_and_report_progress(self):
+		self._three_owners_missing_files()
+		with override_settings(PRINTABLES_REMINDER_DELAY_SECONDS=1.2), \
+				patch("atlantis_site.printables_check.time.sleep") as sleep:
+			self.client.post(reverse("remind_printables_uploads"), {"people": "3"})
+		self.assertEqual([call.args[0] for call in sleep.call_args_list], [1.2, 1.2])
+		# Each DM waits out Slack's Retry-After itself, a few times over.
+		self.assertTrue(all(call.kwargs.get("rate_limit_retries") for call in self.dm.call_args_list))
+		state = self.client.get(reverse("printables_check_status")).json()
+		self.assertEqual(
+			(state["reminding"], state["reminders_total"], state["reminders_sent"], state["reminders_done"]),
+			(False, 3, 3, True),
+		)
+
+	def test_an_interrupted_run_picks_up_without_dming_anyone_twice(self):
+		check = self._three_owners_missing_files()
+		sent = []
+
+		def dm(text, slack_id, **kwargs):
+			sent.append(slack_id)
+			if len(sent) == 2:
+				raise RuntimeError("worker went away")
+			return "1.0"
+
+		self.dm.side_effect = dm
+		with self.assertRaises(RuntimeError):
+			self.client.post(reverse("remind_printables_uploads"), {"people": "3"})
+		check.refresh_from_db()
+		self.assertEqual(check.reminders_sent, 2)
+		self.assertIsNone(check.reminders_finished_at)
+
+		# Its heartbeat goes stale; the next look at the page takes it over.
+		PrintablesFileCheck.objects.filter(pk=check.pk).update(reminder_heartbeat_at=check.reminded_at - printables_check.STALE_AFTER)
+		self.client.get(reverse("printables_check_status"))
+		self.assertEqual(sent, ["U1", "U2", "U3"])
+		check.refresh_from_db()
+		self.assertIsNotNone(check.reminders_finished_at)
+
+		# A run whose worker is alive isn't started twice.
+		self.assertFalse(printables_check.resume_reminders(check))
 
 	def test_reminders_are_organizers_only(self):
 		self._project("101", make_user("one", slack_id="U1"), [listed("11", "a.step", "e11-1", 5)])

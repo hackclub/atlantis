@@ -540,6 +540,11 @@ def file_check_progress(check):
         "total": len(check.project_ids),
         "processed": check.processed,
         "failed": check.failed,
+        "reminding": bool(check.reminded_at) and check.reminders_finished_at is None,
+        "reminders_total": len(check.reminder_recipients),
+        "reminders_sent": check.reminders_sent,
+        "reminders_failed": check.reminders_failed,
+        "reminders_done": bool(check.reminders_finished_at),
     }
 
 
@@ -597,7 +602,7 @@ def remind_printables_uploads(request):
             "check_id": check.id,
             "people": expected,
         })
-        messages.success(request, f"DMing {expected} people to upload their Printables files.")
+        messages.success(request, f"DMing {expected} people to upload their Printables files. The bar shows how far it has got.")
     return redirect("manage_projects")
 
 def _purge_project(project):
