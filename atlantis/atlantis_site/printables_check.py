@@ -42,10 +42,11 @@ logger = logging.getLogger(__name__)
 PROJECT_URL = "https://atlantis.hackclub.com/projects/{id}/#slip-printables"
 
 REMINDER_TEXT = (
-	"To help us review your project faster, download the STEP and printable files from Printables and "
-	"upload them to Atlantis. The files should match the ones on the Printables page exactly, otherwise you "
-	"won't be able to upload them. We will be prioritising projects with uploaded files as it helps us "
-	"review faster.\n\nUpload them here:\n{links}"
+	"To help us review your project faster, download the STEP, STL and 3MF files from Printables and "
+	"upload them here. The files should match the ones on the Printables page exactly, otherwise you "
+	"won’t be able to upload them here - you should redownload the files from printables directly and "
+	"upload them here or it might not be accepted. We will be prioritising projects with uploaded files "
+	"as it helps us review faster.\n\nUpload them here:\n{links}"
 )
 
 
