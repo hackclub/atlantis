@@ -20,6 +20,10 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # env
 load_dotenv(BASE_DIR / '.env')
 
+# An organizer-only operational deferral. Off until the team explicitly opts in.
+QUEUE_DEFERRALS_ENABLED = os.environ.get("QUEUE_DEFERRALS_ENABLED", "false").lower() == "true"
+
+
 # Sentry: errors, logs, traces, profiles and metrics, from the web container and
 # the scheduled commands alike. Off unless SENTRY_DSN is set; leave it out of a
 # local .env, which tests load too, so neither sends anything. SENTRY_ENVIRONMENT

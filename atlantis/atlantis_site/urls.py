@@ -102,6 +102,7 @@ urlpatterns = [
     path("root/fraud_review/t3/<int:t3_id>/undo", t3_undo, name="t3_undo"),
     path("root/ships/<int:ship_id>/comment/", add_internal_comment, name="add_internal_comment"),
     path("root/review-claim/<slug:queue_key>/<int:item_id>/beat", review_heartbeat, name="review_heartbeat"),
+    path("root/review-queue/<slug:queue_key>/<int:item_id>/defer", review_queue_deferral, name="review_queue_deferral"),
     path("root/audit_log/", audit_log, name="audit_log"),
     path("root/sentry-debug/", sentry_debug, name="sentry_debug"),
     path("root/onshape/connect/", onshape_connect, name="onshape_connect"),

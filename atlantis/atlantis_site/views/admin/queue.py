@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone as dt_timezone
 
 from django.conf import settings
+from django.contrib import messages
+from django.db import transaction
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.paginator import Paginator
@@ -35,8 +37,8 @@ from django.db.models import (
 )
 from django.contrib.postgres.aggregates import ArrayAgg
 from django.db.models.functions import Coalesce
-from django.http import JsonResponse
-from django.shortcuts import redirect
+from django.http import JsonResponse, HttpResponseForbidden, HttpResponseNotFound, HttpResponseBadRequest
+from django.shortcuts import redirect, get_object_or_404
 from django.template.defaultfilters import pluralize
 from django.urls import reverse
 from django.utils import timezone
@@ -45,10 +47,11 @@ from django.views.decorators.http import require_POST
 
 from ...models import (
     ALLOWED_EDITORS, Journal, PrintablesListing, Timelapse, Project, Ship, T1, T2, T3, TimelapseAnnotation,
-    TimelapseReview,
+    TimelapseReview, ShipQueueDeferral,
 )
+from ...queue_deferral import defer_rows, next_followers
 from ..helpers import (
-    staff_member_required, approved_minutes_by_project, approved_minutes_for_journals, display_name, format_minutes,
+    staff_member_required, record_audit, approved_minutes_by_project, approved_minutes_for_journals, display_name, format_minutes,
     approved_minutes_of_annotated, payable_minutes_by_ship, printables_complete_project_ids, printables_model_id,
     timelapse_cleared_ships, tracked_minutes_for_journals,
 )
@@ -315,7 +318,7 @@ class Queue:
             .select_related("project", "project__owner", "project__owner__hackclub_profile")
             .order_by(*order)
         )
-        return self.rejected_first(items, user, order)
+        return apply_queue_deferrals(self.key, self.rejected_first(items, user, order))
 
     def rejected_first(self, items, user, order):
         """`items` with up to REJECTED_FIRST_LIMIT ships whose projects `user`
@@ -343,6 +346,105 @@ class Queue:
             default=Value(False),
             output_field=BooleanField(),
         )).order_by("-rejected_by_you", *order)
+
+
+DEFERRAL_DESKS = {"t1", "t2"}
+DEFERRAL_TTL = timedelta(hours=24)
+DEFERRAL_BAND_FIELDS = ("sent_back_often", "files_uploaded", "priority", "project__flagged", "project__locked")
+
+
+def queue_deferrals_enabled(queue_key):
+    return settings.QUEUE_DEFERRALS_ENABLED and queue_key in DEFERRAL_DESKS
+
+
+def active_deferrals(queue_key):
+    # A decision ends the deferral even if this ship comes back to the desk.
+    review_model = T1 if queue_key == "t1" else T2
+    decided = review_model.objects.filter(
+        ship_id=OuterRef("ship_id"), reviewed_at__gte=OuterRef("created_at"),
+    )
+    return ShipQueueDeferral.objects.filter(
+        queue_key=queue_key, revoked_at__isnull=True,
+        expires_at__gt=timezone.now(), ship__status=SHIP_STATUS_FOR[queue_key],
+    ).exclude(Exists(decided)).order_by("created_at", "id")
+
+
+def apply_queue_deferrals(queue_key, items):
+    if not queue_deferrals_enabled(queue_key):
+        return items
+    deferrals = list(active_deferrals(queue_key).values_list("ship_id", "follower_ids"))
+    if not deferrals:
+        return items
+    band = DEFERRAL_BAND_FIELDS
+    # Do not break a reviewer's rejected-first priority band, either.
+    if "rejected_by_you" in items.query.annotations:
+        band = ("rejected_by_you", *band)
+    rows = list(items.values_list("id", *band))
+    adjusted = defer_rows(rows, deferrals)
+    if adjusted == rows:
+        return items
+    return items.order_by(Case(
+        *[When(pk=row[0], then=Value(i)) for i, row in enumerate(adjusted)],
+        default=Value(len(adjusted)), output_field=IntegerField(),
+    ))
+
+
+def can_defer(request, queue_key):
+    return (
+        queue_deferrals_enabled(queue_key)
+        and request.user.has_perm("atlantis_site.organizer")
+        and not getattr(request, "impersonator", None)
+    )
+
+
+@require_POST
+@staff_member_required
+def review_queue_deferral(request, queue_key, item_id):
+    if not queue_deferrals_enabled(queue_key):
+        return HttpResponseNotFound()
+    if not can_defer(request, queue_key):
+        return HttpResponseForbidden()
+    action = request.POST.get("action")
+    reason = request.POST.get("reason", "").strip()
+    if action not in {"defer", "undo"} or (action == "defer" and not 0 < len(reason) <= 240):
+        return HttpResponseBadRequest("A reason is required to defer a ship (up to 240 characters).")
+    queue = QUEUES[queue_key]
+    with transaction.atomic():
+        ship = get_object_or_404(Ship.objects.select_for_update(), pk=item_id)
+        existing = ShipQueueDeferral.objects.filter(ship=ship, queue_key=queue_key).first()
+        if action == "undo":
+            if existing and existing.revoked_at is None:
+                existing.revoked_at = timezone.now()
+                existing.revoked_by = request.user
+                existing.save(update_fields=["revoked_at", "revoked_by"])
+                record_audit(request, "queue_deferral_undone", target=f"Ship #{ship.pk}",
+                             metadata={"queue": queue_key, "deferral_id": existing.pk})
+                messages.success(request, "Queue deferral removed.")
+            return redirect(queue.detail_url(ship.pk))
+        if existing:
+            messages.info(request, "This ship has already been deferred at this desk.")
+            return redirect(queue.detail_url(ship.pk))
+        if ship.status != SHIP_STATUS_FOR[queue_key] or ship.project.owner_id == request.user.id:
+            return HttpResponseBadRequest("This ship cannot be deferred at this desk.")
+        holder = claim_holder(queue_key, ship.pk)
+        if holder and holder.get("user_id") != request.user.id:
+            return HttpResponseBadRequest("Another reviewer is working on this ship.")
+        # Snapshot the current global queue, not the organizer's personal
+        # rejected-first order or an arbitrary narrowed/sorted desk.
+        rows = list(exclude_held_back(queue_key, queue.pending()).values_list("id", *DEFERRAL_BAND_FIELDS))
+        followers = next_followers(rows, ship.pk)
+        if not followers:
+            messages.info(request, "No eligible ships follow this one in its priority band.")
+            return redirect(queue.detail_url(ship.pk))
+        deferral = ShipQueueDeferral.objects.create(
+            ship=ship, queue_key=queue_key, follower_ids=followers,
+            created_by=request.user, reason=reason, expires_at=timezone.now() + DEFERRAL_TTL,
+        )
+        record_audit(request, "queue_deferral_created", target=f"Ship #{ship.pk}",
+                     metadata={"queue": queue_key, "deferral_id": deferral.pk, "places": len(followers)})
+        messages.success(request, f"Deferred behind {len(followers)} waiting ships (at most 24 hours).")
+    release_claim(request.user)
+    return redirect(queue.dash)
 
 
 QUEUES = {
@@ -1297,9 +1399,20 @@ def review_context(request, queue_key, item, claimable=True, waiting_since=None,
     if forward_query:
         next_url = f"{next_url}?{forward_query}"
 
+    deferral = None
+    deferral_url = None
+    if can_defer(request, queue_key) and item.project.owner_id != request.user.id:
+        existing = ShipQueueDeferral.objects.filter(ship_id=item.id, queue_key=queue_key).first()
+        if existing and active_deferrals(queue_key).filter(pk=existing.pk).exists():
+            deferral = existing
+        if deferral or (not existing and claimable and position and not conflict):
+            deferral_url = reverse("review_queue_deferral", args=[queue_key, item.id])
+
     return {
         "queue": queue,
         "queue_key": queue_key,
+        "queue_deferral": deferral,
+        "queue_deferral_url": deferral_url,
         "queue_label": queue.label,
         "queue_short": queue.short,
         "queue_accent": queue.accent,

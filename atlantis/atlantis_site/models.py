@@ -609,6 +609,31 @@ class Ship(models.Model):
 		super().save(*args, **kwargs)
 
 
+class ShipQueueDeferral(models.Model):
+	"""A single bounded, reversible deferral of a waiting ship at one desk.
+
+	The actual follower IDs are recorded, not an offset that would make a
+	ship continue to lose places as new ships arrive. The original ship and
+	review timestamps, state and payout are untouched.
+	"""
+	ship = models.ForeignKey(Ship, on_delete=models.CASCADE, related_name="queue_deferrals")
+	queue_key = models.CharField(max_length=2, choices=[("t1", "T1"), ("t2", "T2")])
+	follower_ids = models.JSONField(default=list)
+	created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+")
+	reason = models.CharField(max_length=240)
+	created_at = models.DateTimeField(auto_now_add=True)
+	expires_at = models.DateTimeField(db_index=True)
+	revoked_at = models.DateTimeField(null=True, blank=True)
+	revoked_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
+
+	class Meta:
+		# At most one deferral per ship/desk, even after expiry or revocation.
+		# A ship must never get repeatedly pushed down a queue by this control.
+		constraints = [
+			models.UniqueConstraint(fields=["ship", "queue_key"], name="ship_queue_deferral_once"),
+		]
+
+
 class PrintablesUpload(models.Model):
 	"""A STEP, STL or 3MF file the owner uploaded that is byte for byte one of the files
 	on the project's Printables page, as checked against that file's ETag.
