@@ -9,7 +9,7 @@ from django.urls import reverse
 
 from ..models import PrintablesUpload, Ship
 from ..views.helpers import multipart_etag
-from .base import BaseTestCase, make_project, make_ship, make_user, message_texts
+from .base import BaseTestCase, grant_perms, make_project, make_ship, make_user, message_texts
 
 PART = 8 * 1024 * 1024
 
@@ -128,3 +128,77 @@ class UploadPrintablesFilesTests(BaseTestCase):
 		self.assertIn('id="slip-printables"', self._page())
 		self._upload(SimpleUploadedFile("body.step", b"solid"))
 		self.assertEqual(PrintablesUpload.objects.count(), 1)
+
+
+def printables_model(*files):
+	return {"id": "1", "slug": "thing", "makesCount": 0, "stls": list(files), "gcodes": [], "slas": [], "otherFiles": []}
+
+
+@override_settings(PRINTABLES_CHECK_DELAY_SECONDS=0)
+class UploadReminderTests(BaseTestCase):
+	def setUp(self):
+		super().setUp()
+		self.organizer = grant_perms(make_user("organizer", slack_id="UORG"), "organizer")
+		self.client.force_login(self.organizer)
+		self.answers = {}
+		patcher = patch("atlantis_site.views.helpers.get_model_info", side_effect=lambda model_id, fresh=False: self.answers[model_id])
+		self.lookup = patcher.start()
+		self.addCleanup(patcher.stop)
+		patcher = patch("atlantis_site.views.helpers.send_slack_dm", return_value="1.0")
+		self.dm = patcher.start()
+		self.addCleanup(patcher.stop)
+
+	def _project(self, model_id, owner, files, held=(), **kwargs):
+		project = make_project(owner, printablesUrl=f"https://www.printables.com/model/{model_id}-thing", **kwargs)
+		self.answers[model_id] = printables_model(*files)
+		for file in held:
+			PrintablesUpload.objects.create(
+				project=project, printables_file_id=file["id"], name=file["name"], etag=file["etag"],
+				size=file["fileSize"], storage_key="printables_files/x",
+			)
+		return project
+
+	def test_counts_open_projects_and_dms_each_owner_missing_files_once(self):
+		one, two, nobody = make_user("one", slack_id="U1"), make_user("two", slack_id="U2"), make_user("nobody", slack_id="")
+		a1, a2 = listed("11", "a.step", "e11-1", 5), listed("12", "a.stl", "e12-1", 5)
+		partly = self._project("101", one, [a1, a2], held=[a1])
+		b1 = listed("21", "b.3mf", "e21-1", 5)
+		self._project("102", one, [b1], held=[b1])
+		bare = self._project("103", two, [listed("31", "c.step", "e31-1", 5)])
+		self._project("104", nobody, [listed("41", "d.stl", "e41-1", 5)])
+		finalized = self._project("105", two, [listed("51", "e.step", "e51-1", 5)])
+		make_ship(finalized, status=Ship.ShipStatus.FINALIZED)
+		self._project("106", two, [listed("61", "f.step", "e61-1", 5)], locked=True)
+		self._project("107", two, [listed("71", "g.gcode", "e71-1", 5)])
+
+		self.client.post(reverse("start_printables_check"))
+		looked_up = {call.args[0] for call in self.lookup.call_args_list}
+		self.assertEqual(looked_up, {"101", "102", "103", "104", "107"})
+
+		page = self.client.get(reverse("manage_projects")).content.decode()
+		# Four projects with files to upload, one of them complete.
+		self.assertIn("<strong>25%</strong> of projects have all their files uploaded (1 of 4)", page)
+		self.assertIn("and 1 without a Slack account", page)
+		self.assertIn('name="people" value="2"', page)
+
+		# A count the organizer didn't confirm sends nothing.
+		self.client.post(reverse("remind_printables_uploads"), {"people": "3"})
+		self.dm.assert_not_called()
+
+		self.client.post(reverse("remind_printables_uploads"), {"people": "2"})
+		sent = {call.args[1]: call.args[0] for call in self.dm.call_args_list}
+		self.assertEqual(set(sent), {"U1", "U2"})
+		self.assertIn(f"https://atlantis.hackclub.com/projects/{partly.id}/#slip-printables", sent["U1"])
+		self.assertEqual(sent["U1"].count("#slip-printables"), 1)
+		self.assertIn(f"/projects/{bare.id}/#slip-printables", sent["U2"])
+		self.assertNotIn(f"/projects/{finalized.id}/", sent["U2"])
+
+		self.client.post(reverse("remind_printables_uploads"), {"people": "2"})
+		self.assertEqual(self.dm.call_count, 2)
+
+	def test_reminders_are_organizers_only(self):
+		self._project("101", make_user("one", slack_id="U1"), [listed("11", "a.step", "e11-1", 5)])
+		self.client.post(reverse("start_printables_check"))
+		self.client.force_login(make_user("someone", slack_id="U9"))
+		self.client.post(reverse("remind_printables_uploads"), {"people": "1"})
+		self.dm.assert_not_called()

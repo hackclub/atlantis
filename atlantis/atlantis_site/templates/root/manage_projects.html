@@ -50,6 +50,49 @@
         {{ step_sweep|json_script:"stepSweepInitial" }}
     </section>
 
+    <section class="step-sweep" id="fileCheck" data-status-url="{% url 'printables_check_status' %}" data-running="{{ file_check_progress.running|yesno:'1,0' }}">
+        <div class="step-sweep-head">
+            <div>
+                <h2>Printables file uploads</h2>
+                <p class="muted">Checks every project that can still upload files (not finalized, locked or deleted) for the STEP, STL and 3MF files on its Printables page, then shows how many have uploaded all of them here. Owners still missing files can be DM'd a link to each project's upload box, once per check.</p>
+            </div>
+            <form method="POST" action="{% url 'start_printables_check' %}"{% if file_check_progress.running %} hidden{% endif %}>
+                {% csrf_token %}
+                <button type="submit">{% if file_check %}Check again{% else %}Check Printables files{% endif %}</button>
+            </form>
+            <form method="POST" action="{% url 'cancel_printables_check' %}"{% if not file_check_progress.running %} hidden{% endif %}>
+                {% csrf_token %}
+                <button type="submit">Stop</button>
+            </form>
+        </div>
+        {% if file_check_progress.running %}
+            <div class="atl-progress">
+                <div class="atl-progress-track"><div class="atl-progress-fill" style="width: {% widthratio file_check_progress.processed file_check_progress.total 100 %}%"></div></div>
+                <span class="atl-progress-label">Checking {{ file_check_progress.processed }} of {{ file_check_progress.total }} projects</span>
+            </div>
+        {% elif file_check_summary %}
+            {% with s=file_check_summary %}
+            <p class="file-check-figure">
+                {% if s.total %}<strong>{{ s.percent }}%</strong> of projects have all their files uploaded ({{ s.complete }} of {{ s.total }}).{% else %}No project that can still upload has files on Printables.{% endif %}
+            </p>
+            <p class="muted">
+                {{ s.missing_projects }} project{{ s.missing_projects|pluralize }} still missing files, owned by {{ s.people }} {{ s.people|pluralize:"person,people" }} on Slack{% if s.people_without_slack %} and {{ s.people_without_slack }} without a Slack account{% endif %}.
+                Checked {{ file_check.finished_at|date:"M j, H:i" }}{% if file_check.cancelled %}, stopped after {{ file_check.processed }} of {{ file_check.project_ids|length }} projects{% endif %}{% if file_check.failed %}; {{ file_check.failed }} couldn't be looked up{% endif %}.
+            </p>
+            {% if file_check.reminded_at %}
+                <p class="muted">{{ file_check.reminded_people }} {{ file_check.reminded_people|pluralize:"person was,people were" }} DM'd on {{ file_check.reminded_at|date:"M j, H:i" }}. Run a new check to remind again.</p>
+            {% elif s.people %}
+                <form method="POST" action="{% url 'remind_printables_uploads' %}" class="file-check-remind"
+                      data-confirm="DM {{ s.people }} {{ s.people|pluralize:'person,people' }} asking them to upload their Printables files? Each gets one DM linking the upload box of every project of theirs still missing files." data-confirm-ok="Send {{ s.people }} DM{{ s.people|pluralize }}" data-confirm-danger>
+                    {% csrf_token %}
+                    <input type="hidden" name="people" value="{{ s.people }}">
+                    <button type="submit" class="danger">DM {{ s.people }} {{ s.people|pluralize:"person,people" }} to upload files</button>
+                </form>
+            {% endif %}
+            {% endwith %}
+        {% endif %}
+    </section>
+
     <form method="POST" action="{% url 'db_delete_projects' %}" id="bulkDeleteForm" class="bulk-actions">
         {% csrf_token %}
         <label class="checkbox-label">
@@ -227,6 +270,23 @@
         const initial = JSON.parse(document.getElementById('stepSweepInitial').textContent);
         draw(initial);
         if (initial.running) setTimeout(poll, 2000);
+    })();
+
+    // The file check runs on the server; while it does, the page reloads
+    // once it finishes so the figures are drawn from it.
+    (function () {
+        const panel = document.getElementById('fileCheck');
+        if (!panel || panel.dataset.running !== '1') return;
+        function poll() {
+            fetch(panel.dataset.statusUrl, { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+                .then((response) => response.ok ? response.json() : null)
+                .then((state) => {
+                    if (state && !state.running) window.location.reload();
+                    else setTimeout(poll, 3000);
+                })
+                .catch(() => setTimeout(poll, 5000));
+        }
+        setTimeout(poll, 3000);
     })();
 
     (function () {

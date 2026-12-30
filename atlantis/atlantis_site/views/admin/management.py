@@ -13,7 +13,7 @@ from django.utils import timezone
 import csv
 import os
 
-from ... import airtable, challenge, step_sweep, weeks
+from ... import airtable, challenge, printables_check, step_sweep, weeks
 from ...models import Journal, Permissions, Profile, Project, Ship, Timelapse
 from .shop import address_lookup
 from ..helpers import check_perms, staff_member_required, invite_to_autojoin_channels_in_background, is_valid_image_url, record_audit, normalize_printables_url, PRINTABLES_URL_MESSAGE, is_valid_editor_model_url, format_minutes, INT_FIELD_MAX, INT_FIELD_MIN, field_max_length, too_long
@@ -391,9 +391,13 @@ def manage_projects(request):
         project.status_display = status_labels.get(status, status) if status else "No ships yet"
 
     default_pfp_url = os.environ["DEFAULT_PFP"]
+    file_check = printables_check.resume_if_stale(printables_check.latest())
 
     return render(request, "root/manage_projects.html", {
         "step_sweep": sweep_progress(),
+        "file_check": file_check,
+        "file_check_progress": file_check_progress(file_check),
+        "file_check_summary": printables_check.summary(file_check),
         "projects": projects,
         "page": page,
         "default_pfp_url": default_pfp_url,
@@ -526,6 +530,75 @@ def cancel_step_sweep(request):
 @check_perms(["atlantis_site.organizer"])
 def step_sweep_status(request):
     return JsonResponse(sweep_progress())
+
+def file_check_progress(check):
+    if check is None:
+        return {"running": False}
+    return {
+        "id": check.id,
+        "running": check.finished_at is None,
+        "total": len(check.project_ids),
+        "processed": check.processed,
+        "failed": check.failed,
+    }
+
+
+@staff_member_required
+@require_POST
+@check_perms(["atlantis_site.organizer"])
+def start_printables_check(request):
+    check, started = printables_check.start(request.user)
+    if started:
+        record_audit(request, "start_printables_check", target=f"Printables file check #{check.id}", metadata={
+            "check_id": check.id,
+            "projects": len(check.project_ids),
+        })
+        messages.success(request, f"Checking {len(check.project_ids)} project(s) for Printables files.")
+    else:
+        messages.error(request, "A Printables file check is already running.")
+    return redirect("manage_projects")
+
+
+@staff_member_required
+@require_POST
+@check_perms(["atlantis_site.organizer"])
+def cancel_printables_check(request):
+    check = printables_check.current()
+    if check:
+        printables_check.cancel(check)
+        record_audit(request, "cancel_printables_check", target=f"Printables file check #{check.id}", metadata={
+            "check_id": check.id,
+            "processed": check.processed,
+        })
+        messages.success(request, "Stopped the Printables file check.")
+    return redirect("manage_projects")
+
+
+@staff_member_required
+@check_perms(["atlantis_site.organizer"])
+def printables_check_status(request):
+    return JsonResponse(file_check_progress(printables_check.resume_if_stale(printables_check.latest())))
+
+
+@staff_member_required
+@require_POST
+@check_perms(["atlantis_site.organizer"])
+def remind_printables_uploads(request):
+    check = printables_check.latest()
+    try:
+        expected = int(request.POST.get("people", ""))
+    except ValueError:
+        expected = -1
+    error = printables_check.remind(check, request.user, expected) if check else "Run a check first."
+    if error:
+        messages.error(request, error)
+    else:
+        record_audit(request, "remind_printables_uploads", target=f"Printables file check #{check.id}", metadata={
+            "check_id": check.id,
+            "people": expected,
+        })
+        messages.success(request, f"DMing {expected} people to upload their Printables files.")
+    return redirect("manage_projects")
 
 def _purge_project(project):
     """Hard-delete a project with its journals and ships. Returns audit metadata."""

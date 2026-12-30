@@ -650,6 +650,49 @@ class PrintablesUpload(models.Model):
 		return f"{self.project_id}: {self.name}"
 
 
+class PrintablesFileCheck(models.Model):
+	"""One pass over the projects that can still upload Printables files,
+	noting which STEP, STL and 3MF files each one's Printables page lists.
+	See printables_check.py.
+
+	What has been uploaded is read live against it, so the projects page's
+	figures move as owners upload without asking Printables again.
+	"""
+	started_by = models.ForeignKey(
+		User,
+		on_delete=models.PROTECT,
+		related_name="printables_file_checks",
+	)
+	started_at = models.DateTimeField(auto_now_add=True)
+	project_ids = models.JSONField(default=list)
+	processed = models.PositiveIntegerField(default=0)
+	# Printables couldn't be asked about these, so they aren't counted.
+	failed = models.PositiveIntegerField(default=0)
+	# Project id (as a string) to the [file id, etag] pairs listed for it, for
+	# projects with at least one file to upload.
+	files = models.JSONField(default=dict)
+	runner = models.CharField(max_length=32, blank=True, default="")
+	heartbeat_at = models.DateTimeField(null=True, blank=True)
+	finished_at = models.DateTimeField(null=True, blank=True)
+	cancelled = models.BooleanField(default=False)
+	# The owners missing files are DM'd at most once per check.
+	reminded_at = models.DateTimeField(null=True, blank=True)
+	reminded_by = models.ForeignKey(
+		User,
+		on_delete=models.SET_NULL,
+		null=True,
+		blank=True,
+		related_name="+",
+	)
+	reminded_people = models.PositiveIntegerField(default=0)
+
+	class Meta:
+		ordering = ["-started_at"]
+
+	def __str__(self):
+		return f"Printables file check {self.pk}: {self.processed}/{len(self.project_ids)}"
+
+
 class StepSweep(models.Model):
 	"""One pass over the T1 and T2 queues requesting changes on ships whose
 	Printables page has no STEP file. See step_sweep.py.
