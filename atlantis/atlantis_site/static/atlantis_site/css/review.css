@@ -691,12 +691,18 @@
 }
 
 /* The owner's uploaded copies of their Printables files, one row each:
-   name, size, whether it still matches Printables, and its download. */
-.root-page .rv-band-uploads {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 4px;
+   name, size, whether it still matches Printables, and its download. They
+   head the Printables files card, over its viewer. */
+.root-page .rv-printables-uploads {
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--oc-line);
 }
+
+.root-page .rv-printables-uploads .rv-band-link { white-space: normal; }
+
+/* Shift+M and Shift+P bring a card to the top of the window, clear of the
+   review bar over it. */
+.root-page details[data-jump] { scroll-margin-top: 96px; }
 
 .root-page .rv-uploads {
     margin: 0;

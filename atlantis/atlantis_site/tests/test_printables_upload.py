@@ -12,7 +12,7 @@ from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from ..models import PrintablesFileCheck, PrintablesListing, PrintablesUpload, Ship
+from ..models import PrintablesFileCheck, PrintablesListing, PrintablesUpload, Project, Ship
 from .. import printables_check
 from ..views.helpers import multipart_etag
 from .base import BaseTestCase, grant_perms, make_journal, make_project, make_ship, make_user, message_texts, ship_checklist
@@ -391,6 +391,7 @@ class ReviewPrintablesFilesTests(BaseTestCase):
 	def test_review_page_rechecks_uploads_and_only_matching_ones_download(self):
 		current, old = listed("11", "a.step", "e11-2", 5), listed("12", "b.stl", "e12-1", 5)
 		ship = self._ship("201", [current], held=[current, old])
+		Project.objects.filter(pk=ship.project_id).update(editor_model_url="editor_models/design.f3d")
 		model = printables_model(current)
 		with patch("atlantis_site.views.admin.review.get_model_info", return_value=model) as lookup, \
 				patch("atlantis_site.views.helpers._fetch_model_info", return_value=model):
@@ -403,7 +404,8 @@ class ReviewPrintablesFilesTests(BaseTestCase):
 		self.assertIn("no longer matches", page)
 		self.assertIn(reverse("review_printables_file", args=[good.id, "a.step"]), page)
 		self.assertNotIn(f"/root/printables-files/{stale.id}/", page)
-		self.assertIn('data-card="printablesfiles"', page)
+		# Below the editor file's preview, each with a Shift key to jump to.
+		self.assertLess(page.index('data-card="fusion" data-jump="m"'), page.index('data-card="printablesfiles" data-jump="p"'))
 
 		response = self.client.get(reverse("review_printables_file", args=[good.id, "a.step"]))
 		self.assertEqual(b"".join(response.streaming_content), b"solid")

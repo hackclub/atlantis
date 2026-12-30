@@ -12,6 +12,8 @@
  *   - anything with `data-mod-focus="x"` is focusable by pressing Cmd/Ctrl+x,
  *   - `data-alt-key="x"` and `data-alt-focus="x"` do the same with Alt/Option+x,
  *     for page tools whose Cmd/Ctrl letter the browser already owns,
+ *   - a card with `data-jump="x"` is opened, scrolled to and focused by
+ *     Shift+x (jumpToCard),
  *   - the primary decision is one Cmd/Ctrl+Enter away from inside any text box,
  *   - and `?` shows the reviewer what all of that is.
  *
@@ -163,6 +165,12 @@
             });
 
             var slot = card.querySelector('.rv-card-key');
+            if (slot && card.dataset.jump) {
+                var jump = document.createElement('kbd');
+                jump.textContent = '\u21E7' + card.dataset.jump.toUpperCase();
+                jump.title = 'Shift+' + card.dataset.jump.toUpperCase() + ' jumps here';
+                slot.appendChild(jump);
+            }
             if (slot && number < 9) {
                 number += 1;
                 card.dataset.cardNumber = String(number);
@@ -178,6 +186,25 @@
         if (!card) return false;
         card.open = !card.open;
         if (card.open) card.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        return true;
+    }
+
+    /*
+     * Shift+M and Shift+P go to the editor file's preview and the Printables
+     * files, wherever the page has put them: the card opens, comes to the top
+     * of the window, and takes the focus. Focus inside the viewer is what lets
+     * its own keys (full page, section, and the rest) work without the
+     * pointer over it; until the viewer is up, the card's heading has it.
+     */
+    function jumpToCard(key) {
+        var card = document.querySelector('details[data-jump="' + key + '"]');
+        if (!card) return false;
+        card.open = true;
+        card.scrollIntoView({ block: 'start', behavior: 'smooth' });
+        var frame = card.querySelector('.cad');
+        var target = frame || card.querySelector('summary');
+        if (frame && !frame.hasAttribute('tabindex')) frame.tabIndex = -1;
+        target.focus({ preventScroll: true });
         return true;
     }
 
@@ -416,6 +443,11 @@
         if (key === '?') {
             event.preventDefault();
             if (dialog) dialog.showModal();
+            return;
+        }
+
+        if (event.shiftKey && jumpToCard(key)) {
+            event.preventDefault();
             return;
         }
 

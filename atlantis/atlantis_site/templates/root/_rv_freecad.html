@@ -9,7 +9,7 @@ triangulates them in the browser. Nothing is fetched until the card is open
 and on screen. Needs the import map in _stl_loader.html.
 {% endcomment %}
 {% load static %}
-<details class="rv-card rv-card-fusion rv-card-freecad" data-card="freecad" open
+<details class="rv-card rv-card-fusion rv-card-freecad" data-card="freecad" data-jump="m" open
          data-fusion-url="{{ ship.project.freecad_preview_url }}"
          data-occt-base="https://cdn.jsdelivr.net/npm/occt-import-js@0.0.23/dist/">
     <summary>
