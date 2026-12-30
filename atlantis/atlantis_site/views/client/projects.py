@@ -891,6 +891,7 @@ def project_detail(request, project_id):
         "ship_checklist": SHIP_CHECKLIST,
         "printablesData": printablesData,
         "uploadable_files": uploadable_files,
+        "printables_upload_max_files": PRINTABLES_UPLOAD_MAX_FILES,
         "allowed_editors": ALLOWED_EDITORS,
         # Feeds the file picker's accept list only, never any visible copy, so
         # the unadvertised extensions can be selectable without being named.

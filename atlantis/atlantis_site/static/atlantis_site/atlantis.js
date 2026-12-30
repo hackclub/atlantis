@@ -305,7 +305,8 @@
      *
      *   data-upload  files go up with a progress bar, and a file that's
      *                over its input's `data-max-mb` is turned away before a
-     *                byte is sent, instead of after the whole thing.
+     *                byte is sent, instead of after the whole thing. So is a
+     *                pick of more files than the input's `data-max-files`.
      *   data-ajax    a small change that shouldn't reload the page. With
      *                `data-ajax-swap="#id"` the element is replaced by the
      *                `html` the view returns; without it the page follows
@@ -333,6 +334,13 @@
             }
         }
         return null;
+    }
+
+    function tooManyFiles(form) {
+        return Array.prototype.find.call(form.elements, function (el) {
+            return el.type === 'file' && el.dataset.maxFiles && el.files
+                && el.files.length > parseInt(el.dataset.maxFiles, 10);
+        }) || null;
     }
 
     function formBytes(form) {
@@ -419,6 +427,13 @@
             toast('"' + big.file.name + '" is too big. The limit is '
                 + big.field.dataset.maxMb + ' MB.', 'bad');
             big.field.focus();
+            return;
+        }
+        var crowded = tooManyFiles(form);
+        if (crowded) {
+            toast('You chose ' + crowded.files.length + ' files. Upload at most '
+                + crowded.dataset.maxFiles + ' at a time.', 'bad');
+            crowded.focus();
             return;
         }
 
