@@ -24,7 +24,7 @@ import mimetypes
 import secrets
 
 from ...models import (
-    Project, Ship, Journal, Timelapse, ALLOWED_EDITORS, EDITOR_FILE_EXTENSIONS, EDITOR_ARCHIVE_EXTENSIONS, UNLISTED_EDITOR_EXTENSIONS, LINKABLE_EDITORS
+    Project, Ship, Journal, Timelapse, PrintablesUpload, ALLOWED_EDITORS, EDITOR_FILE_EXTENSIONS, EDITOR_ARCHIVE_EXTENSIONS, UNLISTED_EDITOR_EXTENSIONS, LINKABLE_EDITORS
 )
 from ... import activity, challenge, lapse, lookout
 from ...checklists import SHIP_CHECKLIST, unticked, unticked_message
@@ -33,7 +33,7 @@ from ..admin.queue import review_links_for_project
 from .timelapse import _apply_session_payload
 from ..helpers import (
     is_valid_printables_url, normalize_printables_url, printables_model_id, PRINTABLES_URL_MESSAGE,
-    is_valid_editor_model_url, get_model_info, printables_has_step, PrintablesModelMissing, validate_file_size,
+    is_valid_editor_model_url, get_model_info, printables_has_step, printables_files_of_type, UPLOADABLE_FILE_TYPES, multipart_etag, printables_listing_complete, printables_required_files, prune_expired_uploads, printables_missing_uploads, PrintablesModelMissing, validate_file_size,
     sniff_image_extension, random_storage_key,
     notify_followers, rate_limit, fetch_aware, wants_json, run_in_background, tracked_minutes_for_journals, format_minutes,
     can_bypass_ship_requirements, ship_block_reason, field_max_length, fit, too_long,
@@ -465,6 +465,141 @@ def update_editor_model(request, project_id):
     return redirect("project_detail", project_id=project_id)
 
 
+def printables_upload_problem(project):
+    """Why a reship is held for Printables files not uploaded yet, or "".
+
+    Asks Printables afresh, and first deletes the uploads its page no longer
+    has, so a file changed there has to be uploaded again. A lookup that
+    fails or comes back incomplete holds the reship and deletes nothing.
+    """
+    model_id = printables_model_id(project.printablesUrl)
+    if not model_id:
+        return ""
+    try:
+        model = get_model_info(model_id, fresh=True)
+    except PrintablesModelMissing:
+        return "Printables can't find the model your Printables URL links to."
+    except Exception:
+        return "We couldn't reach Printables to check your uploaded files. Try again in a minute."
+    if not printables_listing_complete(model):
+        return "We couldn't read your whole Printables file list. Try again in a minute."
+    prune_expired_uploads(project, model)
+    return missing_uploads_message(printables_missing_uploads(project, model))
+
+
+def missing_uploads_message(missing):
+    if not missing:
+        return ""
+    names = ", ".join(file["name"] for file in missing[:5])
+    more = f" and {len(missing) - 5} more" if len(missing) > 5 else ""
+    return (
+        "Upload the files from your Printables page before you reship. "
+        f"Still missing: {names}{more}."
+    )
+
+
+# The most files one upload takes, so one post can't hash without end.
+PRINTABLES_UPLOAD_MAX_FILES = 20
+
+
+@fetch_aware
+@login_required
+@require_POST
+@rate_limit("upload_printables_files", 3)
+def upload_printables_files(request, project_id):
+    """Keep the owner's copies of the STEP, STL and 3MF files on their
+    Printables page.
+
+    Each upload is kept only when its bytes are one of those files: its S3
+    ETag and size have to equal what Printables lists for one of those files
+    on the model. Anything else is turned away, so what is stored is exactly what
+    was published.
+    """
+    project = get_object_or_404(request.user.projects, id=project_id, deleted=False)
+    back = redirect("project_detail", project_id=project_id)
+
+    if project.locked:
+        messages.error(request, "You cannot edit a locked project.")
+        return back
+    if not settings.ALLOW_JOURNALING:
+        messages.error(request, "File uploads are currently disabled.")
+        return back
+
+    uploads = request.FILES.getlist("files")
+    if not uploads:
+        messages.error(request, "Choose the files to upload.")
+        return back
+    if len(uploads) > PRINTABLES_UPLOAD_MAX_FILES:
+        messages.error(request, f"Upload at most {PRINTABLES_UPLOAD_MAX_FILES} files at a time.")
+        return back
+
+    model_id = printables_model_id(project.printablesUrl)
+    if not model_id:
+        messages.error(request, "Add your Printables URL before uploading its files.")
+        return back
+    # Fresh, so a file published a minute ago can be matched.
+    try:
+        model = get_model_info(model_id, fresh=True)
+    except PrintablesModelMissing:
+        messages.error(request, "Printables can't find the model your Printables URL links to.")
+        return back
+    except Exception:
+        messages.error(request, "We couldn't reach Printables to check your files. Try again in a minute.")
+        return back
+
+    # Copies of files since changed or removed on Printables go.
+    for name in prune_expired_uploads(project, model):
+        messages.info(request, f"{name} changed on Printables, so your old copy was removed.")
+
+    # Keyed by content: two files published with the same bytes share a key.
+    published = {}
+    for file in printables_required_files(model):
+        published.setdefault((file["etag"], file["fileSize"]), []).append(file)
+    if not published:
+        messages.error(request, "Your Printables page has no STEP, STL or 3MF file to match.")
+        return back
+
+    for upload in uploads:
+        if not validate_file_size(upload, 500):
+            messages.error(request, f"{upload.name} is too large. Max 500MB.")
+            continue
+        matches = published.get((multipart_etag(upload), upload.size))
+        if not matches:
+            messages.error(
+                request,
+                f"{upload.name} doesn't match any of the STEP, STL or 3MF files on your "
+                "Printables page. Download the file from Printables and upload it as it is, "
+                "without re-saving, re-exporting or changing it.",
+            )
+            continue
+        held = set(project.printables_uploads.filter(etag=matches[0]["etag"]).values_list("printables_file_id", flat=True))
+        match = next((file for file in matches if file["id"] not in held), None)
+        if not match:
+            messages.info(request, f"We already have {matches[0]['name']}.")
+            continue
+
+        extension = os.path.splitext(match["name"])[1].lower()
+        key = default_storage.save(random_storage_key("printables_files", extension), upload)
+        try:
+            with transaction.atomic():
+                PrintablesUpload.objects.create(
+                    project=project,
+                    uploaded_by=request.user,
+                    printables_file_id=match["id"],
+                    name=fit(match["name"], PrintablesUpload, "name"),
+                    folder=fit(match.get("folder") or "", PrintablesUpload, "folder"),
+                    etag=match["etag"],
+                    size=match["fileSize"],
+                    storage_key=key,
+                )
+        except IntegrityError:
+            # The same file arrived twice at once; the other copy is kept.
+            default_storage.delete(key)
+        messages.success(request, f"Uploaded {match['name']}; it matches the file on Printables.")
+
+    return back
+
+
 @fetch_aware
 @login_required
 @require_POST
@@ -582,6 +717,20 @@ def project_detail(request, project_id):
                 step_problem = step_file_problem(project)
                 if step_problem:
                     ship_blockers.append({"text": step_problem})
+                # The reship gate, from the cached listing: shipping asks
+                # Printables afresh and is the one that deletes expired copies.
+                if latest_ship is not None and not resubmitting:
+                    try:
+                        listed = get_model_info(printables_model_id(project.printablesUrl))
+                    except Exception:
+                        listed = None
+                    missing = listed and printables_missing_uploads(project, listed)
+                    if missing:
+                        ship_blockers.append({
+                            "text": missing_uploads_message(missing),
+                            "slip": "slip-printables",
+                            "action": "upload the files",
+                        })
             if not project.editor_model_url:
                 ship_blockers.append({
                     "text": "You need to upload or link your editor model before you can ship.",
@@ -623,7 +772,24 @@ def project_detail(request, project_id):
             printablesData = get_model_info(printables_id)
         except Exception:
             pass
-    
+
+    # The owner's checklist of the uploadable files on Printables, each marked
+    # with whether we hold that version of it.
+    uploadable_files = []
+    if is_owner and not project.locked and printablesData.get("id"):
+        held = set(project.printables_uploads.values_list("printables_file_id", "etag"))
+        uploadable_files = sorted(
+            (
+                {
+                    "name": file["name"],
+                    "folder": file.get("folder") or "",
+                    "held": (file["id"], file.get("etag")) in held,
+                }
+                for file in printables_files_of_type(printablesData, UPLOADABLE_FILE_TYPES)
+            ),
+            key=lambda file: (file["folder"].lower(), file["name"].lower()),
+        )
+
     def get_latest_feedback(ship):
         # Each tier's latest review, picked from the prefetched reviews.
         # Only returns carry a T3 note; an approval's is always blank.
@@ -723,6 +889,7 @@ def project_detail(request, project_id):
         "ship_disabled_reason": ship_disabled_reason,
         "ship_checklist": SHIP_CHECKLIST,
         "printablesData": printablesData,
+        "uploadable_files": uploadable_files,
         "allowed_editors": ALLOWED_EDITORS,
         # Feeds the file picker's accept list only, never any visible copy, so
         # the unadvertised extensions can be selectable without being named.
@@ -1197,6 +1364,13 @@ def ship_project(request, project_id):
     if step_problem:
         messages.error(request, step_problem)
         return redirect("project_detail", project_id=project_id)
+    # A reship (not a first ship, nor a sent-back ship resubmitted) needs the
+    # Printables files uploaded, as they are on Printables now.
+    if latest_ship is not None and not resubmitting:
+        upload_problem = printables_upload_problem(project)
+        if upload_problem:
+            messages.error(request, upload_problem)
+            return redirect("project_detail", project_id=project_id)
     # DEBUG-only, organizer-only: skip the journal and tracked-time gates so the
     # rest of the pipeline can be exercised without hours of real recording.
     bypass_requirements = can_bypass_ship_requirements(request.user)

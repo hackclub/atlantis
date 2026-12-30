@@ -99,6 +99,17 @@ everything a reader needs, with none of the owner's editing.
             });
 
             window.atlantisSlip = { open, close, layer, setOpener: (el) => { opener = el; } };
+
+            // A slip marked data-hash-open can be linked to: the page opens it
+            // when its URL ends in #<slip id>. Only marked ones, since some
+            // slips need setting up by the click that opens them.
+            function openFromHash() {
+                const id = decodeURIComponent(window.location.hash.slice(1));
+                const slip = id && slips.find((s) => s.id === id && s.hasAttribute('data-hash-open'));
+                if (slip) open(slip.id);
+            }
+            window.addEventListener('hashchange', openFromHash);
+            openFromHash();
         })();
 
         // ---- the reviewer's note, in full ----

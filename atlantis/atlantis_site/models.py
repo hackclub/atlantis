@@ -609,6 +609,101 @@ class Ship(models.Model):
 		super().save(*args, **kwargs)
 
 
+class PrintablesUpload(models.Model):
+	"""A STEP, STL or 3MF file the owner uploaded that is byte for byte one of the files
+	on the project's Printables page, as checked against that file's ETag.
+
+	Kept so the published files can be sliced later from our own copy. A file
+	changed or removed on Printables no longer matches, and its row and stored
+	copy are deleted the next time Printables is asked in full (an upload, a
+	reship, or the organizers' file check); see prune_expired_uploads.
+	"""
+	project = models.ForeignKey(
+		Project,
+		on_delete=models.CASCADE,
+		related_name="printables_uploads",
+	)
+	uploaded_by = models.ForeignKey(
+		User,
+		on_delete=models.SET_NULL,
+		null=True,
+		related_name="printables_uploads",
+	)
+	uploaded_at = models.DateTimeField(auto_now_add=True)
+	# The Printables file it matched, as Printables listed it at upload time.
+	printables_file_id = models.CharField(max_length=32)
+	name = models.CharField(max_length=255)
+	folder = models.CharField(max_length=255, blank=True, default="")
+	etag = models.CharField(max_length=64)
+	size = models.BigIntegerField()
+	# Object key in the bucket (see random_storage_key).
+	storage_key = models.CharField(max_length=2048)
+
+	class Meta:
+		constraints = [
+			models.UniqueConstraint(
+				fields=["project", "printables_file_id", "etag"],
+				name="printables_upload_once_per_file_version",
+			),
+		]
+
+	def __str__(self):
+		return f"{self.project_id}: {self.name}"
+
+
+class PrintablesFileCheck(models.Model):
+	"""One pass over the projects that can still upload Printables files,
+	noting which STEP, STL and 3MF files each one's Printables page lists.
+	See printables_check.py.
+
+	What has been uploaded is read live against it, so the projects page's
+	figures move as owners upload without asking Printables again.
+	"""
+	started_by = models.ForeignKey(
+		User,
+		on_delete=models.PROTECT,
+		related_name="printables_file_checks",
+	)
+	started_at = models.DateTimeField(auto_now_add=True)
+	project_ids = models.JSONField(default=list)
+	processed = models.PositiveIntegerField(default=0)
+	# Printables couldn't be asked about these, so they aren't counted.
+	failed = models.PositiveIntegerField(default=0)
+	# Project id (as a string) to the [file id, etag] pairs listed for it, for
+	# projects with at least one file to upload.
+	files = models.JSONField(default=dict)
+	runner = models.CharField(max_length=32, blank=True, default="")
+	heartbeat_at = models.DateTimeField(null=True, blank=True)
+	finished_at = models.DateTimeField(null=True, blank=True)
+	cancelled = models.BooleanField(default=False)
+	# The owners missing files are DM'd at most once per check.
+	reminded_at = models.DateTimeField(null=True, blank=True)
+	reminded_by = models.ForeignKey(
+		User,
+		on_delete=models.SET_NULL,
+		null=True,
+		blank=True,
+		related_name="+",
+	)
+	reminded_people = models.PositiveIntegerField(default=0)
+	# The reminder DMs, sent one at a time on a thread of their own: who gets
+	# one ([user id, Slack id, [[project id, title], ...]]), and how far along.
+	# reminders_sent is moved past a person before their DM goes, so a run
+	# that dies mid-send can skip one person but never DMs anyone twice.
+	reminder_recipients = models.JSONField(default=list)
+	reminders_sent = models.PositiveIntegerField(default=0)
+	reminders_failed = models.PositiveIntegerField(default=0)
+	reminder_runner = models.CharField(max_length=32, blank=True, default="")
+	reminder_heartbeat_at = models.DateTimeField(null=True, blank=True)
+	reminders_finished_at = models.DateTimeField(null=True, blank=True)
+
+	class Meta:
+		ordering = ["-started_at"]
+
+	def __str__(self):
+		return f"Printables file check {self.pk}: {self.processed}/{len(self.project_ids)}"
+
+
 class StepSweep(models.Model):
 	"""One pass over the T1 and T2 queues requesting changes on ships whose
 	Printables page has no STEP file. See step_sweep.py.

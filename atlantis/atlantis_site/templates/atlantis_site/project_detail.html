@@ -94,6 +94,9 @@
                         {% if is_owner and not project.locked %}
                             <div class="page-actions--minor">
                                 <button type="button" class="ink-link js-slip" data-slip="slip-model">{% if project.editor_model_url %}replace{% else %}upload{% endif %} editor file</button>
+                                {% if uploadable_files %}
+                                    <button type="button" class="ink-link js-slip" data-slip="slip-printables">upload printables files</button>
+                                {% endif %}
                             </div>
                         {% endif %}
                     </div>
@@ -344,6 +347,29 @@
                 </div>
             </form>
         </div>
+
+        {% if uploadable_files %}
+        <div class="slip" id="slip-printables" data-hash-open hidden>
+            <h2>Printables files</h2>
+            <p>To help us review your project faster, download the STEP and printable files from Printables and upload them here. The files should match the ones on the Printables page exactly, otherwise you won't be able to upload them here. We will be prioritising projects with uploaded files as it helps us review faster.</p>
+            <ul class="slip-blockers">
+                {% for file in uploadable_files %}
+                    <li><span class="slip-blocker-text">{% if file.held %}&#10003;{% else %}&ndash;{% endif %} {% if file.folder %}{{ file.folder }}/{% endif %}{{ file.name }}{% if file.held %} <span class="dim">uploaded</span>{% endif %}</span></li>
+                {% endfor %}
+            </ul>
+            <form action="{% url 'upload_printables_files' project.id %}" method="post" enctype="multipart/form-data" data-upload>
+                {% csrf_token %}
+                <label>
+                    .step, .stp, .stl or .3mf, max 500MB each
+                    <input type="file" name="files" accept=".step,.stp,.stl,.3mf" multiple data-max-mb="500" required>
+                </label>
+                <div class="slip-actions">
+                    <button type="button" data-close>Cancel</button>
+                    <button type="submit">Upload</button>
+                </div>
+            </form>
+        </div>
+        {% endif %}
 
         {% if not can_ship %}
         {% comment %}

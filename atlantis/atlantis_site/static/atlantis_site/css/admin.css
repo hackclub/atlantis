@@ -610,6 +610,9 @@
 .root-page .step-sweep form { flex: none; }
 
 .root-page .step-sweep .atl-progress { margin-top: 12px; }
+.root-page .step-sweep .file-check-figure { margin: 10px 0 4px; }
+.root-page .step-sweep .file-check-figure strong { font-size: 1.4em; }
+.root-page .step-sweep .file-check-remind { margin-top: 10px; }
 .root-page .step-sweep .atl-progress.is-done .atl-progress-fill { background: var(--oc-good); }
 
 .root-page .bulk-actions {
