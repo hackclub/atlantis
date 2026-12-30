@@ -893,6 +893,32 @@
     margin-top: 4px;
 }
 
+/* The users page's reason prompt before impersonating: the field under its
+   label, the width of the dialog. */
+.root-page #impersonatePopup {
+    width: min(92vw, 480px);
+}
+
+.root-page #impersonatePopup form {
+    display: grid;
+    gap: 14px;
+}
+
+.root-page #impersonatePopup p {
+    margin: 0;
+}
+
+.root-page #impersonatePopup label {
+    display: grid;
+    gap: 6px;
+}
+
+.root-page #impersonatePopup textarea {
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
+}
+
 .root-page .group-selector legend {
     color: var(--oc-ink-2);
     font-size: 14px;

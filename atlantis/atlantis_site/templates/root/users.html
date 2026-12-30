@@ -104,6 +104,11 @@
                                 data-address-none="No address on file for this user."
                                 data-address-confirm="View {{ user.hackclub_profile.slack_username|default:user.username }}'s address? It's fetched live from Hack Club identity, and the lookup is recorded in the audit log.">address</button>
                         {% endif %}
+                        {% if user.id != request.user.id %}
+                        <button type="button" class="open-impersonate link-button"
+                                data-url="{% url 'start_impersonation' user.id %}"
+                                data-username="{{ user.hackclub_profile.slack_username|default:user.username }}">impersonate</button>
+                        {% endif %}
                     </td>
                 </tr>
                 {% endfor %}
@@ -168,6 +173,22 @@
             </div>
         </form>
     </dialog>
+
+    <dialog id="impersonatePopup">
+        <form method="POST" id="impersonateForm" action="">
+            {% csrf_token %}
+            <h3 id="impersonatePopupTitle">Impersonate</h3>
+            <p class="muted">For up to an hour you'll see the site as they do and anything you do is done as them, with their permissions. The reason is shown while you're impersonating, and every change you make is kept in the audit log under your name.</p>
+            <label>
+                Reason
+                <textarea id="impersonateReason" name="reason" rows="3" maxlength="500" required placeholder="Why you need to see their account"></textarea>
+            </label>
+            <div class="modal-actions">
+                <button type="button" id="cancelImpersonate">Cancel</button>
+                <button type="submit">Impersonate</button>
+            </div>
+        </form>
+    </dialog>
 </div>
 
 {% include "root/_address_popup.html" %}
@@ -214,6 +235,25 @@
         });
 
         if (cancelBtn) cancelBtn.addEventListener('click', () => dialog.close());
+    })();
+
+    (function () {
+        const dialog = document.getElementById('impersonatePopup');
+        const form = document.getElementById('impersonateForm');
+        const title = document.getElementById('impersonatePopupTitle');
+        const reason = document.getElementById('impersonateReason');
+
+        document.querySelectorAll('.open-impersonate').forEach((button) => {
+            button.addEventListener('click', () => {
+                form.action = button.dataset.url;
+                title.textContent = 'Impersonate ' + button.dataset.username;
+                reason.value = '';
+                dialog.showModal();
+                reason.focus();
+            });
+        });
+
+        document.getElementById('cancelImpersonate').addEventListener('click', () => dialog.close());
     })();
 
     (function () {

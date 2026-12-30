@@ -286,6 +286,10 @@ MIDDLEWARE = [
     # atlantis_site/presence.py for what it writes and how rarely.
     'atlantis_site.presence.PresenceMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
+    # Behind ban and presence, so both see the organizer rather than the user
+    # they are viewing as, and behind messages, which its refusals use. See
+    # atlantis_site/impersonation.py.
+    'atlantis_site.impersonation.ImpersonationMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 

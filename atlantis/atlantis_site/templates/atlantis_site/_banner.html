@@ -9,6 +9,19 @@ still needs to be able to say something later. The script dismisses each note
 on its own clock — a problem stays long enough to read — so with JavaScript off
 they simply stay.
 {% endcomment %}
+{% if request.impersonator %}
+{# Fixed to the bottom of every page while an organizer acts as someone else, so they can't lose track of whose account it is. #}
+<div class="impersonation-bar" role="status">
+    <p>
+        Viewing as <strong>{{ request.user.hackclub_profile.slack_username|default:request.user.username }}</strong>
+        <span class="impersonation-reason">&middot; {{ request.impersonation.reason }}</span>
+    </p>
+    <form method="POST" action="{% url 'stop_impersonation' %}">
+        {% csrf_token %}
+        <button type="submit">Stop impersonating</button>
+    </form>
+</div>
+{% endif %}
 <div class="messages" id="message-banner" role="status" aria-live="polite">
     {% for message in messages %}
         <p class="message{% if message.level >= DEFAULT_MESSAGE_LEVELS.WARNING %} is-bad{% elif message.level == DEFAULT_MESSAGE_LEVELS.SUCCESS %} is-ok{% endif %}"{% if message.level >= DEFAULT_MESSAGE_LEVELS.WARNING %} role="alert"{% endif %}>{{ message }}</p>
