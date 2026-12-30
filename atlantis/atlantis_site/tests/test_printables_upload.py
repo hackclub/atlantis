@@ -197,8 +197,10 @@ class UploadReminderTests(BaseTestCase):
 		self.dm = patcher.start()
 		self.addCleanup(patcher.stop)
 
-	def _project(self, model_id, owner, files, held=(), **kwargs):
+	def _project(self, model_id, owner, files, held=(), shipped=True, **kwargs):
 		project = make_project(owner, printablesUrl=f"https://www.printables.com/model/{model_id}-thing", **kwargs)
+		if shipped:
+			make_ship(project, status=Ship.ShipStatus.T1_QUEUE, journal_minutes=())
 		self.answers[model_id] = printables_model(*files)
 		for file in held:
 			PrintablesUpload.objects.create(
@@ -221,6 +223,8 @@ class UploadReminderTests(BaseTestCase):
 		self._project("107", two, [listed("71", "g.gcode", "e71-1", 5)])
 		h1 = listed("81", "h.step", "e81-1", 5)
 		self._project("108", make_user("done", slack_id="U4"), [h1], held=[h1])
+		# Never shipped: not looked up, counted or DM'd.
+		self._project("109", make_user("unshipped", slack_id="U5"), [listed("91", "i.step", "e91-1", 5)], shipped=False)
 
 		self.client.post(reverse("start_printables_check"))
 		looked_up = {call.args[0] for call in self.lookup.call_args_list}
@@ -342,6 +346,16 @@ class UploadReminderTests(BaseTestCase):
 
 		# A run whose worker is alive isn't started twice.
 		self.assertFalse(printables_check.resume_reminders(check))
+
+	def test_a_stopped_check_offers_no_dms(self):
+		self._project("101", make_user("one", slack_id="U1"), [listed("11", "a.step", "e11-1", 5)])
+		self.client.post(reverse("start_printables_check"))
+		PrintablesFileCheck.objects.update(cancelled=True)
+		page = self.client.get(reverse("manage_projects")).content.decode()
+		self.assertNotIn('name="people"', page)
+		self.assertIn("stopped before it finished", page)
+		self.client.post(reverse("remind_printables_uploads"), {"people": "1"})
+		self.dm.assert_not_called()
 
 	def test_reminders_are_organizers_only(self):
 		self._project("101", make_user("one", slack_id="U1"), [listed("11", "a.step", "e11-1", 5)])

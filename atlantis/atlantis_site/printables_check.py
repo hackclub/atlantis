@@ -18,7 +18,8 @@ listing (only after a complete answer).
 Once a check has finished, the organizer can DM every owner with a project
 still missing files, once per check, so reminders go out on fresh lists.
 Finalized projects count towards the figures but are never in the DMs. A
-project counts while its owner can still upload: not deleted and not locked.
+project counts while its owner can still upload (not deleted and not locked)
+and once it has been shipped.
 """
 
 import logging
@@ -56,9 +57,13 @@ def delay_seconds():
 
 
 def open_project_ids(project_ids=None):
-	"""The projects whose owners can still upload files: not deleted or
-	locked, with a Printables link."""
-	projects = Project.objects.filter(deleted=False, locked=False).exclude(printablesUrl="")
+	"""The projects whose owners can still upload files and that have been
+	shipped at least once: not deleted or locked, with a Printables link and
+	a ship. Projects never shipped aren't checked, counted or DM'd."""
+	projects = (
+		Project.objects.filter(deleted=False, locked=False, ships__isnull=False)
+		.exclude(printablesUrl="").distinct()
+	)
 	if project_ids is not None:
 		projects = projects.filter(id__in=project_ids)
 	return set(projects.values_list("id", flat=True))
@@ -333,6 +338,10 @@ def remind(check, organizer, expected_people):
 	"""
 	if check is None or check.finished_at is None:
 		return "Wait for the check to finish first."
+	# A stopped check looked up only some projects, so the DMs would go out
+	# on stale lists for the rest.
+	if check.cancelled:
+		return "That check was stopped before it finished. Run a new check to remind owners."
 	state = summary()
 	if state["people"] != expected_people:
 		return "The number of people to DM has changed since the page loaded. Reload and confirm again."

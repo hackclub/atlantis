@@ -202,10 +202,55 @@
         card.open = true;
         card.scrollIntoView({ block: 'start', behavior: 'smooth' });
         var frame = card.querySelector('.cad');
-        var target = frame || card.querySelector('summary');
-        if (frame && !frame.hasAttribute('tabindex')) frame.tabIndex = -1;
-        target.focus({ preventScroll: true });
+        if (frame) {
+            focusable(frame);
+            frame.focus({ preventScroll: true });
+            keysFollowFocus();
+        } else {
+            card.querySelector('summary').focus({ preventScroll: true });
+        }
         return true;
+    }
+
+    /*
+     * A CAD viewer (caca) takes its keys while the pointer is over it, or
+     * while it has the keyboard focus, except focus that a click left there,
+     * which it ignores until Tab is pressed. Here a viewer that has the focus
+     * keeps its keys wherever the pointer goes, however it got the focus: a
+     * click inside it focuses it (the canvas alone can't take focus, so the
+     * viewer is made focusable), and caca is told, by the Tab it listens for,
+     * that this focus counts. Esc gives the focus back to the page once the
+     * viewer has nothing left of its own to close.
+     */
+    function focusable(frame) {
+        if (!frame.hasAttribute('tabindex')) frame.tabIndex = -1;
+    }
+
+    function keysFollowFocus() {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab' }));
+    }
+
+    function focusedViewer() {
+        var active = document.activeElement;
+        var frame = active && active.closest && active.closest('details[data-card] .cad');
+        return frame || null;
+    }
+
+    function setupViewerFocus() {
+        // After caca's own pointerdown on the viewer, which marks the click.
+        document.addEventListener('pointerdown', function (event) {
+            var frame = event.target.closest && event.target.closest('details[data-card] .cad');
+            if (!frame) return;
+            focusable(frame);
+            keysFollowFocus();
+            // The canvas's own pointer handling stops the browser focusing
+            // anything, so once the click has landed the viewer takes the
+            // focus itself, unless a control in it (a button, the search
+            // box) already has it.
+            setTimeout(function () {
+                if (!frame.contains(document.activeElement)) frame.focus({ preventScroll: true });
+            }, 0);
+        });
     }
 
     /* ------------------------------------------------------------ shortcuts */
@@ -370,6 +415,9 @@
         if (event.key === 'Escape') {
             if (dialog && dialog.open) { dialog.close(); return; }
             if (isTypingContext(event.target)) { event.target.blur(); return; }
+            // Reached only when the viewer had nothing open to close.
+            var viewer = focusedViewer();
+            if (viewer) { document.activeElement.blur(); return; }
             return;
         }
 
@@ -936,6 +984,7 @@
         // First, so everything after it reads the restored fields.
         setupDrafts();
         setupCards();
+        setupViewerFocus();
         setupChecklist();
         setupPrerequisites();
         setupCounters();
