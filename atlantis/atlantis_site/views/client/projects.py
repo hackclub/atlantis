@@ -498,8 +498,10 @@ def missing_uploads_message(missing):
     )
 
 
-# The most files one upload takes, so one post can't hash without end.
-PRINTABLES_UPLOAD_MAX_FILES = 20
+# The most files one upload takes, so one post can't hash without end. No
+# higher than DATA_UPLOAD_MAX_NUMBER_FILES (100), or Django refuses the post
+# before this view can say why.
+PRINTABLES_UPLOAD_MAX_FILES = 100
 
 
 @fetch_aware

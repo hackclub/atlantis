@@ -1,3 +1,4 @@
+import hashlib
 import io
 from datetime import timedelta
 from types import SimpleNamespace
@@ -169,15 +170,39 @@ class UploadPrintablesFilesTests(BaseTestCase):
 		self.assertIn("&ndash; plate.3mf", slip)
 		self.assertNotIn("body.gcode", slip)
 
+	def _csrf_token(self):
+		# The CSRF check is what reads the form first in production, so these
+		# posts go through it rather than the test client's exemption.
+		self.client = Client(enforce_csrf_checks=True)
+		self.client.force_login(self.owner)
+		self.client.get(reverse("project_detail", args=[self.project.id]))
+		return self.client.cookies["csrftoken"].value
+
+	def test_a_full_batch_of_files_is_read_and_kept(self):
+		count = settings.DATA_UPLOAD_MAX_NUMBER_FILES
+		contents = [f"mesh {n}".encode() for n in range(count)]
+		self.model["stls"] = [
+			listed(str(n), f"part{n}.stl", hashlib.md5(hashlib.md5(data).digest()).hexdigest() + "-1", len(data))
+			for n, data in enumerate(contents)
+		]
+		token = self._csrf_token()
+		files = [SimpleUploadedFile(f"part{n}.stl", data) for n, data in enumerate(contents)]
+
+		response = self.client.post(
+			reverse("upload_printables_files", args=[self.project.id]),
+			{"files": files}, HTTP_X_REQUESTED_WITH="XMLHttpRequest", HTTP_X_CSRFTOKEN=token,
+		)
+
+		self.assertEqual(response.status_code, 200)
+		self.assertTrue(response.json()["ok"])
+		self.assertEqual(PrintablesUpload.objects.filter(project=self.project).count(), count)
+
 	def test_more_files_than_django_reads_get_a_message_not_a_bare_400(self):
 		# Django refuses these while the CSRF check reads the form, before the
 		# view and its own limit run, so the message comes from the 400 handler.
-		self.client = Client(enforce_csrf_checks=True)
-		self.client.force_login(self.owner)
+		token = self._csrf_token()
 		url = reverse("upload_printables_files", args=[self.project.id])
 		page = reverse("project_detail", args=[self.project.id])
-		self.client.get(page)
-		token = self.client.cookies["csrftoken"].value
 		files = [SimpleUploadedFile(f"part{n}.stl", b"mesh!") for n in range(settings.DATA_UPLOAD_MAX_NUMBER_FILES + 1)]
 		too_many = "That's too many files to upload at once. Upload them in smaller batches."
 
