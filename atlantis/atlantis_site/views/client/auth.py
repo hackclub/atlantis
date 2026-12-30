@@ -1,10 +1,11 @@
 from authlib.integrations.base_client.errors import OAuthError
+from django.contrib import messages
 from django.shortcuts import redirect
 from django.contrib.auth import login, logout, get_user_model
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
 
-from ... import airtable
+from ... import airtable, impersonation
 from ...models import Profile
 from ...crypto import encrypt_token
 from ...hca import extract_verification, oauth, storable_token
@@ -152,6 +153,25 @@ def logout_view(request):
     response = redirect("/")
     response.set_cookie(FORCE_REAUTH_COOKIE, "1", max_age=60 * 60 * 24, samesite="Lax")
 
+    # Signing out signs the organizer out, so the impersonation ends with it
+    # and is logged as ending, rather than vanishing with the session.
+    impersonator = getattr(request, "impersonator", None)
+    if impersonator:
+        request.user = impersonator
+        impersonation.end(request, "logout")
+
     logout(request)
     
     return response
+
+@require_POST
+def stop_impersonation(request):
+    """Back to being the organizer. Not behind the staff checks: while
+    impersonating, request.user is the user being viewed."""
+    impersonator = getattr(request, "impersonator", None)
+    if not impersonator:
+        return redirect("dashboard")
+    request.user = impersonator
+    impersonation.end(request, "organizer")
+    messages.success(request, "Stopped impersonating.")
+    return redirect("users")

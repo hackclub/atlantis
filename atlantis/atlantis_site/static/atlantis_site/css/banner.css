@@ -224,3 +224,49 @@ form.is-busy input[type="submit"] {
     opacity: 0.55;
     transition: opacity 0.15s ease-out;
 }
+
+/* ---------------------------------------------------------- impersonation */
+
+/* While an organizer views the site as somebody else (impersonation.py). Rust
+   like a note that went wrong, and it never leaves: the one thing they must
+   not forget is whose account this is. */
+
+.impersonation-bar {
+    position: fixed;
+    left: 50%;
+    bottom: clamp(10px, 1.4vw, 22px);
+    z-index: 1100;
+    translate: -50% 0;
+    width: max-content;
+    max-width: min(94vw, 720px);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 0.45em 0.6em 0.45em 1em;
+    border-radius: 9px;
+    background-color: rgba(122, 36, 22, 0.95);
+    color: #FFE9DF;
+    font-size: clamp(13px, 0.9vw, 16px);
+    box-shadow: 0 14px 34px rgba(80, 18, 8, 0.35);
+}
+
+.impersonation-bar p {
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.impersonation-bar form {
+    margin: 0;
+    flex: none;
+}
+
+.impersonation-bar button {
+    font: inherit;
+    padding: 4px 12px;
+    border-radius: 7px;
+    border: none;
+    background: #FFE9DF;
+    color: #7A2416;
+    cursor: pointer;
+}

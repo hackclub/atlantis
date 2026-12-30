@@ -13,7 +13,7 @@ from django.utils import timezone
 import csv
 import os
 
-from ... import airtable, challenge, printables_check, step_sweep, weeks
+from ... import airtable, challenge, impersonation, printables_check, step_sweep, weeks
 from ...models import Journal, Permissions, Profile, Project, Ship, Timelapse
 from .shop import address_lookup
 from ..helpers import check_perms, staff_member_required, invite_to_autojoin_channels_in_background, is_valid_image_url, record_audit, normalize_printables_url, PRINTABLES_URL_MESSAGE, is_valid_editor_model_url, format_minutes, INT_FIELD_MAX, INT_FIELD_MIN, field_max_length, too_long
@@ -325,6 +325,39 @@ def set_user_ban(request, user_id):
 
     messages.success(request, f"{name} has been {'banned' if banned else 'unbanned'}.")
     return redirect("users")
+
+@staff_member_required
+@require_POST
+@check_perms(["atlantis_site.organizer"])
+def start_impersonation(request, user_id):
+    """Act on the site as this user, for the reason given. See
+    atlantis_site/impersonation.py."""
+    target = get_object_or_404(get_user_model(), id=user_id)
+    reason = (request.POST.get("reason") or "").strip()
+    name = getattr(getattr(target, "hackclub_profile", None), "slack_username", "") or f"User #{target.id}"
+    # Set when already acting as an organizer and switching to someone else:
+    # judged, and logged, as the real organizer.
+    impersonator = getattr(request, "impersonator", None)
+
+    problem = impersonation.refusal(impersonator or request.user, target)
+    if not problem and not reason:
+        problem = "Give a reason for impersonating them."
+    if not problem and len(reason) > impersonation.REASON_MAX_LENGTH:
+        problem = f"Keep the reason under {impersonation.REASON_MAX_LENGTH} characters."
+    if problem:
+        messages.error(request, problem)
+        return redirect("users")
+
+    if impersonator:
+        request.user = impersonator
+        impersonation.end(request, "switched")
+    record_audit(request, "start_impersonation", target=f"User #{target.id} ({name})", metadata={
+        "user_id": target.id,
+        "reason": reason,
+    })
+    impersonation.start(request, target, reason)
+    messages.info(request, f"You're now acting as {name}. Everything you do is done as them until you stop.")
+    return redirect("dashboard")
 
 @staff_member_required
 @check_perms(["atlantis_site.organizer"])

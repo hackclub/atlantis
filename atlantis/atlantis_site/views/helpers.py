@@ -708,6 +708,11 @@ def record_audits(request, action, entries):
             for field in request.FILES
         }
 
+    # Done as somebody by an organizer impersonating them (impersonation.py):
+    # the entry is the user's, like what it records, but says who it really was.
+    impersonator = getattr(request, "impersonator", None)
+    stamp = {"impersonated_by": impersonator.id} if impersonator else {}
+
     try:
         AuditLog.objects.bulk_create([
             AuditLog(
@@ -718,7 +723,7 @@ def record_audits(request, action, entries):
                 method=request.method,
                 ip_address=get_client_ip(request),
                 form_data=form_data,
-                metadata=metadata or {},
+                metadata={**(metadata or {}), **stamp},
             )
             for target, metadata in entries
         ])
