@@ -11,10 +11,11 @@ from django.contrib.auth import get_user_model
 from django.http import HttpResponseRedirect, JsonResponse
 from django.shortcuts import redirect
 from django.urls import reverse
+from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.utils.http import url_has_allowed_host_and_scheme
 from ..models import (
-    AuditLog, InternalComment, Journal, PrintablesUpload, Ship, T1, T2, T3, Timelapse, TimelapseRemoval,
+    AuditLog, InternalComment, Journal, PrintablesListing, PrintablesUpload, Ship, T1, T2, T3, Timelapse, TimelapseRemoval,
     TimelapseReview,
     ALLOWED_URL_PORTS, MAX_URL_LENGTH, PAYOUT_MULTIPLIER_DEFAULT, PEARLS_PER_HOUR,
     detect_editor, is_editor_model_file, normalize_printables_url, printables_model_id
@@ -888,7 +889,24 @@ def get_model_info(model_id: str, fresh: bool = False) -> dict:
         cache.set(cache_key, _MODEL_INFO_FAILED, MODEL_INFO_FAILURE_TTL)
         raise
     cache.set(cache_key, info, MODEL_INFO_TTL)
+    record_printables_listing(model_id, info)
     return info
+
+
+def record_printables_listing(model_id: str, model) -> None:
+    """Store the uploadable files a lookup of model_id found, for the
+    organizers' figures. model None means Printables has no such model.
+    A partial answer is never stored, and a failure to store is logged
+    rather than breaking the page that looked it up."""
+    if model is not None and not printables_listing_complete(model):
+        return
+    files = [] if model is None else [[file["id"], file["etag"]] for file in printables_required_files(model)]
+    try:
+        PrintablesListing.objects.update_or_create(
+            model_id=str(model_id), defaults={"files": files, "fetched_at": timezone.now()},
+        )
+    except Exception:
+        logger.warning("Couldn't store the Printables listing for %s", model_id, exc_info=True)
 
 
 def _fetch_model_info(model_id: str) -> dict:
