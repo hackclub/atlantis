@@ -7,9 +7,9 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.urls import reverse
 
-from ..models import PrintablesUpload
+from ..models import PrintablesUpload, Ship
 from ..views.helpers import multipart_etag
-from .base import BaseTestCase, make_project, make_user, message_texts
+from .base import BaseTestCase, make_project, make_ship, make_user, message_texts
 
 PART = 8 * 1024 * 1024
 
@@ -108,3 +108,23 @@ class UploadPrintablesFilesTests(BaseTestCase):
 		self.assertIn("&ndash; body.stl", slip)
 		self.assertIn("&ndash; plate.3mf", slip)
 		self.assertNotIn("body.gcode", slip)
+
+	def _page(self):
+		with patch("atlantis_site.views.client.projects.get_model_info", return_value=self.model):
+			return self.client.get(reverse("project_detail", args=[self.project.id])).content.decode()
+
+	def test_finalized_project_gets_no_upload_and_refuses_one(self):
+		make_ship(self.project, status=Ship.ShipStatus.FINALIZED)
+		page = self._page()
+		self.assertNotIn('id="slip-printables"', page)
+		self.assertNotIn('data-slip="slip-printables"', page)
+		response = self._upload(SimpleUploadedFile("body.step", b"solid"))
+		self.assertFalse(PrintablesUpload.objects.exists())
+		self.assertTrue(any("has been finalized" in text for text in message_texts(response)))
+
+	def test_a_reship_after_finalizing_opens_it_again(self):
+		make_ship(self.project, status=Ship.ShipStatus.FINALIZED)
+		make_ship(self.project, status=Ship.ShipStatus.T1_QUEUE)
+		self.assertIn('id="slip-printables"', self._page())
+		self._upload(SimpleUploadedFile("body.step", b"solid"))
+		self.assertEqual(PrintablesUpload.objects.count(), 1)

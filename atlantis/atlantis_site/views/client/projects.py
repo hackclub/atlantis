@@ -465,6 +465,13 @@ def update_editor_model(request, project_id):
     return redirect("project_detail", project_id=project_id)
 
 
+def latest_ship_finalized(project):
+    """Whether the project's most recent ship is finalized. A project shipped
+    again after that is open again, until its new ship is finalized too."""
+    latest = project.ships.order_by("-created_at").first()
+    return latest is not None and latest.status == Ship.ShipStatus.FINALIZED
+
+
 # The most files one upload takes, so one post can't hash without end.
 PRINTABLES_UPLOAD_MAX_FILES = 20
 
@@ -487,6 +494,9 @@ def upload_printables_files(request, project_id):
 
     if project.locked:
         messages.error(request, "You cannot edit a locked project.")
+        return back
+    if latest_ship_finalized(project):
+        messages.error(request, "This project has been finalized, so its files can't be uploaded any more.")
         return back
     if not settings.ALLOW_JOURNALING:
         messages.error(request, "File uploads are currently disabled.")
@@ -726,7 +736,9 @@ def project_detail(request, project_id):
     # The owner's checklist of the uploadable files on Printables, each marked
     # with whether we hold that version of it.
     uploadable_files = []
-    if is_owner and printablesData.get("id"):
+    # Not once the latest ship is finalized: the upload refuses those too.
+    finalized = latest_ship is not None and latest_ship.status == Ship.ShipStatus.FINALIZED
+    if is_owner and not finalized and printablesData.get("id"):
         held = set(project.printables_uploads.values_list("printables_file_id", "etag"))
         uploadable_files = sorted(
             (
