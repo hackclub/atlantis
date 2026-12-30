@@ -1,6 +1,7 @@
 // Fetching the next project ahead, on the review pages, so its CAD card opens
 // without the wait (root/_rv_prefetch.html starts it; next_project_prefetch in
-// queue.py says what to fetch).
+// queue.py says what to fetch): its CAD file, and a STEP file uploaded from
+// Printables.
 //
 // What is fetched is kept in this browser under the ship it belongs to, and
 // thrown away as soon as that ship is decided or stops being next:
@@ -192,6 +193,7 @@ function canMesh() {
 
 // Opens the file as its card will, so OpenCascade's meshes are made now and
 // kept by unc. Only the MESHED formats, and the model a zip opens on.
+// Notes a file it opened, so it is only meshed once.
 async function mesh(item, url, buffer) {
     const { uncFor } = await import('./cad.js');
     // Its OpenCascade base is the cards', which unc's keys include.
@@ -225,7 +227,10 @@ async function mesh(item, url, buffer) {
         keys = now;
     }
     const made = keys.filter((key) => !before.has(key));
-    if (made.length) record(item, (entry) => { entry.meshes = [...new Set([...entry.meshes, ...made])]; });
+    record(item, (entry) => {
+        entry.meshes = [...new Set([...entry.meshes, ...made])];
+        entry.meshed = [...new Set([...(entry.meshed || []), absolute(url)])];
+    });
 }
 
 async function prefetchFile(item, url) {
@@ -239,7 +244,9 @@ async function prefetchFile(item, url) {
         await keep(item, url, response.clone());
         buffer = await response.arrayBuffer();
     }
-    if (canMesh() && document.visibilityState === 'visible' && !readManifest()[item]?.meshes?.length) {
+    // Each file once per ship: a ship can have its editor file and a STEP
+    // file from Printables to mesh.
+    if (canMesh() && document.visibilityState === 'visible' && !readManifest()[item]?.meshed?.includes(absolute(url))) {
         await mesh(item, url, buffer);
     }
 }
@@ -255,14 +262,17 @@ function whenQuiet(run) {
 
 // Clears out what no ship on this page needs, then fetches ahead for the next
 // one once the page has loaded and gone quiet.
+// The project's own file first, then the STEP file it uploaded from
+// Printables (printables), one after the other.
 export function start() {
-    const { item, next, onshape, file } = settings();
+    const { item, next, onshape, file, printables } = settings();
     const keepers = [item, next].filter(Boolean);
     const cleared = purge(keepers);
-    if (!next || !(onshape || file)) return;
+    if (!next || !(onshape || file || printables)) return;
+    const quietly = (work) => work().catch(() => { /* the card will fetch it itself */ });
     whenQuiet(() => {
         cleared
-            .then(() => (onshape ? prefetchOnshape(next, onshape) : prefetchFile(next, file)))
-            .catch(() => { /* the card will fetch it itself */ });
+            .then(() => quietly(() => (onshape ? prefetchOnshape(next, onshape) : file ? prefetchFile(next, file) : Promise.resolve())))
+            .then(() => printables && quietly(() => prefetchFile(next, printables)));
     });
 }

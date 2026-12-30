@@ -1093,7 +1093,7 @@ class PrintablesListingTests(BaseTestCase):
 		review_lookup = self.model_info_mocks[
 			self.MODEL_INFO_TARGETS.index("atlantis_site.views.admin.review.get_model_info")
 		]
-		review_lookup.assert_called_with("1939421")
+		review_lookup.assert_called_with("1939421", fresh=True)
 
 	def test_link_is_shown_in_canonical_form(self):
 		# Links stored before saving normalised them are shown, and copied, as

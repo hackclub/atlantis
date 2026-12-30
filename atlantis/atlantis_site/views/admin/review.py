@@ -1,4 +1,4 @@
-from django.http import Http404
+from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import render, redirect, get_object_or_404
 from django.urls import reverse
 from django.views.decorators.http import require_POST
@@ -15,14 +15,15 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 import json
 
 from ...models import (
-    AirtableSubmission, AuditLog, InternalComment, Profile, Project, Ship, T1, T2, T3,
+    AirtableSubmission, AuditLog, InternalComment, PrintablesListing, PrintablesUpload, Profile, Project, Ship,
+    T1, T2, T3,
     PAYOUT_MULTIPLIER_DEFAULT, PAYOUT_MULTIPLIER_MAX, PAYOUT_MULTIPLIER_MIN,
     PAYOUT_MULTIPLIER_STEP, PEARLS_PER_HOUR, REVIEW_FEEDBACK_MAX_LENGTH, media_url,
 )
 from ...checklists import T1_CHECKLIST, T3_CHECKLIST, ticked, unticked, unticked_message
 from ...returned import APPROVED_AT, overturned_approval, return_reasons
 from ...submissions import build_generated_justification, build_override_justification, submit_ship
-from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, find_slack_message, slack_mention, record_audit, record_audits, get_model_info, printables_model_id, printables_files, printables_files_updated, printables_file_tree, printables_license_terms, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
+from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, find_slack_message, slack_mention, record_audit, record_audits, get_model_info, printables_model_id, printables_files, printables_required_files, printables_files_updated, printables_file_tree, printables_license_terms, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
 from ...challenge import brackets_for, draw_brackets, drawn_from_breakdown, release_brackets
 from .streak import record_decision
 from .queue import (
@@ -402,12 +403,16 @@ def printables_listing(ship):
 
     None when nothing is published or Printables can't be reached; the page
     says which, since a missing listing is itself something to review.
+
+    Asked afresh on every open, so the owner's uploaded copies
+    (printables_uploads) are rechecked against the files as they are on
+    Printables now.
     """
     model_id = printables_model_id(ship.project.printablesUrl)
     if not model_id:
         return None
     try:
-        model = get_model_info(model_id)
+        model = get_model_info(model_id, fresh=True)
     except Exception:
         return None
     license = model.get("license") or {}
@@ -418,7 +423,46 @@ def printables_listing(ship):
         "license": license.get("name") or "",
         "license_terms": printables_license_terms(license.get("content")),
         "files": printables_file_tree(printables_files(model)),
+        "model": model,
     }
+
+def printables_uploads(ship, printables):
+    """The owner's uploaded copies of their Printables files, each rechecked
+    against the listing the page just fetched: `matches` when its ETag is the
+    one Printables gives that file now. Without a listing (Printables
+    couldn't be reached) nothing is rechecked and `matches` is None.
+
+    Only matching copies get a download link and go in the file viewer."""
+    uploads = list(ship.project.printables_uploads.order_by("folder", "name"))
+    current = None
+    if printables is not None and printables.get("model") is not None:
+        current = {(file["id"], file["etag"]) for file in printables_required_files(printables["model"])}
+    rows = []
+    for upload in uploads:
+        matches = None if current is None else (upload.printables_file_id, upload.etag) in current
+        rows.append({
+            "name": upload.name,
+            "path": f"{upload.folder}/{upload.name}" if upload.folder else upload.name,
+            "size": upload.size,
+            "matches": matches,
+            "url": reverse("review_printables_file", args=[upload.id, upload.name]) if matches is not False else "",
+        })
+    return rows
+
+
+def printables_context(ship, printables):
+    """The Printables part of a review page: the listing, the uploaded copies
+    rechecked against it, and the ones the Printables files card shows."""
+    uploads = printables_uploads(ship, printables)
+    return {
+        "printables": printables,
+        "printables_uploads": uploads,
+        "printables_viewable": [
+            {"path": upload["path"], "size": upload["size"], "url": upload["url"]}
+            for upload in uploads if upload["url"]
+        ],
+    }
+
 
 def can_roll_back(user):
     return any(user.has_perm(perm) for perm in ROLLBACK_PERMS)
@@ -481,7 +525,7 @@ def review_project(request, ship_id):
         "timeline": timeline,
         "review_history": review_history,
         "hasMake": hasMake,
-        "printables": printables,
+        **printables_context(ship, printables),
         "owner": owner,
         # The same figure the header strip shows, already summed there.
         "logged_time": subject["approved"],
@@ -806,7 +850,7 @@ def ysws_review_project(request, ship_id):
         "siblings": sibling_reviews(ship, review_history),
         "journal_stats": journal_stats(journals),
         "preflight": preflight_checks(ship, subject, owner),
-        "printables": printables_listing(ship),
+        **printables_context(ship, printables_listing(ship)),
         "can_lock": has_any_perm(request.user, LOCK_PERMS),
         "can_flag": has_any_perm(request.user, FLAG_PERMS),
         "flag_reason_max": FLAG_REASON_MAX_LENGTH,
@@ -1127,7 +1171,7 @@ def fraud_review_project(request, ship_id):
         "siblings": sibling_reviews(ship, review_history),
         "journal_stats": journal_stats(journals),
         "preflight": preflight_checks(ship, subject, owner),
-        "printables": printables_listing(ship),
+        **printables_context(ship, printables_listing(ship)),
         "can_lock": has_any_perm(request.user, LOCK_PERMS),
         "can_flag": has_any_perm(request.user, FLAG_PERMS),
         "flag_reason_max": FLAG_REASON_MAX_LENGTH,
@@ -1709,3 +1753,34 @@ def lock_projects(request):
     else:
         messages.info(request, "All selected projects were already locked or no longer exist")
     return safe_redirect_back(request)
+
+
+@staff_member_required
+@check_perms(T1_VIEW_PERMS)
+def review_printables_file(request, upload_id, name=""):
+    """An owner's uploaded copy of one of their Printables files, for the
+    review pages' download links and file viewer, under the name it has on
+    Printables. Refused once the stored listing (which opening a review page
+    refreshes) shows a different version of the file, or no such file."""
+    upload = get_object_or_404(PrintablesUpload.objects.select_related("project"), id=upload_id)
+    model_id = printables_model_id(upload.project.printablesUrl)
+    listing = PrintablesListing.objects.filter(model_id=model_id).first() if model_id else None
+    if listing is not None and [upload.printables_file_id, upload.etag] not in listing.files:
+        raise Http404("That copy no longer matches the file on Printables.")
+    if request.method == "HEAD":
+        response = HttpResponse(content_type="application/octet-stream")
+        response["Content-Length"] = str(upload.size)
+    else:
+        try:
+            file = default_storage.open(upload.storage_key)
+            file.read(1)
+            file.seek(0)
+        except Exception:
+            raise Http404
+        response = FileResponse(
+            file, as_attachment=True, filename=upload.name, content_type="application/octet-stream",
+        )
+    # Never rendered, whatever it holds; kept briefly by this browser only.
+    response["Content-Security-Policy"] = "default-src 'none'; sandbox"
+    response["Cache-Control"] = "private, max-age=3600"
+    return response

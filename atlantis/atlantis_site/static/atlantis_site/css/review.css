@@ -690,6 +690,41 @@
     color: var(--oc-ink);
 }
 
+/* The owner's uploaded copies of their Printables files, one row each:
+   name, size, whether it still matches Printables, and its download. */
+.root-page .rv-band-uploads {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+}
+
+.root-page .rv-uploads {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    max-height: 240px;
+    overflow-y: auto;
+}
+
+.root-page .rv-uploads li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 0;
+    font-size: 12px;
+    color: var(--oc-ink);
+}
+
+.root-page .rv-uploads .rv-upload-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.root-page .rv-uploads .rv-band-sub { margin-top: 0 !important; flex: none; }
+.root-page .rv-uploads .rv-btn { margin-left: auto; flex: none; }
+
 /* The listing's files as a folder tree, scrolling past about a dozen rows so
    a model with a hundred parts doesn't push the record off the screen. */
 .root-page .rv-band-printables { align-items: stretch; }

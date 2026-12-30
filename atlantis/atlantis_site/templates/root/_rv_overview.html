@@ -175,6 +175,37 @@
         </div>
     {% endif %}
 
+    {% if ship.project.printablesUrl %}
+        {% comment %}
+        The owner's copies of their Printables files. Each was rechecked against
+        Printables when this page opened: only one whose ETag is still the
+        file's gets a download, and those are what the viewer below shows.
+        {% endcomment %}
+        <div class="rv-band rv-band-uploads">
+            <p class="rv-band-label">Uploaded Printables files ({{ printables_uploads|length }})</p>
+            {% if printables_uploads %}
+                <ul class="rv-uploads">
+                    {% for upload in printables_uploads %}
+                        <li>
+                            <span class="rv-upload-name">{{ upload.path }}</span>
+                            <span class="rv-band-sub">{{ upload.size|filesizeformat }}</span>
+                            {% if upload.matches %}
+                                <span class="rv-chip rv-chip-good" title="Its ETag is the one Printables gives this file now">matches Printables</span>
+                            {% elif upload.matches is None %}
+                                <span class="rv-chip rv-chip-quiet" title="Printables couldn't be reached to recheck it">not rechecked</span>
+                            {% else %}
+                                <span class="rv-chip rv-chip-bad" title="The file has changed or gone on Printables since">no longer matches</span>
+                            {% endif %}
+                            {% if upload.url %}<a class="rv-btn rv-btn-sm" href="{{ upload.url }}" download>Download</a>{% endif %}
+                        </li>
+                    {% endfor %}
+                </ul>
+            {% else %}
+                <span class="rv-band-link is-no">none uploaded</span>
+            {% endif %}
+        </div>
+    {% endif %}
+
     <div class="rv-band rv-band-siblings">
         <span class="rv-band-label">Reviews</span>
         {% for tier in siblings %}
@@ -198,4 +229,7 @@
 {% endif %}
 {% if ship.project.zip_preview_url %}
     {% include "root/_rv_zip.html" %}
+{% endif %}
+{% if printables_viewable %}
+    {% include "root/_rv_printables_files.html" %}
 {% endif %}
