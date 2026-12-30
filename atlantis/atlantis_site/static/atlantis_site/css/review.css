@@ -2901,6 +2901,30 @@
 
 /* ---------- CAD previews ---------- */
 
+/* Which viewer has the keyboard, for its keys (F, S, O, E, I) and after
+   Shift+M or Shift+P: the card around it takes a quiet tide edge and glow,
+   in place of the browser's bright outline on the viewer itself, which the
+   card's overflow:hidden cut off at the top and bottom. The ring sits on the
+   card, outside what it clips, and the evidence column's padding leaves it
+   room. A click inside the viewer counts too, as its keys then work. */
+.root-page .rv-card-fusion .cad:focus,
+.root-page .rv-card-fusion .cad:focus-visible,
+.root-page details[data-jump] > summary:focus-visible {
+    outline: none;
+}
+
+.root-page .rv-card-fusion:has(.cad:focus-within),
+.root-page details[data-jump]:has(> summary:focus-visible) {
+    border-color: color-mix(in srgb, var(--oc-tide) 55%, var(--oc-line));
+    box-shadow: var(--oc-shadow), 0 0 0 3px color-mix(in srgb, var(--oc-tide) 18%, transparent);
+    transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.root-page .rv-card-fusion:has(.cad:focus-within) > summary .rv-card-title,
+.root-page details[data-jump]:has(> summary:focus-visible) > summary .rv-card-title {
+    color: var(--oc-tide-2);
+}
+
 /* The viewer's layout comes with it (viewer.css in the @arcaege/caca package).
    These are its colours here: the admin's, like the rest of the page. The
    Onshape card's tabs use them too. */

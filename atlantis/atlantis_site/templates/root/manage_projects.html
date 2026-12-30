@@ -54,7 +54,7 @@
         <div class="step-sweep-head">
             <div>
                 <h2>Printables file uploads</h2>
-                <p class="muted">Shows how many projects that can still upload files (not locked or deleted) have uploaded every STEP, STL and 3MF file on their Printables page. The file lists are refreshed through the day; a check looks every project up again now. Owners still missing files can be DM'd a link to each project's upload box, once per check; finalized projects count here but aren't in the DMs.</p>
+                <p class="muted">Shows how many shipped projects that can still upload files (not locked or deleted) have uploaded every STEP, STL and 3MF file on their Printables page. The file lists are refreshed through the day; a check looks every project up again now. Owners still missing files can be DM'd a link to each project's upload box, once per check; finalized projects count here but aren't in the DMs.</p>
             </div>
             <form method="POST" action="{% url 'start_printables_check' %}"{% if file_check_progress.running %} hidden{% endif %}>
                 {% csrf_token %}
@@ -89,6 +89,8 @@
             </p>
             {% if file_check.reminded_at %}
                 <p class="muted">Reminders started {{ file_check.reminded_at|date:"M j, H:i" }}. Run a new check to remind again.</p>
+            {% elif s.people and file_check.cancelled %}
+                <p class="muted">The last check was stopped before it finished. Run a full check to DM these owners, so the reminders go out on fresh file lists.</p>
             {% elif s.people and not file_check.finished_at %}
                 <p class="muted">Run a check to DM these owners, so the reminders go out on fresh file lists.</p>
             {% elif s.people %}
