@@ -609,6 +609,47 @@ class Ship(models.Model):
 		super().save(*args, **kwargs)
 
 
+class StepUpload(models.Model):
+	"""A STEP file the owner uploaded that is byte for byte one of the files
+	on the project's Printables page, as checked against that file's ETag.
+
+	Kept so the published files can be sliced later from our own copy. A file
+	changed on Printables gets a new ETag, so it is a new row when the owner
+	uploads it again; the rows for the old version stay.
+	"""
+	project = models.ForeignKey(
+		Project,
+		on_delete=models.CASCADE,
+		related_name="step_uploads",
+	)
+	uploaded_by = models.ForeignKey(
+		User,
+		on_delete=models.SET_NULL,
+		null=True,
+		related_name="step_uploads",
+	)
+	uploaded_at = models.DateTimeField(auto_now_add=True)
+	# The Printables file it matched, as Printables listed it at upload time.
+	printables_file_id = models.CharField(max_length=32)
+	name = models.CharField(max_length=255)
+	folder = models.CharField(max_length=255, blank=True, default="")
+	etag = models.CharField(max_length=64)
+	size = models.BigIntegerField()
+	# Object key in the bucket (see random_storage_key).
+	storage_key = models.CharField(max_length=2048)
+
+	class Meta:
+		constraints = [
+			models.UniqueConstraint(
+				fields=["project", "printables_file_id", "etag"],
+				name="step_upload_once_per_file_version",
+			),
+		]
+
+	def __str__(self):
+		return f"{self.project_id}: {self.name}"
+
+
 class StepSweep(models.Model):
 	"""One pass over the T1 and T2 queues requesting changes on ships whose
 	Printables page has no STEP file. See step_sweep.py.

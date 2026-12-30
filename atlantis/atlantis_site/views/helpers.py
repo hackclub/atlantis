@@ -36,6 +36,7 @@ from requests.adapters import HTTPAdapter
 from PIL import Image
 
 import os
+import hashlib
 import html
 import re
 import uuid
@@ -905,10 +906,10 @@ def _fetch_model_info(model_id: str) -> dict:
         disallowRemixing
         content
         }
-        stls { id name folder modified }
-        gcodes { id name folder modified }
-        slas { id name folder modified }
-        otherFiles { id name folder modified }
+        stls { id name folder modified fileSize etag }
+        gcodes { id name folder modified fileSize etag }
+        slas { id name folder modified fileSize etag }
+        otherFiles { id name folder modified fileSize etag }
     }
     }
     """
@@ -977,11 +978,35 @@ STEP_FILE_TYPES = ("STEP", "STP")
 
 def printables_has_step(model: dict) -> bool:
     """Whether any file on a Printables model, in a folder or not, is a STEP file."""
-    return any(
-        file["name"].rsplit(".", 1)[-1].upper() in STEP_FILE_TYPES
-        for kind in PRINTABLES_FILE_LISTS for file in model.get(kind) or []
-        if "." in file["name"]
-    )
+    return bool(printables_step_files(model))
+
+
+def printables_step_files(model: dict) -> list:
+    """The STEP files on a Printables model, folder contents included, as
+    Printables lists them (id, name, folder, fileSize, etag). Printables puts
+    them in stls along with the meshes, but any list is read."""
+    return [
+        file for kind in PRINTABLES_FILE_LISTS for file in model.get(kind) or []
+        if "." in file["name"] and file["name"].rsplit(".", 1)[1].upper() in STEP_FILE_TYPES
+    ]
+
+
+# Printables stores files in S3 uploaded in parts of this size, and gives each
+# file's S3 ETag. The size isn't published: it is the only one that gives the
+# part count of every ETag sampled from Printables against its file size.
+PRINTABLES_ETAG_PART_SIZE = 8 * 1024 * 1024
+
+
+def multipart_etag(file) -> str:
+    """The S3 multipart ETag of an uploaded file, the way Printables reports it:
+    the MD5 of the MD5 digests of each part, then "-" and the part count, which
+    is "-1" for a file that fits in one part."""
+    digests = []
+    file.seek(0)
+    while part := file.read(PRINTABLES_ETAG_PART_SIZE):
+        digests.append(hashlib.md5(part).digest())
+    file.seek(0)
+    return f"{hashlib.md5(b''.join(digests)).hexdigest()}-{len(digests)}"
 
 
 def printables_files_updated(model: dict):

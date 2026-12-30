@@ -22,6 +22,7 @@ urlpatterns = [
     path("projects/<int:project_id>/journal/<int:journal_id>/edit/", edit_journal, name="edit_journal"),
     path("projects/<int:project_id>/edit/", edit_project, name="edit_project"),
     path("projects/<int:project_id>/editor-model/", update_editor_model, name="update_editor_model"),
+    path("projects/<int:project_id>/step-files/", upload_step_files, name="upload_step_files"),
     path("projects/<int:project_id>/image/", update_project_image, name="update_project_image"),
     path("projects/<int:project_id>/lock/", lock_project, name="lock_project"),
     path("projects/<int:project_id>/unlock/", unlock_project, name="unlock_project"),
