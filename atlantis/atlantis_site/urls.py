@@ -110,6 +110,7 @@ urlpatterns = [
     path("root/onshape/pool/<int:account_id>/", onshape_pool_edit, name="onshape_pool_edit"),
     path("root/onshape/pool/<int:account_id>/delete/", onshape_pool_delete, name="onshape_pool_delete"),
     path("root/onshape/<int:project_id>/", onshape_document, name="onshape_document"),
+    path("root/printables-files/<int:upload_id>/<path:name>", review_printables_file, name="review_printables_file"),
     path("root/onshape/<int:project_id>/<str:element_id>/", onshape_tab, name="onshape_tab"),
     path("root/onshape/<int:project_id>/<str:element_id>/features/", onshape_features, name="onshape_features"),
     path("root/onshape/<int:project_id>/<str:element_id>/rollback/<int:index>/", onshape_rollback, name="onshape_rollback"),

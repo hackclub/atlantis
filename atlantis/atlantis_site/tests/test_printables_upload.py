@@ -12,7 +12,7 @@ from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from ..models import PrintablesFileCheck, PrintablesListing, PrintablesUpload, Ship
+from ..models import PrintablesFileCheck, PrintablesListing, PrintablesUpload, Project, Ship
 from .. import printables_check
 from ..views.helpers import multipart_etag
 from .base import BaseTestCase, grant_perms, make_journal, make_project, make_ship, make_user, message_texts, ship_checklist
@@ -349,3 +349,69 @@ class UploadReminderTests(BaseTestCase):
 		self.client.force_login(make_user("someone", slack_id="U9"))
 		self.client.post(reverse("remind_printables_uploads"), {"people": "1"})
 		self.dm.assert_not_called()
+
+
+class ReviewPrintablesFilesTests(BaseTestCase):
+	def setUp(self):
+		super().setUp()
+		self.reviewer = grant_perms(make_user("reviewer"), "t1_review")
+		self.client.force_login(self.reviewer)
+
+	def _ship(self, model_id, files, held=()):
+		project = make_project(make_user(f"owner{model_id}"), printablesUrl=f"https://www.printables.com/model/{model_id}-thing")
+		ship = make_ship(project, status=Ship.ShipStatus.T1_QUEUE)
+		PrintablesListing.objects.create(
+			model_id=model_id, files=[[f["id"], f["etag"]] for f in files], fetched_at=timezone.now(),
+		)
+		for file in held:
+			PrintablesUpload.objects.create(
+				project=project, printables_file_id=file["id"], name=file["name"], etag=file["etag"],
+				size=file["fileSize"], storage_key=default_storage.save("printables_files/x", io.BytesIO(b"solid")),
+			)
+		return ship
+
+	def test_ships_with_every_file_uploaded_go_first_and_their_step_is_fetched_ahead(self):
+		a1 = listed("11", "a.step", "e11-1", 5)
+		older = self._ship("201", [a1])
+		b1, b2 = listed("21", "b.step", "e21-1", 5), listed("22", "b.stl", "e22-1", 5)
+		partly = self._ship("202", [b1, b2], held=[b1])
+		c1, c2 = listed("31", "small.step", "e31-1", 5), listed("32", "big.step", "e32-1", 9)
+		complete = self._ship("203", [c1, c2], held=[c1, c2])
+		from ..views.admin.queue import QUEUES
+		# Oldest first otherwise, but the complete one, though newest, leads.
+		self.assertEqual(list(QUEUES["t1"].pending().values_list("id", flat=True)), [complete.id, older.id, partly.id])
+		self.assertContains(self.client.get(reverse("review_dash")), "files uploaded", count=1)
+
+		# Reviewing another ship, the page fetches and meshes ahead the next
+		# one's biggest matching STEP file.
+		page = self.client.get(reverse("review_project", args=[older.id])).content.decode()
+		big = PrintablesUpload.objects.get(project=complete.project, name="big.step")
+		self.assertIn(f'data-printables="{reverse("review_printables_file", args=[big.id, "big.step"])}"', page)
+
+	def test_review_page_rechecks_uploads_and_only_matching_ones_download(self):
+		current, old = listed("11", "a.step", "e11-2", 5), listed("12", "b.stl", "e12-1", 5)
+		ship = self._ship("201", [current], held=[current, old])
+		Project.objects.filter(pk=ship.project_id).update(editor_model_url="editor_models/design.f3d")
+		model = printables_model(current)
+		with patch("atlantis_site.views.admin.review.get_model_info", return_value=model) as lookup, \
+				patch("atlantis_site.views.helpers._fetch_model_info", return_value=model):
+			page = self.client.get(reverse("review_project", args=[ship.id])).content.decode()
+		# Asked afresh, not from the cache.
+		lookup.assert_called_with("201", fresh=True)
+		good = PrintablesUpload.objects.get(name="a.step")
+		stale = PrintablesUpload.objects.get(name="b.stl")
+		self.assertIn("matches Printables", page)
+		self.assertIn("no longer matches", page)
+		self.assertIn(reverse("review_printables_file", args=[good.id, "a.step"]), page)
+		self.assertNotIn(f"/root/printables-files/{stale.id}/", page)
+		# Below the editor file's preview, each with a Shift key to jump to.
+		self.assertLess(page.index('data-card="fusion" data-jump="m"'), page.index('data-card="printablesfiles" data-jump="p"'))
+
+		response = self.client.get(reverse("review_printables_file", args=[good.id, "a.step"]))
+		self.assertEqual(b"".join(response.streaming_content), b"solid")
+		self.assertIn('filename="a.step"', response["Content-Disposition"])
+		self.assertEqual(self.client.get(reverse("review_printables_file", args=[stale.id, "b.stl"])).status_code, 404)
+
+		# Not for owners or anyone else without review access.
+		self.client.force_login(ship.project.owner)
+		self.assertNotEqual(self.client.get(reverse("review_printables_file", args=[good.id, "a.step"])).status_code, 200)

@@ -10,7 +10,8 @@ ahead needs.
      {% if prefetch.item %}data-item="{{ prefetch.item }}"{% endif %}
      {% if prefetch.next %}data-next="{{ prefetch.next }}"{% endif %}
      {% if prefetch.onshape_url %}data-onshape="{{ prefetch.onshape_url }}"{% endif %}
-     {% if prefetch.file_url %}data-file="{{ prefetch.file_url }}"{% endif %}></div>
+     {% if prefetch.file_url %}data-file="{{ prefetch.file_url }}"{% endif %}
+     {% if prefetch.printables_url %}data-printables="{{ prefetch.printables_url }}"{% endif %}></div>
 <script type="module">
     import { start } from "{% static 'atlantis_site/prefetch.js' %}";
     start();

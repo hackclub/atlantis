@@ -44,13 +44,13 @@ from django.utils.http import urlencode
 from django.views.decorators.http import require_POST
 
 from ...models import (
-    ALLOWED_EDITORS, Journal, Timelapse, Project, Ship, T1, T2, T3, TimelapseAnnotation,
+    ALLOWED_EDITORS, Journal, PrintablesListing, Timelapse, Project, Ship, T1, T2, T3, TimelapseAnnotation,
     TimelapseReview,
 )
 from ..helpers import (
     staff_member_required, approved_minutes_by_project, approved_minutes_for_journals, display_name, format_minutes,
-    approved_minutes_of_annotated, payable_minutes_by_ship, timelapse_cleared_ships,
-    tracked_minutes_for_journals,
+    approved_minutes_of_annotated, payable_minutes_by_ship, printables_complete_project_ids, printables_model_id,
+    timelapse_cleared_ships, tracked_minutes_for_journals,
 )
 
 # How long a claim survives without a heartbeat. Long enough to read a project
@@ -256,7 +256,10 @@ class Queue:
         newest-first starves its tail, and the tail is exactly the set of
         people who have been waiting longest.
 
-        On the ship desks, a project sent back to its owner more than
+        On the ship desks, ships whose projects have every STEP, STL and 3MF
+        file on their Printables page uploaded (printables_complete_project_ids,
+        read from the stored listings) go ahead of the rest, each group in the
+        order above. A project sent back to its owner more than
         SEND_BACK_LIMIT times goes below all of that (send_backs).
 
         Given the reviewer looking at it, the T1 and T2 desks then put up to
@@ -292,10 +295,17 @@ class Queue:
             # so it isn't in the queue — same rule review_dash has always used.
             base = timelapse_cleared_ships(base)
         # A project sent back more than SEND_BACK_LIMIT times waits behind
-        # everything else, debt and long waits included.
-        order = ("sent_back_often", "priority", "created_at", "id")
+        # everything else, debt and long waits included. Above that line,
+        # ships whose projects have every Printables file uploaded go first.
+        order = ("sent_back_often", "-files_uploaded", "priority", "created_at", "id")
+        complete = printables_complete_project_ids()
         items = (
             base
+            .annotate(files_uploaded=Case(
+                When(project_id__in=complete, then=Value(True)),
+                default=Value(False),
+                output_field=BooleanField(),
+            ))
             .annotate(in_debt=owner_in_debt("project__owner"))
             .annotate(priority=queue_priority("created_at"))
             .annotate(send_backs=send_backs("project"))
@@ -1349,16 +1359,39 @@ def next_project_prefetch(queue_key, skip_ids, user, narrowing, table_ids, waiti
     )
     if ship_id is None:
         return {}
-    project = Project.objects.filter(ships__id=ship_id).only("id", "editor_model_url").first()
+    project = Project.objects.filter(ships__id=ship_id).only("id", "editor_model_url", "printablesUrl").first()
     if project is None:
         return {}
+    context = {}
     if project.onshape_document:
-        return {"next": f"ship-{ship_id}", "onshape_url": reverse("onshape_document", args=[project.id])}
-    file_url = (
-        project.fusion_preview_url or project.freecad_preview_url
-        or project.solidworks_preview_url or project.zip_preview_url
-    )
-    return {"next": f"ship-{ship_id}", "file_url": file_url} if file_url else {}
+        context["onshape_url"] = reverse("onshape_document", args=[project.id])
+    else:
+        file_url = (
+            project.fusion_preview_url or project.freecad_preview_url
+            or project.solidworks_preview_url or project.zip_preview_url
+        )
+        if file_url:
+            context["file_url"] = file_url
+    step = next_step_upload(project)
+    if step is not None:
+        context["printables_url"] = reverse("review_printables_file", args=[step.id, step.name])
+    return {"next": f"ship-{ship_id}", **context} if context else {}
+
+
+def next_step_upload(project):
+    """The project's uploaded copy of a STEP file on its Printables page, for
+    meshing ahead: the biggest one that matches the stored listing, since it
+    takes longest to mesh. None without one."""
+    model_id = printables_model_id(project.printablesUrl)
+    listing = PrintablesListing.objects.filter(model_id=model_id).first() if model_id else None
+    if listing is None:
+        return None
+    current = {tuple(pair) for pair in listing.files}
+    steps = [
+        upload for upload in project.printables_uploads.order_by("-size", "id")
+        if upload.name.lower().endswith((".step", ".stp")) and (upload.printables_file_id, upload.etag) in current
+    ]
+    return steps[0] if steps else None
 
 
 def dash_context(request, queue_key, rows, extra_stats=()):

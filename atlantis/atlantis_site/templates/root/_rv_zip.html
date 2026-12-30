@@ -10,7 +10,7 @@ fetched and read in the browser once the card is open and on screen, and a
 large one waits for a click. Needs the import map in _stl_loader.html.
 {% endcomment %}
 {% load static %}
-<details class="rv-card rv-card-fusion rv-card-zip" data-card="zipfiles" open
+<details class="rv-card rv-card-fusion rv-card-zip" data-card="zipfiles" data-jump="m" open
          data-zip-url="{{ ship.project.zip_preview_url }}"
          data-occt-base="https://cdn.jsdelivr.net/npm/occt-import-js@0.0.23/dist/">
     <summary>

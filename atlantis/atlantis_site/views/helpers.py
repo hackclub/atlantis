@@ -15,7 +15,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.utils.http import url_has_allowed_host_and_scheme
 from ..models import (
-    AuditLog, InternalComment, Journal, PrintablesListing, PrintablesUpload, Ship, T1, T2, T3, Timelapse, TimelapseRemoval,
+    AuditLog, InternalComment, Journal, PrintablesListing, PrintablesUpload, Project, Ship, T1, T2, T3, Timelapse, TimelapseRemoval,
     TimelapseReview,
     ALLOWED_URL_PORTS, MAX_URL_LENGTH, PAYOUT_MULTIPLIER_DEFAULT, PEARLS_PER_HOUR,
     detect_editor, is_editor_model_file, normalize_printables_url, printables_model_id
@@ -905,6 +905,7 @@ def record_printables_listing(model_id: str, model) -> None:
         PrintablesListing.objects.update_or_create(
             model_id=str(model_id), defaults={"files": files, "fetched_at": timezone.now()},
         )
+        forget_printables_complete()
     except Exception:
         logger.warning("Couldn't store the Printables listing for %s", model_id, exc_info=True)
 
@@ -1067,6 +1068,7 @@ def prune_expired_uploads(project, model: dict) -> list:
     if not expired:
         return []
     PrintablesUpload.objects.filter(pk__in=[upload.pk for upload in expired]).delete()
+    forget_printables_complete()
     for upload in expired:
         try:
             default_storage.delete(upload.storage_key)
@@ -1080,6 +1082,45 @@ def printables_missing_uploads(project, model: dict) -> list:
     hasn't been uploaded, as Printables lists them."""
     held = set(project.printables_uploads.values_list("printables_file_id", "etag"))
     return [file for file in printables_required_files(model) if (file["id"], file["etag"]) not in held]
+
+
+# The review queues read printables_complete_project_ids on every build of a
+# desk, and a page can build one several times, so the answer is kept this
+# long. Uploads and new listings forget it at once.
+PRINTABLES_COMPLETE_TTL = 30
+PRINTABLES_COMPLETE_CACHE_KEY = "printables-complete-projects"
+
+
+def printables_complete_project_ids() -> set:
+    """The ids of the projects that have every file on their stored
+    Printables listing (PrintablesListing) uploaded in its current version.
+    A project with no stored listing, or a listing with nothing to upload,
+    isn't among them. Only a project with an upload can be, so only those
+    are read."""
+    cached = cache.get(PRINTABLES_COMPLETE_CACHE_KEY)
+    if cached is not None:
+        return set(cached)
+    held = {}
+    for project_id, file_id, etag in PrintablesUpload.objects.values_list("project_id", "printables_file_id", "etag"):
+        held.setdefault(project_id, set()).add((file_id, etag))
+    model_of = {}
+    for project_id, url in Project.objects.filter(id__in=held, deleted=False).values_list("id", "printablesUrl"):
+        model_id = printables_model_id(url)
+        if model_id:
+            model_of[project_id] = model_id
+    listed = dict(
+        PrintablesListing.objects.filter(model_id__in=set(model_of.values())).values_list("model_id", "files")
+    )
+    complete = {
+        project_id for project_id, model_id in model_of.items()
+        if listed.get(model_id) and {tuple(pair) for pair in listed[model_id]} <= held[project_id]
+    }
+    cache.set(PRINTABLES_COMPLETE_CACHE_KEY, sorted(complete), PRINTABLES_COMPLETE_TTL)
+    return complete
+
+
+def forget_printables_complete():
+    cache.delete(PRINTABLES_COMPLETE_CACHE_KEY)
 
 
 def printables_files_updated(model: dict):

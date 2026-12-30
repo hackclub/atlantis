@@ -33,7 +33,7 @@ from ..admin.queue import review_links_for_project
 from .timelapse import _apply_session_payload
 from ..helpers import (
     is_valid_printables_url, normalize_printables_url, printables_model_id, PRINTABLES_URL_MESSAGE,
-    is_valid_editor_model_url, get_model_info, printables_has_step, printables_files_of_type, UPLOADABLE_FILE_TYPES, multipart_etag, printables_listing_complete, printables_required_files, prune_expired_uploads, printables_missing_uploads, PrintablesModelMissing, validate_file_size,
+    is_valid_editor_model_url, get_model_info, printables_has_step, printables_files_of_type, UPLOADABLE_FILE_TYPES, multipart_etag, printables_listing_complete, printables_required_files, prune_expired_uploads, printables_missing_uploads, forget_printables_complete, PrintablesModelMissing, validate_file_size,
     sniff_image_extension, random_storage_key,
     notify_followers, rate_limit, fetch_aware, wants_json, run_in_background, tracked_minutes_for_journals, format_minutes,
     can_bypass_ship_requirements, ship_block_reason, field_max_length, fit, too_long,
@@ -592,6 +592,7 @@ def upload_printables_files(request, project_id):
                     size=match["fileSize"],
                     storage_key=key,
                 )
+            forget_printables_complete()
         except IntegrityError:
             # The same file arrived twice at once; the other copy is kept.
             default_storage.delete(key)
