@@ -978,16 +978,22 @@ STEP_FILE_TYPES = ("STEP", "STP")
 
 def printables_has_step(model: dict) -> bool:
     """Whether any file on a Printables model, in a folder or not, is a STEP file."""
-    return bool(printables_step_files(model))
+    return bool(printables_files_of_type(model, STEP_FILE_TYPES))
 
 
-def printables_step_files(model: dict) -> list:
-    """The STEP files on a Printables model, folder contents included, as
-    Printables lists them (id, name, folder, fileSize, etag). Printables puts
-    them in stls along with the meshes, but any list is read."""
+# The Printables files an owner can upload a copy of: the CAD export and what
+# can be printed straight from it.
+UPLOADABLE_FILE_TYPES = (*STEP_FILE_TYPES, "STL", "3MF")
+
+
+def printables_files_of_type(model: dict, types) -> list:
+    """The files on a Printables model whose extension is one of types,
+    folder contents included, as Printables lists them (id, name, folder,
+    fileSize, etag). Printables puts STEP, STL and 3MF files in stls, but
+    any list is read."""
     return [
         file for kind in PRINTABLES_FILE_LISTS for file in model.get(kind) or []
-        if "." in file["name"] and file["name"].rsplit(".", 1)[1].upper() in STEP_FILE_TYPES
+        if "." in file["name"] and file["name"].rsplit(".", 1)[1].upper() in types
     ]
 
 

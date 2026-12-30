@@ -94,8 +94,8 @@
                         {% if is_owner and not project.locked %}
                             <div class="page-actions--minor">
                                 <button type="button" class="ink-link js-slip" data-slip="slip-model">{% if project.editor_model_url %}replace{% else %}upload{% endif %} editor file</button>
-                                {% if step_files %}
-                                    <button type="button" class="ink-link js-slip" data-slip="slip-step">upload step files</button>
+                                {% if uploadable_files %}
+                                    <button type="button" class="ink-link js-slip" data-slip="slip-printables">upload printables files</button>
                                 {% endif %}
                             </div>
                         {% endif %}
@@ -348,20 +348,20 @@
             </form>
         </div>
 
-        {% if step_files %}
-        <div class="slip" id="slip-step" hidden>
-            <h2>STEP files</h2>
-            <p>Download the STEP files from your Printables page and upload them as they are. Don't re-save, re-export or change them in any way: a file that differs from the one on Printables by a single byte is turned away.</p>
+        {% if uploadable_files %}
+        <div class="slip" id="slip-printables" data-hash-open hidden>
+            <h2>Printables files</h2>
+            <p>To help us review your project faster, download the STEP and printable files from Printables and upload them here. The files should match the ones on the Printables page exactly, otherwise you won't be able to upload them here. We will be prioritising projects with uploaded files as it helps us review faster.</p>
             <ul class="slip-blockers">
-                {% for file in step_files %}
+                {% for file in uploadable_files %}
                     <li><span class="slip-blocker-text">{% if file.held %}&#10003;{% else %}&ndash;{% endif %} {% if file.folder %}{{ file.folder }}/{% endif %}{{ file.name }}{% if file.held %} <span class="dim">uploaded</span>{% endif %}</span></li>
                 {% endfor %}
             </ul>
-            <form action="{% url 'upload_step_files' project.id %}" method="post" enctype="multipart/form-data" data-upload>
+            <form action="{% url 'upload_printables_files' project.id %}" method="post" enctype="multipart/form-data" data-upload>
                 {% csrf_token %}
                 <label>
-                    .step or .stp, max 500MB each
-                    <input type="file" name="step_files" accept=".step,.stp" multiple data-max-mb="500" required>
+                    .step, .stp, .stl or .3mf, max 500MB each
+                    <input type="file" name="files" accept=".step,.stp,.stl,.3mf" multiple data-max-mb="500" required>
                 </label>
                 <div class="slip-actions">
                     <button type="button" data-close>Cancel</button>

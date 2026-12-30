@@ -24,7 +24,7 @@ import mimetypes
 import secrets
 
 from ...models import (
-    Project, Ship, Journal, Timelapse, StepUpload, ALLOWED_EDITORS, EDITOR_FILE_EXTENSIONS, EDITOR_ARCHIVE_EXTENSIONS, UNLISTED_EDITOR_EXTENSIONS, LINKABLE_EDITORS
+    Project, Ship, Journal, Timelapse, PrintablesUpload, ALLOWED_EDITORS, EDITOR_FILE_EXTENSIONS, EDITOR_ARCHIVE_EXTENSIONS, UNLISTED_EDITOR_EXTENSIONS, LINKABLE_EDITORS
 )
 from ... import activity, challenge, lapse, lookout
 from ...checklists import SHIP_CHECKLIST, unticked, unticked_message
@@ -33,7 +33,7 @@ from ..admin.queue import review_links_for_project
 from .timelapse import _apply_session_payload
 from ..helpers import (
     is_valid_printables_url, normalize_printables_url, printables_model_id, PRINTABLES_URL_MESSAGE,
-    is_valid_editor_model_url, get_model_info, printables_has_step, printables_step_files, multipart_etag, PrintablesModelMissing, validate_file_size,
+    is_valid_editor_model_url, get_model_info, printables_has_step, printables_files_of_type, UPLOADABLE_FILE_TYPES, multipart_etag, PrintablesModelMissing, validate_file_size,
     sniff_image_extension, random_storage_key,
     notify_followers, rate_limit, fetch_aware, wants_json, run_in_background, tracked_minutes_for_journals, format_minutes,
     can_bypass_ship_requirements, ship_block_reason, field_max_length, fit, too_long,
@@ -465,20 +465,21 @@ def update_editor_model(request, project_id):
     return redirect("project_detail", project_id=project_id)
 
 
-# The most STEP files one upload takes, so one post can't hash without end.
-STEP_UPLOAD_MAX_FILES = 20
+# The most files one upload takes, so one post can't hash without end.
+PRINTABLES_UPLOAD_MAX_FILES = 20
 
 
 @fetch_aware
 @login_required
 @require_POST
-@rate_limit("upload_step_files", 3)
-def upload_step_files(request, project_id):
-    """Keep the owner's copies of the STEP files on their Printables page.
+@rate_limit("upload_printables_files", 3)
+def upload_printables_files(request, project_id):
+    """Keep the owner's copies of the STEP, STL and 3MF files on their
+    Printables page.
 
     Each upload is kept only when its bytes are one of those files: its S3
-    ETag and size have to equal what Printables lists for a STEP file on the
-    model. Anything else is turned away, so what is stored is exactly what
+    ETag and size have to equal what Printables lists for one of those files
+    on the model. Anything else is turned away, so what is stored is exactly what
     was published.
     """
     project = get_object_or_404(request.user.projects, id=project_id, deleted=False)
@@ -491,17 +492,17 @@ def upload_step_files(request, project_id):
         messages.error(request, "File uploads are currently disabled.")
         return back
 
-    uploads = request.FILES.getlist("step_files")
+    uploads = request.FILES.getlist("files")
     if not uploads:
-        messages.error(request, "Choose the STEP files to upload.")
+        messages.error(request, "Choose the files to upload.")
         return back
-    if len(uploads) > STEP_UPLOAD_MAX_FILES:
-        messages.error(request, f"Upload at most {STEP_UPLOAD_MAX_FILES} files at a time.")
+    if len(uploads) > PRINTABLES_UPLOAD_MAX_FILES:
+        messages.error(request, f"Upload at most {PRINTABLES_UPLOAD_MAX_FILES} files at a time.")
         return back
 
     model_id = printables_model_id(project.printablesUrl)
     if not model_id:
-        messages.error(request, "Add your Printables URL before uploading its STEP files.")
+        messages.error(request, "Add your Printables URL before uploading its files.")
         return back
     # Fresh, so a file published a minute ago can be matched.
     try:
@@ -515,11 +516,11 @@ def upload_step_files(request, project_id):
 
     # Keyed by content: two files published with the same bytes share a key.
     published = {}
-    for file in printables_step_files(model):
+    for file in printables_files_of_type(model, UPLOADABLE_FILE_TYPES):
         if file.get("etag"):
             published.setdefault((file["etag"], file["fileSize"]), []).append(file)
     if not published:
-        messages.error(request, "Your Printables page has no STEP file (.step or .stp) to match.")
+        messages.error(request, "Your Printables page has no STEP, STL or 3MF file to match.")
         return back
 
     for upload in uploads:
@@ -530,27 +531,27 @@ def upload_step_files(request, project_id):
         if not matches:
             messages.error(
                 request,
-                f"{upload.name} isn't any of the STEP files on your Printables page. "
-                "Download the file from Printables and upload it as it is, "
+                f"{upload.name} doesn't match any of the STEP, STL or 3MF files on your "
+                "Printables page. Download the file from Printables and upload it as it is, "
                 "without re-saving, re-exporting or changing it.",
             )
             continue
-        held = set(project.step_uploads.filter(etag=matches[0]["etag"]).values_list("printables_file_id", flat=True))
+        held = set(project.printables_uploads.filter(etag=matches[0]["etag"]).values_list("printables_file_id", flat=True))
         match = next((file for file in matches if file["id"] not in held), None)
         if not match:
             messages.info(request, f"We already have {matches[0]['name']}.")
             continue
 
         extension = os.path.splitext(match["name"])[1].lower()
-        key = default_storage.save(random_storage_key("step_files", extension), upload)
+        key = default_storage.save(random_storage_key("printables_files", extension), upload)
         try:
             with transaction.atomic():
-                StepUpload.objects.create(
+                PrintablesUpload.objects.create(
                     project=project,
                     uploaded_by=request.user,
                     printables_file_id=match["id"],
-                    name=fit(match["name"], StepUpload, "name"),
-                    folder=fit(match.get("folder") or "", StepUpload, "folder"),
+                    name=fit(match["name"], PrintablesUpload, "name"),
+                    folder=fit(match.get("folder") or "", PrintablesUpload, "folder"),
                     etag=match["etag"],
                     size=match["fileSize"],
                     storage_key=key,
@@ -722,19 +723,19 @@ def project_detail(request, project_id):
         except Exception:
             pass
 
-    # The owner's checklist of the STEP files on Printables, each marked with
-    # whether we hold that version of it.
-    step_files = []
+    # The owner's checklist of the uploadable files on Printables, each marked
+    # with whether we hold that version of it.
+    uploadable_files = []
     if is_owner and printablesData.get("id"):
-        held = set(project.step_uploads.values_list("printables_file_id", "etag"))
-        step_files = sorted(
+        held = set(project.printables_uploads.values_list("printables_file_id", "etag"))
+        uploadable_files = sorted(
             (
                 {
                     "name": file["name"],
                     "folder": file.get("folder") or "",
                     "held": (file["id"], file.get("etag")) in held,
                 }
-                for file in printables_step_files(printablesData)
+                for file in printables_files_of_type(printablesData, UPLOADABLE_FILE_TYPES)
             ),
             key=lambda file: (file["folder"].lower(), file["name"].lower()),
         )
@@ -838,7 +839,7 @@ def project_detail(request, project_id):
         "ship_disabled_reason": ship_disabled_reason,
         "ship_checklist": SHIP_CHECKLIST,
         "printablesData": printablesData,
-        "step_files": step_files,
+        "uploadable_files": uploadable_files,
         "allowed_editors": ALLOWED_EDITORS,
         # Feeds the file picker's accept list only, never any visible copy, so
         # the unadvertised extensions can be selectable without being named.

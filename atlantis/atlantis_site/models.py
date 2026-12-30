@@ -609,8 +609,8 @@ class Ship(models.Model):
 		super().save(*args, **kwargs)
 
 
-class StepUpload(models.Model):
-	"""A STEP file the owner uploaded that is byte for byte one of the files
+class PrintablesUpload(models.Model):
+	"""A STEP, STL or 3MF file the owner uploaded that is byte for byte one of the files
 	on the project's Printables page, as checked against that file's ETag.
 
 	Kept so the published files can be sliced later from our own copy. A file
@@ -620,13 +620,13 @@ class StepUpload(models.Model):
 	project = models.ForeignKey(
 		Project,
 		on_delete=models.CASCADE,
-		related_name="step_uploads",
+		related_name="printables_uploads",
 	)
 	uploaded_by = models.ForeignKey(
 		User,
 		on_delete=models.SET_NULL,
 		null=True,
-		related_name="step_uploads",
+		related_name="printables_uploads",
 	)
 	uploaded_at = models.DateTimeField(auto_now_add=True)
 	# The Printables file it matched, as Printables listed it at upload time.
@@ -642,7 +642,7 @@ class StepUpload(models.Model):
 		constraints = [
 			models.UniqueConstraint(
 				fields=["project", "printables_file_id", "etag"],
-				name="step_upload_once_per_file_version",
+				name="printables_upload_once_per_file_version",
 			),
 		]
 
