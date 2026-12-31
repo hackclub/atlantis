@@ -855,6 +855,8 @@ def ysws_review_project(request, ship_id):
         "can_flag": has_any_perm(request.user, FLAG_PERMS),
         "flag_reason_max": FLAG_REASON_MAX_LENGTH,
         "feedback_max": REVIEW_FEEDBACK_MAX_LENGTH,
+        # Optional at T2: shown under the verdicts, never gating them.
+        "t1_checklist": T1_CHECKLIST,
         # As on the T1 page: a lead reading it doesn't hold a claim.
         **review_context(request, "t2", ship, claimable=(
             ship.status == Ship.ShipStatus.T2_QUEUE
@@ -977,6 +979,7 @@ def t2_decision(request, ship_id):
         "deductions": deductions,
         "custom_airtable_screenshot": bool(t2.airtable_screenshot),
         "new_ship_status": ship.status,
+        "checklist": ticked(T1_CHECKLIST, request),
     })
 
     record_decision(request, approved=decision == T2.Decision.APPROVE, daily=True)

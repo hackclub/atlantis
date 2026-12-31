@@ -446,6 +446,21 @@ class T2DecisionTests(BaseTestCase):
 		self.assertEqual(t2.decision, T2.Decision.APPROVE)
 		self.assertEqual(t2.reviewer, self.reviewer)
 
+	def test_t1_checklist_is_optional_and_audits_only_the_ticks(self):
+		half = [item["key"] for item in T1_CHECKLIST[:3]]
+		self._decide(checklist=[*half, "made_it_up"])
+		self.ship.refresh_from_db()
+		self.assertEqual(self.ship.status, Ship.ShipStatus.T3_QUEUE)
+		log = AuditLog.objects.get(action="t2_decision")
+		self.assertEqual(log.metadata["checklist"], half)
+
+	def test_t2_page_shows_the_t1_checklist_without_gating_approve(self):
+		response = self.client.get(reverse("ysws_review_project", args=[self.ship.id]))
+		html = response.content.decode()
+		for item in T1_CHECKLIST:
+			self.assertIn(escape(item["label"]), html)
+		self.assertNotIn("data-needs-checklist", html)
+
 	def test_return_to_t1(self):
 		self._decide(decision=T2.Decision.RETURN_T1)
 		self.ship.refresh_from_db()
