@@ -165,22 +165,41 @@ def payable_ships_for_ship(ship):
         id__gt=Coalesce(Subquery(last_paid_id), 0)
     )
 
-def carried_deductions_for_ship(ship):
-    """The minutes the last T2 pass over this payout's work deducted.
+def split_t2_deductions(reviews):
+    """(kept, carried): how the T2 passes in `reviews`, a list of (decision,
+    deductions, keeps_deduction) oldest first, take minutes off a payout.
 
-    A T2 deduction lives on its review row, and the latest pass's figure is
-    the one T3 and Airtable read. A pass that returned the ship (to T1, or to
-    its owner for changes) still made its call on the hours, so the next pass
-    starts from it rather than from zero. Otherwise the time comes back the
-    moment the ship does. Read across the payout's whole scope, so a reship
-    after a rejection keeps what was deducted from the hours it carries.
+    kept is what passes that sent the ship back (to T1, or to its owner for
+    changes) deducted with keeps_deduction set. Those minutes are gone for
+    good, and every such pass adds to them: the next pass reviews what is
+    left, not the whole again.
+
+    carried is the latest other pass's figure, which stands until a later
+    pass replaces it: an approval, or a return recorded before
+    keeps_deduction existed. The T2 form prefills it, so the next pass starts
+    from it rather than from zero. A pass with keeps_deduction was shown that
+    figure prefilled, so its own figure replaces it.
+
+    The payout's T2 deduction is kept + carried.
     """
-    latest = (
+    kept = carried = 0
+    for decision, deductions, keeps in reviews:
+        if keeps and decision != T2.Decision.APPROVE:
+            kept += deductions or 0
+            carried = 0
+        else:
+            carried = deductions or 0
+    return kept, carried
+
+def t2_deductions_for_ship(ship):
+    """split_t2_deductions over every T2 pass on this payout's work. Read
+    across the payout's whole scope, so a reship after a rejection keeps what
+    was deducted from the hours it carries."""
+    return split_t2_deductions(
         T2.objects.filter(ship__in=payable_ships_for_ship(ship))
-        .order_by("-reviewed_at", "-id")
-        .first()
+        .order_by("reviewed_at", "id")
+        .values_list("decision", "deductions", "keeps_deduction")
     )
-    return latest.deductions if latest else 0
 
 def payable_journals_for_ship(ship):
     """Every journal this ship's payout has to cover.

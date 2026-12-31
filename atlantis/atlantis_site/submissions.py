@@ -119,9 +119,9 @@ def download_url(value):
 		return default_storage.url(value)
 
 
-def build_timelapse_audit(ship, t2):
+def build_timelapse_audit(ship):
 	"""The internal timelapse review of this ship, written out for HQ, with
-	what `t2`, its latest T2 review, deducted.
+	what T2 review deducted from its payout (see split_t2_deductions).
 
 	The journals covered are every one the payout covers, not only the ones
 	shipped under this ship: a rejected ship pays nothing, so the lapses it
@@ -144,7 +144,7 @@ def build_timelapse_audit(ship, t2):
 	"""
 	# Imported here: views.admin.review imports this module, so a top-level
 	# import of the views package would be circular.
-	from .views.helpers import payable_journals_for_ship
+	from .views.helpers import payable_journals_for_ship, t2_deductions_for_ship
 
 	journals = list(
 		payable_journals_for_ship(ship).order_by("created_at")
@@ -194,7 +194,7 @@ def build_timelapse_audit(ship, t2):
 				)
 		blocks.append("\n".join(lines))
 
-	deductions = t2.deductions if t2 else 0
+	deductions = sum(t2_deductions_for_ship(ship))
 
 	# No "Submitted hours" here: this is the text the T3 reviewer edits before
 	# they've set the hours, so build_override_justification adds that line at
@@ -224,7 +224,7 @@ def build_generated_justification(ship, t2=_LOOK_UP):
 	if t2 is _LOOK_UP:
 		t2 = latest_t2(ship)
 	original = (t2.justification if t2 else "").strip()
-	audit = build_timelapse_audit(ship, t2)
+	audit = build_timelapse_audit(ship)
 	return "\n\n".join(part for part in (original, audit) if part)
 
 

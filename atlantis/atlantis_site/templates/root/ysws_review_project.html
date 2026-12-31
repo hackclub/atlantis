@@ -76,6 +76,9 @@
     {% if carried_deductions %}
     <p class="rv-payout-note">Carried over from the last T2 pass (&minus;{{ carried_deductions }} min). Change only if it was wrong.</p>
     {% endif %}
+    {% if kept_deductions %}
+    <p class="rv-payout-note">Earlier T2 passes that sent this back already deducted {{ kept_deductions }} min, so the time below is what's left. Deduct only anything more.</p>
+    {% endif %}
 
     <div class="rv-payout" data-payout="deduct" data-payout-buckets="{{ payout_buckets }}"
          data-logged="{{ logged_time }}" data-pearls-per-hour="{{ pearls_per_hour }}">

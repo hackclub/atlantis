@@ -45,6 +45,7 @@ from ..helpers import (
     layers_for_minutes,
     payable_minutes_by_ship,
     reviewer_leaderboard,
+    split_t2_deductions,
     timelapse_cleared_ships,
     tracked_minutes_for_journals,
     staff_member_required,
@@ -150,15 +151,17 @@ def _submitted_minutes_by_ship(ships):
 def _projected_airtable_minutes(ships):
     """{ship id: what it would send Airtable} for `ships`, if every one of them
     passed review as it stands: the minutes the T3 form prefills, the ship's
-    approved payable time less its latest T2 pass's deductions. A ship T2
-    hasn't seen yet has nothing deducted, so it is counted at its approved
-    time.
+    approved payable time less what its T2 passes deducted (see
+    split_t2_deductions). A ship T2 hasn't seen yet has nothing deducted, so
+    it is counted at its approved time.
     """
-    deductions = {}
-    for ship_id, minutes in (
-        T2.objects.filter(ship__in=ships).order_by("id").values_list("ship_id", "deductions")
+    reviews = {}
+    for ship_id, *review in (
+        T2.objects.filter(ship__in=ships).order_by("reviewed_at", "id")
+        .values_list("ship_id", "decision", "deductions", "keeps_deduction")
     ):
-        deductions[ship_id] = minutes or 0
+        reviews.setdefault(ship_id, []).append(review)
+    deductions = {ship_id: sum(split_t2_deductions(rows)) for ship_id, rows in reviews.items()}
     return {
         ship_id: max(minutes - deductions.get(ship_id, 0), 0)
         for ship_id, minutes in payable_minutes_by_ship(ships).items()
