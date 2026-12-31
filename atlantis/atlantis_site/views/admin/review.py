@@ -452,7 +452,8 @@ def printables_uploads(ship, printables):
 
 def printables_context(ship, printables):
     """The Printables part of a review page: the listing, the uploaded copies
-    rechecked against it, and the ones the Printables files card shows."""
+    rechecked against it, the ones the Printables files card's viewer shows,
+    and the ones it can't, which the card lists on their own."""
     uploads = printables_uploads(ship, printables)
     return {
         "printables": printables,
@@ -461,6 +462,7 @@ def printables_context(ship, printables):
             {"path": upload["path"], "size": upload["size"], "url": upload["url"]}
             for upload in uploads if upload["url"]
         ],
+        "printables_stale": [upload for upload in uploads if not upload["url"]],
     }
 
 

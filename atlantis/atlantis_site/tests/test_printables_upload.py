@@ -418,6 +418,9 @@ class ReviewPrintablesFilesTests(BaseTestCase):
 		self.assertIn("no longer matches", page)
 		self.assertIn(reverse("review_printables_file", args=[good.id, "a.step"]), page)
 		self.assertNotIn(f"/root/printables-files/{stale.id}/", page)
+		# The viewer lists and downloads the matching file, so it gets no
+		# download row of its own above the viewer as well.
+		self.assertNotIn(f'href="{reverse("review_printables_file", args=[good.id, "a.step"])}"', page)
 		# Below the editor file's preview, each with a Shift key to jump to.
 		self.assertLess(page.index('data-card="fusion" data-jump="m"'), page.index('data-card="printablesfiles" data-jump="p"'))
 
