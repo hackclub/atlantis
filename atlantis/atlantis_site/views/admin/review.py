@@ -23,7 +23,7 @@ from ...models import (
 from ...checklists import T1_CHECKLIST, T3_CHECKLIST, ticked, unticked, unticked_message
 from ...returned import APPROVED_AT, overturned_approval, return_reasons
 from ...submissions import build_generated_justification, build_override_justification, submit_ship
-from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, find_slack_message, slack_mention, record_audit, record_audits, get_model_info, printables_model_id, printables_files, printables_required_files, printables_files_updated, printables_file_tree, printables_license_terms, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
+from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, find_slack_message, slack_mention, record_audit, record_audits, get_model_info, printables_model_id, printables_files, printables_required_files, printables_files_updated, printables_file_tree, printables_license_terms, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, t2_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
 from ...challenge import brackets_for, draw_brackets, drawn_from_breakdown, release_brackets
 from .streak import record_decision
 from .queue import (
@@ -826,8 +826,10 @@ def ysws_review_project(request, ship_id):
     timeline = build_journal_timeline(journals, ship.project.ships.all())
     # The unpaid work this ship is answerable for, matching what t2_decision
     # validates the deduction against — the sidebar's pearl preview has to
-    # agree with the ceiling the POST handler will enforce.
-    logged_time = payable_minutes_for_ship(ship)
+    # agree with the ceiling the POST handler will enforce. What earlier
+    # passes kept deducted is already off it.
+    kept_deductions, carried_deductions = t2_deductions_for_ship(ship)
+    logged_time = max(payable_minutes_for_ship(ship) - kept_deductions, 0)
     base_layers, payout_lines, _drawn = ship_payout(ship, logged_time)
     owner = owner_snapshot(ship.project.owner)
     subject = ship_snapshot(ship, journals)
@@ -838,9 +840,10 @@ def ysws_review_project(request, ship_id):
         "timeline": timeline,
         "review_history": review_history,
         "logged_time": logged_time,
-        # What an earlier T2 pass already took off, prefilled so returning the
-        # ship doesn't hand the time back. See carried_deductions_for_ship.
-        "carried_deductions": carried_deductions_for_ship(ship),
+        # What earlier T2 passes took off: kept is gone for good, carried is
+        # prefilled so the next pass starts from it. See split_t2_deductions.
+        "kept_deductions": kept_deductions,
+        "carried_deductions": carried_deductions,
         "base_layers": base_layers,
         "payout_lines": payout_lines,
         "payout_buckets": json.dumps(payout_buckets(ship)),
@@ -911,7 +914,8 @@ def t2_decision(request, ship_id):
         if is_own_item("t2", ship, reviewer):
             return refuse_own_item(request, "t2")
 
-        total_time = payable_minutes_for_ship(ship)
+        kept_deductions, _carried = t2_deductions_for_ship(ship)
+        total_time = max(payable_minutes_for_ship(ship) - kept_deductions, 0)
         if total_time < deductions:
             messages.error(request, f"Deduction too large. (total_time: {total_time}, deductions: {deductions})")
             return back_to_item()
@@ -957,6 +961,7 @@ def t2_decision(request, ship_id):
             reviewer=reviewer,
             decision=decision,
             deductions=deductions,
+            keeps_deduction=True,
             feedback=feedback,
             justification=justification,
             airtable_screenshot=airtable_screenshot,
@@ -1124,7 +1129,7 @@ def fraud_review_project(request, ship_id):
     logged_time = payable_minutes_for_ship(ship)
 
     latest_t2 = ship.t2_reviews.order_by('-id').first()
-    deductions = latest_t2.deductions if latest_t2 else 0
+    deductions = sum(t2_deductions_for_ship(ship))
     total_time = max(logged_time - deductions, 0)
     base_layers, payout_lines, _drawn = ship_payout(ship, total_time)
     approving_t3 = (

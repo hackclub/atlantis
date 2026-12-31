@@ -837,6 +837,13 @@ class T2(models.Model):
 	)
 
 	deductions = models.IntegerField(default=0)
+	# Whether a pass that sends the ship back keeps its deduction applied, so
+	# later passes add to it rather than replace it. Set on every review
+	# t2_decision records; reviews from before it was added stay False and
+	# keep the older rule, where only the latest pass's figure counts, since
+	# some of them already had the time deducted again by a later pass. See
+	# split_t2_deductions.
+	keeps_deduction = models.BooleanField(default=False)
 
 	feedback = models.CharField(max_length=REVIEW_FEEDBACK_MAX_LENGTH)
 	justification = models.CharField(max_length=1000)

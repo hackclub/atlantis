@@ -28,7 +28,7 @@ from .models import (
 )
 from .views.helpers import (
     INT_FIELD_MAX, INT_FIELD_MIN, display_name, layers_for_minutes, payable_journals_for_ship,
-    payable_ships_for_ship,
+    payable_ships_for_ship, t2_deductions_for_ship,
 )
 
 # The audit action a top-up of an underpaid payout is recorded under.
@@ -156,9 +156,8 @@ def _audit_for(ship, t3):
         ))
     approved_minutes = max(tracked_total - cut_total, 0) // 60
 
-    # The T3 page prefills payout_time from this ship's latest T2 only.
-    latest_t2 = ship.t2_reviews.order_by("-id").first()
-    deduction = latest_t2.deductions if latest_t2 else 0
+    # The T3 page prefills payout_time less the payout's T2 deduction.
+    deduction = sum(t2_deductions_for_ship(ship))
     prefill = max(approved_minutes - deduction, 0)
 
     edits = []

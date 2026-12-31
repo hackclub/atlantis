@@ -64,7 +64,7 @@
                         <tr><th>Tracked</th><td>{{ p.tracked_minutes }} min</td></tr>
                         <tr><th>Cut in timelapse review</th><td>&minus;{{ p.cut_minutes }} min</td></tr>
                         <tr><th>Approved</th><td><strong>{{ p.approved_minutes }} min</strong></td></tr>
-                        <tr><th>T2 deduction (latest T2 on this ship)</th><td>&minus;{{ p.deduction }} min</td></tr>
+                        <tr><th>T2 deduction</th><td>&minus;{{ p.deduction }} min</td></tr>
                         <tr><th>T3 form prefilled with</th><td>{{ p.prefill_minutes }} min</td></tr>
                         <tr><th>Payout time priced</th><td><strong>{{ p.payout_minutes }} min</strong>{% if p.t3 and p.reviewer_change_minutes %} <small>(T3 reviewer changed the prefill by {{ p.reviewer_change_minutes }} min)</small>{% endif %}</td></tr>
                         <tr data-lost-minutes="{{ p.lost_minutes }}"><th>Approved time lost before pricing</th><td><strong>{{ p.lost_minutes }} min</strong> <small>(T2 deduction {{ p.deduction }}{% if p.t3 %}, T3 reviewer {{ p.reviewer_change_minutes }}{% endif %})</small></td></tr>

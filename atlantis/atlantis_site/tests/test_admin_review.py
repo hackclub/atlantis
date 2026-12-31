@@ -1256,20 +1256,58 @@ class PayoutScopeTests(BaseTestCase):
 		self.assertEqual(reship.status, Ship.ShipStatus.T3_QUEUE)
 		self.assertEqual(T2.objects.get(ship=reship).deductions, 200)
 
-	def test_a_returned_ships_deduction_carries_to_the_next_t2_pass(self):
-		# The reported bug: 60 minutes deducted, the ship sent back to T1,
-		# and the next T2 pass started from zero, so the time came back.
-		ship = make_ship(self.project, status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(180,))
-		self.assertEqual(self._t2_page(ship).context["carried_deductions"], 0)
+	def _t2_decide(self, ship, decision, deductions):
 		self.client.post(reverse("t2_decision", args=[ship.id]), {
-			"decision": T2.Decision.RETURN_T1, "deductions": "60",
-			"feedback": "fix it", "justification": "an hour was another project",
+			"decision": decision, "deductions": str(deductions),
+			"feedback": "fix it", "justification": "checked the hours",
 		})
+		ship.refresh_from_db()
+
+	def test_a_returning_passs_deduction_stays_deducted(self):
+		# Deducted while sending the ship back, the time stays off: the next
+		# pass reviews what's left, and its own deduction comes off on top.
+		ship = make_ship(self.project, status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(180,))
+		self._t2_decide(ship, T2.Decision.RETURN_T1, 60)
+		self.assertEqual(ship.status, Ship.ShipStatus.T1_QUEUE)
 		Ship.objects.filter(id=ship.id).update(status=Ship.ShipStatus.T2_QUEUE)
 
 		response = self._t2_page(ship)
-		self.assertEqual(response.context["carried_deductions"], 60)
-		self.assertContains(response, 'value="60"')
+		self.assertEqual(response.context["kept_deductions"], 60)
+		self.assertEqual(response.context["carried_deductions"], 0)
+		self.assertEqual(response.context["logged_time"], 120)
+		self.assertNotContains(response, 'value="60"')
+
+		# The ceiling is what's left, not the whole.
+		self._t2_decide(ship, T2.Decision.APPROVE, 121)
+		self.assertEqual(ship.status, Ship.ShipStatus.T2_QUEUE)
+		self._t2_decide(ship, T2.Decision.APPROVE, 15)
+		self.assertEqual(ship.status, Ship.ShipStatus.T3_QUEUE)
+
+		response = self._t3_page(ship)
+		self.assertEqual(response.context["deductions"], 75)
+		self.assertEqual(response.context["total_time"], 105)
+
+	def test_each_returning_pass_adds_to_the_deduction(self):
+		ship = make_ship(self.project, status=Ship.ShipStatus.T2_QUEUE, journal_minutes=(180,))
+		self._t2_decide(ship, T2.Decision.CHANGES, 30)
+		Ship.objects.filter(id=ship.id).update(status=Ship.ShipStatus.T2_QUEUE)
+		self._t2_decide(ship, T2.Decision.RETURN_T1, 20)
+		Ship.objects.filter(id=ship.id).update(status=Ship.ShipStatus.T2_QUEUE)
+		self._t2_decide(ship, T2.Decision.APPROVE, 0)
+
+		self.assertEqual(self._t3_page(ship).context["deductions"], 50)
+
+	def test_an_earlier_returns_deduction_is_not_applied_again(self):
+		# Returns recorded before deductions were kept count as they did: a
+		# later pass that deducted the same time again replaces them, so the
+		# time comes off once.
+		ship = make_ship(self.project, status=Ship.ShipStatus.T3_QUEUE, journal_minutes=(180,))
+		for decision in (T2.Decision.RETURN_T1, T2.Decision.APPROVE):
+			T2.objects.create(
+				ship=ship, reviewer=self.reviewer, decision=decision,
+				deductions=60, feedback="", justification="",
+			)
+		self.assertEqual(self._t3_page(ship).context["deductions"], 60)
 
 	def test_the_latest_pass_is_the_one_carried(self):
 		# A later pass that lowered the deduction stands over an earlier one.
