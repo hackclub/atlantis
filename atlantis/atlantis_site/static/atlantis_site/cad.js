@@ -20,8 +20,69 @@ await ready();
 // from, for FreeCAD, STEP, IGES and BREP files. `remember` has unc look for
 // (and keep) OpenCascade's meshes on disk: on for a ship whose meshes were
 // made ahead (prefetch.js), which deletes them once they are done with.
+// What it opens has its imports marked on the timeline (markImports).
 export function uncFor(card, remember = remembering()) {
-    return createUnc({ plugins: [onshape], remember, ...(card?.dataset.occtBase ? { occtBase: card.dataset.occtBase } : {}) });
+    const unc = createUnc({ plugins: [onshape], remember, ...(card?.dataset.occtBase ? { occtBase: card.dataset.occtBase } : {}) });
+    return { ...unc, open: async (...args) => markImports(await unc.open(...args)) };
+}
+
+// Timeline steps that bring in geometry made somewhere else, rather than
+// model it, by the title unc gives them: Fusion's base features (imported or
+// direct-edited bodies), pasted component copies and inserted fasteners,
+// SolidWorks' imported bodies and surfaces (Type "Imported", in the file's
+// language: "Importée", "Importiert"…), FreeCAD's base features and shape
+// binders, and Onshape's Import and Derived (onshape_plugin.js).
+const IMPORT_TITLES = /^(base feature|feature base|component copy|insert fastener|(surface-)?import\S*|derived?|(sub )?shape binder|clone)$/i;
+// Fusion steps unc leaves untitled ("Feature"), by the name Fusion gives
+// them: an inserted mesh, bodies pasted in, and a derive from another design.
+const IMPORT_NAMES = /^(base ?mesh ?feature|copy ?paste|derive)$/i;
+
+const isImport = (step) => step.linked || step.link !== undefined || IMPORT_TITLES.test(step.title || '')
+    || (step.kind === 'other' && IMPORT_NAMES.test(String(step.name).replace(/\d+$/, '')));
+
+// Gives each import step the kind `imported`, which the viewer draws with
+// the icon below and review.css lights up, and says so in its dialog; its
+// title still says what it was (Base Feature, Component Copy…). Archives'
+// files and timelines loaded on request are marked as they open.
+function markSteps(steps) {
+    for (const step of steps || []) {
+        // (By kind: Fusion records pasted bodies with a sketch's id, so unc
+        // flags them as sketches too.)
+        if (step.kind === 'sketch' || step.kind === 'imported' || !isImport(step)) continue;
+        step.kind = 'imported';
+        step.settings = [['Source', 'Brought in, not modelled in this design'], ...(step.settings || [])];
+    }
+    return steps;
+}
+
+// The viewer's icons for what caca has none of, passed to each viewer here
+// and in onshape_viewer.js: an import, a part in caca's own outline with a
+// violet arrow coming into it. Fixed markup, never file data.
+export const icons = {
+    steps: {
+        imported: '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path class="cad-i-part" d="M6.5 5.5h7v8h-7z"/><path d="M1.5 2.5 8.6 9.6M4.6 9.6h4v-4" fill="none" stroke="#a983f0" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    },
+};
+
+function markImports(answer) {
+    if (answer?.kind === 'collection') {
+        for (const entry of answer.entries) {
+            const open = entry.open;
+            entry.open = async (...args) => markImports(await open(...args));
+        }
+        return answer;
+    }
+    if (!answer || answer.kind === 'picture') return answer;
+    markSteps(answer.timeline);
+    if (answer.loadTimeline) {
+        const load = answer.loadTimeline;
+        answer.loadTimeline = async (...args) => {
+            const loaded = await load(...args);
+            markSteps(Array.isArray(loaded) ? loaded : loaded?.steps);
+            return loaded;
+        };
+    }
+    return answer;
 }
 
 // The card's file: the copy fetched ahead, when there is one, or its address.
@@ -44,7 +105,7 @@ const NOTES = 500;
 // with Esc or the sidebar's button while the file on show isn't a design.
 // Returns what mountFiles does.
 export function showFiles(host, collection) {
-    const list = mountFiles(host, collection, { keyFiles: { notes: NOTES } });
+    const list = mountFiles(host, collection, { icons, keyFiles: { notes: NOTES } });
     const box = host.querySelector('.cad-files');
     const preview = box.querySelector('.cad-files-preview');
     const pane = box.querySelector('.cad-files-pane');
@@ -110,6 +171,7 @@ export function showCard(card, app, format) {
     const summary = card.querySelector('[data-fusion-summary]');
     return mount(card.querySelector('[data-cad-viewer]'), {
         app,
+        icons,
         open: async (options) => {
             const { source, name } = await sourceOf(card.dataset.fusionUrl);
             return uncFor(card).open(source, { ...options, format, ...(name ? { name } : {}) });

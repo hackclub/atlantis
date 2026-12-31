@@ -2953,6 +2953,21 @@
     --cad-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
 }
 
+/* Timeline steps that brought in geometry made elsewhere (imported or base
+   features, inserted or copied components; cad.js marks them), in violet
+   like their icon's arrow, so they stand out from what was modelled. Picked,
+   one keeps the violet as a line along its foot. */
+.root-page .cad-step.is-imported {
+    background: rgba(143, 99, 232, 0.22);
+    border-color: rgba(169, 131, 240, 0.6);
+}
+.root-page .cad-step.is-imported:hover { background: rgba(143, 99, 232, 0.36); border-color: #a983f0; }
+.root-page .cad-step.is-imported.is-current {
+    background: var(--cad-pick);
+    border-color: var(--cad-pick-line);
+    box-shadow: inset 0 -2px #a983f0;
+}
+
 /* In the viewer's place until it starts, as tall as it will be. */
 .root-page .rv-cad-waiting {
     display: flex;

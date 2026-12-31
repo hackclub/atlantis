@@ -23,6 +23,9 @@ const KINDS = {
     mirror: ['mirror', 'Mirror'], linearPattern: ['pattern', 'Linear Pattern'],
     circularPattern: ['pattern', 'Circular Pattern'], curvePattern: ['pattern', 'Curve Pattern'],
     shell: ['shell', 'Shell'], cPlane: ['plane', 'Plane'], mate: ['other', 'Mate'],
+    // Parts brought in from an uploaded file or another Part Studio, which
+    // the timeline marks as imports (cad.js).
+    importForeign: ['base', 'Import'], importDerived: ['component', 'Derived'],
 };
 
 function floats(base64) {
