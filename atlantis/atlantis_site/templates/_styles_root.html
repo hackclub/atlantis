@@ -9,6 +9,10 @@ scoped to .root-page (or the viewer), so they would only be dead weight there.
 <link rel="stylesheet" href="{% static 'atlantis_site/css/admin.css' %}">
 {# The CAD viewer (the @arcaege/caca package). Before review.css, which gives it this site's colours. #}
 <link rel="stylesheet" href="{% static 'caca/viewer.css' %}">
+{# caca's own font, for the viewer in full page (review.css). A font file only downloads once something uses it. #}
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/barlow-semi-condensed@5.2.7/latin-400.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/barlow-semi-condensed@5.2.7/latin-500.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@fontsource/barlow-semi-condensed@5.2.7/latin-600.css">
 {# Reviewer desks and the reviewer shell. After admin.css so it can specialise the admin card/table rules. #}
 <link rel="stylesheet" href="{% static 'atlantis_site/css/review.css' %}">
 {# The Lookout review page. After review.css because it leans on .rv-btn and the shortcut dialog. #}

@@ -716,20 +716,20 @@
 /* Each file's badge in the viewer's list, after its type tag. A file that no
    longer matches can't be picked, so everything on its row but the badge
    that says why is dimmed. */
-.root-page .rv-card-printables .cad-files-file .rv-chip {
+.root-page .rv-card-printables :is(.cad-files-file, .cad-files-key) .rv-chip {
     flex: none;
     margin-left: 6px;
 }
 
-.root-page .rv-card-printables .cad-files-file.is-off {
+.root-page .rv-card-printables :is(.cad-files-file, .cad-files-key).is-off {
     cursor: not-allowed;
 }
 
-.root-page .rv-card-printables .cad-files-file.is-off:hover {
+.root-page .rv-card-printables :is(.cad-files-file, .cad-files-key).is-off:hover {
     background: none;
 }
 
-.root-page .rv-card-printables .cad-files-file.is-off > :not(.rv-chip) {
+.root-page .rv-card-printables :is(.cad-files-file, .cad-files-key).is-off > :not(.rv-chip) {
     opacity: 0.45;
 }
 
@@ -2953,11 +2953,6 @@
     --cad-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
 }
 
-/* The light bulb (cad_icons.js): lit yellow when shown, a grey outline when
-   hidden. */
-.root-page .cad-bulb .bulb-glass { fill: #ffd84a; stroke: #a7861a; stroke-width: 0.9; }
-.root-page .cad-bulb[aria-pressed="false"] .bulb-glass { fill: none; stroke: var(--cad-ink-3); }
-
 /* In the viewer's place until it starts, as tall as it will be. */
 .root-page .rv-cad-waiting {
     display: flex;
@@ -2996,22 +2991,28 @@
 }
 .root-page .rv-zip-load:hover { background: var(--cad-hover); }
 
-/* Full page: the viewer at the size caca's own page gives it, which has room
-   for more than a card. --cad-scale goes on every .cad-root around it, since
-   each works out its own --px. A list of files (rv-files-full, set by
-   fullPageFiles in cad.js) takes its list along as a sidebar. */
-.root-page .cad-root:has(.is-fullpage, .rv-files-full) { --cad-scale: 1.25; font-size: 14px; }
+/* Full page: the viewer as caca's own page has it (site/src/style.css in
+   caca), its sizes, font and layout, with this site's colours. --cad-scale goes
+   on every .cad-root around it, since each works out its own --px. A list of
+   files (rv-files-full, set by showFiles in cad.js) takes its list along as a
+   sidebar, with caca's search box, tabs and resizable edge (file_list.js). */
+.root-page .cad-root:has(.is-fullpage, .rv-files-full) {
+    --cad-scale: 1.25;
+    font-family: 'Barlow Semi Condensed', 'Arial Narrow', system-ui, sans-serif;
+    font-size: 14px;
+}
 .root-page .is-fullpage .cad-browser { width: 300px; }
 .root-page .is-fullpage .cad-browser .cad-icon svg { width: 18px; height: 18px; }
 .root-page .is-fullpage .cad-status:not(.is-wide) { padding-left: 320px; }
 .root-page .is-fullpage .cad-tools { max-width: calc(100% - 324px); }
+.root-page .is-fullpage :is(.cad-pane-title, .cad-dialog-title) { text-transform: none; letter-spacing: 0; }
 @media (max-width: 720px) {
     .root-page .cad-root:has(.is-fullpage, .rv-files-full) { --cad-scale: 1.15; }
     .root-page .is-fullpage .cad-browser { width: 200px; }
     .root-page .is-fullpage .cad-status:not(.is-wide) { padding-left: 216px; }
     .root-page .is-fullpage .cad-tools { max-width: calc(100% - 220px); }
 }
-/* The toolbar keeps to icons where its words, bigger now, would no longer fit. */
+/* The toolbar keeps to icons where its words would no longer fit. */
 @container cad-stage (max-width: 980px) {
     .root-page .is-fullpage .cad-tools > .cad-tool:has(.cad-icon) .cad-label,
     .root-page .is-fullpage .cad-tools > .cad-tool kbd,
@@ -3027,12 +3028,13 @@
     z-index: 1000;
     inset: 0;
     display: grid;
-    grid-template-columns: clamp(180px, clamp(250px, 32%, 400px), calc(100% - 320px)) minmax(0, 1fr);
+    grid-template-columns: clamp(180px, var(--files-width, clamp(250px, 32%, 400px)), calc(100% - 320px)) minmax(0, 1fr);
     border-top: 0;
     background: var(--cad-bar);
 }
 .root-page .rv-files-full .cad-files-pane { max-height: none; min-height: 0; border-right: 1px solid var(--cad-line-soft); }
-.root-page .rv-files-full .cad-files-preview { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.root-page .rv-files-full :is(.cad-files-pane, .files-edge) { grid-area: 1 / 1; }
+.root-page .rv-files-full .cad-files-preview { display: flex; flex-direction: column; grid-area: 1 / 2; min-width: 0; min-height: 0; }
 .root-page .rv-files-full .cad-file { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .root-page .rv-files-full .cad-file-stage { flex: 1; min-height: 0; }
 /* The viewer fills its side of the page, not the whole of it. */
@@ -3040,20 +3042,51 @@
 .root-page .rv-files-full .cad-file-text { flex: 1; max-height: none; }
 .root-page .rv-files-full .cad-file-image { flex: 1; align-items: center; min-height: 0; overflow: auto; }
 .root-page .rv-files-full .cad-file-image img { max-height: 100%; }
+.root-page .rv-files-full .cad-file-image.is-vector { container-type: size; }
+.root-page .rv-files-full .cad-file-image.is-vector img { width: min(100cqw, 100cqh * var(--ratio, 1)); max-height: none; }
 .root-page .rv-files-full .cad-file-media { flex: 1; min-height: 0; }
 .root-page .rv-files-full .cad-file-media video { max-height: 100%; }
+/* The edge between them, wider to grab than it looks. */
+.root-page .files-edge { display: none; }
+.root-page .rv-files-full .files-edge {
+    display: block;
+    position: relative;
+    z-index: 5;
+    justify-self: end;
+    width: 11px;
+    margin-right: -6px;
+    cursor: col-resize;
+    touch-action: none;
+}
+.root-page .files-edge::after {
+    content: '';
+    position: absolute;
+    inset: 0 4px;
+    background: var(--cad-pick-line);
+    opacity: 0;
+    transition: opacity 120ms ease;
+}
+.root-page .files-edge:hover::after, .root-page .files-edge.is-dragging::after, .root-page .files-edge:focus-visible::after { opacity: 1; }
+.root-page .files-edge:focus-visible { outline: 0; }
 @media (max-width: 860px) {
     .root-page .cad-files.rv-files-full { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 30%) minmax(0, 1fr); }
+    .root-page .rv-files-full .cad-files-preview { grid-area: 2 / 1; }
+    .root-page .rv-files-full .files-edge { display: none; }
     .root-page .rv-files-full .cad-files-pane { border-right: 0; border-bottom: 1px solid var(--cad-line-soft); }
 }
+
+/* In the card the list is the plain tree: the search box and tabs are for
+   full page. */
+.root-page .cad-files:not(.rv-files-full) :is(.cad-files-head, .cad-files-pane > .cad-files-status[role="status"]) { display: none; }
+.root-page .cad-files:not(.rv-files-full) .cad-files-pane.has-search { padding-top: calc(6 * var(--px)); }
 
 /* A design's viewer has its own way out of full page; anything else shown
    has this, at the top of the sidebar. */
 .root-page .rv-files-exit { display: none; }
 .root-page .rv-files-full:not(:has(.cad-files-preview .cad)) .rv-files-exit {
     display: block;
-    margin: 4px 12px 8px;
-    padding: 5px 12px;
+    margin: calc(8 * var(--px)) calc(12 * var(--px)) 0;
+    padding: calc(5 * var(--px)) calc(12 * var(--px));
     font: inherit;
     font-size: calc(12.5 * var(--px));
     color: var(--cad-ink);
