@@ -257,8 +257,10 @@ def summary():
 	"""Where the open projects stand now, from their stored listings.
 
 	Counts the projects whose listing has files to upload; complete is how
-	many have every listed file uploaded in that version, and the owners_
-	figures count a person once all their counted projects are complete.
+	many have every listed file uploaded in that version, and started how
+	many have at least one. The owners_ figures count a person once all
+	their counted projects are complete, and owners_started once any one of
+	them has a file uploaded.
 	missing maps each owner with a project short of files to those projects,
 	oldest first. Finalized projects (latest ship finalized) count towards
 	the figures but are left out of missing, so their owners aren't DM'd.
@@ -282,6 +284,9 @@ def summary():
 	):
 		held.setdefault(project_id, set()).add((file_id, etag))
 	short = sorted(pid for pid in counted if listed[pid] - held.get(pid, set()))
+	# At least one listed file uploaded in its current version, all of them
+	# included.
+	started = {pid for pid in counted if listed[pid] & held.get(pid, set())}
 	finalized = finalized_project_ids(short)
 	missing = {}
 	for project in (
@@ -296,6 +301,8 @@ def summary():
 	owners_short = {owners[pid] for pid in short}
 	owner_total = len(set(owners.values()))
 	owners_complete = owner_total - len(owners_short)
+	# And once any one of them has some of its files uploaded.
+	owners_started = len({owners[pid] for pid in started})
 	used = [listings[model_id].fetched_at for model_id in model_ids if model_id in listings]
 	total = len(counted)
 	return {
@@ -310,6 +317,10 @@ def summary():
 		"owners_total": owner_total,
 		"owners_complete": owners_complete,
 		"owners_percent": round(100 * owners_complete / owner_total) if owner_total else None,
+		"started": len(started),
+		"started_percent": round(100 * len(started) / total) if total else None,
+		"owners_started": owners_started,
+		"owners_started_percent": round(100 * owners_started / owner_total) if owner_total else None,
 		"not_looked_up": unlisted,
 		"oldest_listing": min(used, default=None),
 	}

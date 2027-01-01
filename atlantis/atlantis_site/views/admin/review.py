@@ -23,7 +23,7 @@ from ...models import (
 from ...checklists import T1_CHECKLIST, T3_CHECKLIST, ticked, unticked, unticked_message
 from ...returned import APPROVED_AT, overturned_approval, return_reasons
 from ...submissions import build_generated_justification, build_override_justification, submit_ship
-from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, find_slack_message, slack_mention, record_audit, record_audits, get_model_info, printables_model_id, printables_files, printables_required_files, printables_files_updated, printables_file_tree, printables_license_terms, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
+from ..helpers import check_perms, staff_member_required, run_in_background, send_slack_dm, send_slack_message, slack_permalink, find_slack_message, slack_mention, record_audit, record_audits, get_model_info, printables_model_id, printables_files, printables_files_of_type, UPLOADABLE_FILE_TYPES, PRINTABLES_FILE_LISTS, printables_files_updated, printables_file_tree, printables_license_terms, build_journal_timeline, reviewer_leaderboards, approved_minutes_for_journals, build_review_history, carried_deductions_for_ship, payable_minutes_for_ship, payout_buckets, ship_payout, rate_limit, safe_redirect_back, display_name, is_valid_image_url, random_storage_key, sniff_image_extension, validate_file_size, INT_FIELD_MAX, INT_FIELD_MIN
 from ...challenge import brackets_for, draw_brackets, drawn_from_breakdown, release_brackets
 from .streak import record_decision
 from .queue import (
@@ -426,42 +426,66 @@ def printables_listing(ship):
         "model": model,
     }
 
-def printables_uploads(ship, printables):
-    """The owner's uploaded copies of their Printables files, each rechecked
-    against the listing the page just fetched: `matches` when its ETag is the
-    one Printables gives that file now. Without a listing (Printables
-    couldn't be reached) nothing is rechecked and `matches` is None.
+def printables_file_rows(ship, printables):
+    """Every file on the ship's Printables page, as the Printables files
+    card lists them, each with its `state`:
 
-    Only matching copies get a download link and go in the file viewer."""
+    - "matches": the owner uploaded this version, and `url` downloads it;
+    - "stale": the owner uploaded a version Printables has since replaced;
+    - "missing": a STEP, STL or 3MF file the owner hasn't uploaded;
+    - "no_etag": one of those that Printables gives no ETag for (an older
+      upload), so no copy of it can be matched;
+    - "unsupported": any other type of file, which isn't uploaded here.
+
+    An uploaded copy of a file no longer on the page is listed as "stale"
+    too. Without a listing (Printables couldn't be reached) only the uploads
+    are listed, as "unchecked", and still download.
+    """
     uploads = list(ship.project.printables_uploads.order_by("folder", "name"))
-    current = None
-    if printables is not None and printables.get("model") is not None:
-        current = {(file["id"], file["etag"]) for file in printables_required_files(printables["model"])}
-    rows = []
+    model = printables.get("model") if printables else None
+
+    def row(path, size, state, upload=None):
+        url = reverse("review_printables_file", args=[upload.id, upload.name]) if state in ("matches", "unchecked") else ""
+        return {"path": path, "size": size, "state": state, "url": url}
+
+    def path_of(item):
+        return f"{item['folder']}/{item['name']}" if item.get("folder") else item["name"]
+
+    if model is None:
+        return [row(path_of({"folder": u.folder, "name": u.name}), u.size, "unchecked", u) for u in uploads]
+
+    by_file = {}
     for upload in uploads:
-        matches = None if current is None else (upload.printables_file_id, upload.etag) in current
-        rows.append({
-            "name": upload.name,
-            "path": f"{upload.folder}/{upload.name}" if upload.folder else upload.name,
-            "size": upload.size,
-            "matches": matches,
-            "url": reverse("review_printables_file", args=[upload.id, upload.name]) if matches is not False else "",
-        })
+        by_file.setdefault(upload.printables_file_id, []).append(upload)
+    uploadable = {file["id"] for file in printables_files_of_type(model, UPLOADABLE_FILE_TYPES)}
+    rows, listed = [], set()
+    for kind in PRINTABLES_FILE_LISTS:
+        for file in model.get(kind) or []:
+            listed.add(file["id"])
+            path, size, copies = path_of(file), file.get("fileSize") or 0, by_file.get(file["id"], [])
+            match = next((u for u in copies if file.get("etag") and u.etag == file["etag"]), None)
+            if match:
+                rows.append(row(path, size, "matches", match))
+            elif file["id"] not in uploadable:
+                rows.append(row(path, size, "unsupported"))
+            elif not file.get("etag"):
+                rows.append(row(path, size, "no_etag"))
+            elif copies:
+                rows.append(row(path, size, "stale"))
+            else:
+                rows.append(row(path, size, "missing"))
+    for upload in uploads:
+        if upload.printables_file_id not in listed:
+            rows.append(row(path_of({"folder": upload.folder, "name": upload.name}), upload.size, "stale"))
+    rows.sort(key=lambda r: r["path"].lower())
     return rows
 
 
 def printables_context(ship, printables):
-    """The Printables part of a review page: the listing, and the uploaded
-    copies rechecked against it, which the Printables files card lists."""
-    uploads = printables_uploads(ship, printables)
-    return {
-        "printables": printables,
-        "printables_uploads": uploads,
-        "printables_files_json": [
-            {"path": upload["path"], "size": upload["size"], "url": upload["url"], "matches": upload["matches"]}
-            for upload in uploads
-        ],
-    }
+    """The Printables part of a review page: the listing, and every file on
+    it with what the owner has uploaded of it, which the Printables files
+    card lists."""
+    return {"printables": printables, "printables_files_json": printables_file_rows(ship, printables)}
 
 
 def can_roll_back(user):

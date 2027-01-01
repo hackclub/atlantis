@@ -237,6 +237,10 @@ class UploadReminderTests(BaseTestCase):
 		# Four owners, Slack or not. One has a complete and an incomplete
 		# project, so only the owner of 108 counts as done.
 		self.assertIn("<strong>25%</strong> of people have uploaded all their files (1 of 4)", page)
+		# Some: 101 (one of two files), 102 and 108. Per person, the owner of
+		# 101 and 102, and the owner of 108.
+		self.assertIn("<strong>50%</strong> of projects have some files uploaded (3 of 6)", page)
+		self.assertIn("<strong>50%</strong> of people have uploaded some of their files (2 of 4)", page)
 		self.assertIn("(1 finalized, which aren't DM'd)", page)
 		self.assertIn("and 1 has no Slack account", page)
 		self.assertIn('name="people" value="2"', page)
@@ -392,10 +396,17 @@ class ReviewPrintablesFilesTests(BaseTestCase):
 		partly = self._ship("202", [b1, b2], held=[b1])
 		c1, c2 = listed("31", "small.step", "e31-1", 5), listed("32", "big.step", "e32-1", 9)
 		complete = self._ship("203", [c1, c2], held=[c1, c2])
+		# Only a copy of an older version: as good as nothing uploaded.
+		stale = self._ship("204", [listed("41", "d.step", "e41-2", 5)], held=[listed("41", "d.step", "e41-1", 5)])
 		from ..views.admin.queue import QUEUES
-		# Oldest first otherwise, but the complete one, though newest, leads.
-		self.assertEqual(list(QUEUES["t1"].pending().values_list("id", flat=True)), [complete.id, older.id, partly.id])
-		self.assertContains(self.client.get(reverse("review_dash")), "files uploaded", count=1)
+		# Oldest first within each group, but the complete one, though newest,
+		# leads, and the partly uploaded one comes next.
+		self.assertEqual(
+			list(QUEUES["t1"].pending().values_list("id", flat=True)), [complete.id, partly.id, older.id, stale.id],
+		)
+		desk = self.client.get(reverse("review_dash"))
+		self.assertContains(desk, "files uploaded", count=1)
+		self.assertContains(desk, ">partially uploaded</span>", count=1)
 
 		# Reviewing another ship, the page fetches and meshes ahead the next
 		# one's biggest matching STEP file.
@@ -405,9 +416,12 @@ class ReviewPrintablesFilesTests(BaseTestCase):
 
 	def test_review_page_rechecks_uploads_and_only_matching_ones_download(self):
 		current, old = listed("11", "a.step", "e11-2", 5), listed("12", "b.stl", "e12-1", 5)
-		ship = self._ship("201", [current], held=[current, old])
+		changed, changed_before = listed("13", "c.3mf", "e13-2", 6), listed("13", "c.3mf", "e13-1", 6)
+		missing, no_etag = listed("14", "d.stl", "e14-1", 7, folder="parts"), listed("15", "e.step", None, 8)
+		ship = self._ship("201", [current, changed, missing], held=[current, old, changed_before])
 		Project.objects.filter(pk=ship.project_id).update(editor_model_url="editor_models/design.f3d")
-		model = printables_model(current)
+		model = printables_model(current, changed, missing, no_etag)
+		model["gcodes"] = [listed("16", "f.gcode", "e16-1", 9)]
 		with patch("atlantis_site.views.admin.review.get_model_info", return_value=model) as lookup, \
 				patch("atlantis_site.views.helpers._fetch_model_info", return_value=model):
 			page = self.client.get(reverse("review_project", args=[ship.id])).content.decode()
@@ -418,9 +432,16 @@ class ReviewPrintablesFilesTests(BaseTestCase):
 		# The card's file viewer lists both, each marked, and only the
 		# matching one can be opened. Nothing else on the page lists them.
 		viewer = json.loads(page.split('<script id="printablesViewable" type="application/json">', 1)[1].split("</script>", 1)[0])
+		# Every file on the page is listed, greyed out (no url) unless it is a
+		# copy that matches: b.stl's file is gone from Printables and c.3mf has
+		# changed since its copy was uploaded.
 		self.assertEqual(viewer, [
-			{"path": "a.step", "size": 5, "url": reverse("review_printables_file", args=[good.id, "a.step"]), "matches": True},
-			{"path": "b.stl", "size": 5, "url": "", "matches": False},
+			{"path": "a.step", "size": 5, "state": "matches", "url": reverse("review_printables_file", args=[good.id, "a.step"])},
+			{"path": "b.stl", "size": 5, "state": "stale", "url": ""},
+			{"path": "c.3mf", "size": 6, "state": "stale", "url": ""},
+			{"path": "e.step", "size": 8, "state": "no_etag", "url": ""},
+			{"path": "f.gcode", "size": 9, "state": "unsupported", "url": ""},
+			{"path": "parts/d.stl", "size": 7, "state": "missing", "url": ""},
 		])
 		self.assertNotIn(f"/root/printables-files/{stale.id}/", page)
 		self.assertNotIn(f'href="{reverse("review_printables_file", args=[good.id, "a.step"])}"', page)

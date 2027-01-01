@@ -49,7 +49,7 @@ from ...models import (
 )
 from ..helpers import (
     staff_member_required, approved_minutes_by_project, approved_minutes_for_journals, display_name, format_minutes,
-    approved_minutes_of_annotated, payable_minutes_by_ship, printables_complete_project_ids, printables_model_id,
+    approved_minutes_of_annotated, payable_minutes_by_ship, printables_model_id, printables_upload_progress,
     timelapse_cleared_ships, tracked_minutes_for_journals,
 )
 
@@ -257,9 +257,9 @@ class Queue:
         people who have been waiting longest.
 
         On the ship desks, ships whose projects have every STEP, STL and 3MF
-        file on their Printables page uploaded (printables_complete_project_ids,
-        read from the stored listings) go ahead of the rest, each group in the
-        order above. A project sent back to its owner more than
+        file on their Printables page uploaded go first, then those with at
+        least one of them uploaded, then the rest (printables_upload_progress,
+        read from the stored listings), each group in the order above. A project sent back to its owner more than
         SEND_BACK_LIMIT times goes below all of that (send_backs).
 
         Given the reviewer looking at it, the T1 and T2 desks then put up to
@@ -296,15 +296,17 @@ class Queue:
             base = timelapse_cleared_ships(base)
         # A project sent back more than SEND_BACK_LIMIT times waits behind
         # everything else, debt and long waits included. Above that line,
-        # ships whose projects have every Printables file uploaded go first.
-        order = ("sent_back_often", "-files_uploaded", "priority", "created_at", "id")
-        complete = printables_complete_project_ids()
+        # ships whose projects have every Printables file uploaded go first
+        # (upload_rank 0), then those with some uploaded (1), then the rest.
+        order = ("sent_back_often", "upload_rank", "priority", "created_at", "id")
+        progress = printables_upload_progress()
         items = (
             base
-            .annotate(files_uploaded=Case(
-                When(project_id__in=complete, then=Value(True)),
-                default=Value(False),
-                output_field=BooleanField(),
+            .annotate(upload_rank=Case(
+                When(project_id__in=progress["complete"], then=Value(0)),
+                When(project_id__in=progress["partial"], then=Value(1)),
+                default=Value(2),
+                output_field=IntegerField(),
             ))
             .annotate(in_debt=owner_in_debt("project__owner"))
             .annotate(priority=queue_priority("created_at"))
