@@ -1,4 +1,5 @@
 import io
+import json
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -414,10 +415,15 @@ class ReviewPrintablesFilesTests(BaseTestCase):
 		lookup.assert_called_with("201", fresh=True)
 		good = PrintablesUpload.objects.get(name="a.step")
 		stale = PrintablesUpload.objects.get(name="b.stl")
-		self.assertIn("matches Printables", page)
-		self.assertIn("no longer matches", page)
-		self.assertIn(reverse("review_printables_file", args=[good.id, "a.step"]), page)
+		# The card's file viewer lists both, each marked, and only the
+		# matching one can be opened. Nothing else on the page lists them.
+		viewer = json.loads(page.split('<script id="printablesViewable" type="application/json">', 1)[1].split("</script>", 1)[0])
+		self.assertEqual(viewer, [
+			{"path": "a.step", "size": 5, "url": reverse("review_printables_file", args=[good.id, "a.step"]), "matches": True},
+			{"path": "b.stl", "size": 5, "url": "", "matches": False},
+		])
 		self.assertNotIn(f"/root/printables-files/{stale.id}/", page)
+		self.assertNotIn(f'href="{reverse("review_printables_file", args=[good.id, "a.step"])}"', page)
 		# Below the editor file's preview, each with a Shift key to jump to.
 		self.assertLess(page.index('data-card="fusion" data-jump="m"'), page.index('data-card="printablesfiles" data-jump="p"'))
 

@@ -62,6 +62,17 @@
 
 /* ---------- top bar ---------- */
 
+/* The top bar and the progress hairline under it. On a narrow screen the
+   shell becomes an ordinary scrolling page, so this keeps the queue buttons
+   and the subject in reach; in the two-column layout nothing scrolls past it
+   and sticky changes nothing. */
+.root-page .rv-masthead {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    flex-shrink: 0;
+}
+
 .root-page .rv-topbar {
     display: flex;
     align-items: center;
@@ -513,9 +524,12 @@
     border-style: dashed;
 }
 
+/* Too narrow for the screenshot and the text side by side: the text goes
+   underneath at full width rather than squeezing beside the screenshot. */
 @media (max-width: 720px) {
-    .root-page .rv-panel-head { flex-wrap: wrap; }
+    .root-page .rv-panel-head { flex-direction: column; }
     .root-page .rv-shot { width: 100%; max-width: 320px; }
+    .root-page .rv-panel-head-text { width: 100%; }
 }
 
 .root-page .rv-title-id {
@@ -693,43 +707,35 @@
 /* The owner's uploaded copies of their Printables files, one row each:
    name, size, whether it still matches Printables, and its download. They
    head the Printables files card, over its viewer. */
-.root-page .rv-printables-uploads {
+.root-page .rv-printables-none {
+    margin: 0;
     padding: 10px 16px;
-    border-bottom: 1px solid var(--oc-line);
+    white-space: normal;
 }
 
-.root-page .rv-printables-uploads .rv-band-link { white-space: normal; }
+/* Each file's badge in the viewer's list, after its type tag. A file that no
+   longer matches can't be picked, so everything on its row but the badge
+   that says why is dimmed. */
+.root-page .rv-card-printables .cad-files-file .rv-chip {
+    flex: none;
+    margin-left: 6px;
+}
+
+.root-page .rv-card-printables .cad-files-file.is-stale {
+    cursor: not-allowed;
+}
+
+.root-page .rv-card-printables .cad-files-file.is-stale:hover {
+    background: none;
+}
+
+.root-page .rv-card-printables .cad-files-file.is-stale > :not(.rv-chip) {
+    opacity: 0.45;
+}
 
 /* Shift+M and Shift+P bring a card to the top of the window, clear of the
    review bar over it. */
 .root-page details[data-jump] { scroll-margin-top: 96px; }
-
-.root-page .rv-uploads {
-    margin: 0;
-    padding: 0;
-    list-style: none;
-    max-height: 240px;
-    overflow-y: auto;
-}
-
-.root-page .rv-uploads li {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 3px 0;
-    font-size: 12px;
-    color: var(--oc-ink);
-}
-
-.root-page .rv-uploads .rv-upload-name {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
-.root-page .rv-uploads .rv-band-sub { margin-top: 0 !important; flex: none; }
-.root-page .rv-uploads .rv-btn { margin-left: auto; flex: none; }
 
 /* The listing's files as a folder tree, scrolling past about a dozen rows so
    a model with a hundred parts doesn't push the record off the screen. */

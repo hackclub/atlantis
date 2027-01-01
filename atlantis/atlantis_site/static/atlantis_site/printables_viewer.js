@@ -8,8 +8,46 @@ import { icons } from './cad_icons.js';
 // file viewer as the zip card shows an archive's files. Each file is fetched
 // when it is picked, from the copy fetched ahead (prefetch.js) when there is
 // one, and a STEP file meshed ahead is found again by unc's `remember`.
+//
+// Every upload is listed with a badge saying whether it still matches the
+// file on Printables. One that doesn't has no URL (the server refuses it), so
+// it goes to caca as `encrypted`, the one kind of file caca lists without
+// letting it be picked, and its row is then relabelled.
 
 const STEP = /\.(step|stp)$/i;
+
+const BADGES = {
+    true: ['rv-chip-good', 'matches', 'Its ETag is the one Printables gives this file now'],
+    null: ['rv-chip-quiet', 'not rechecked', "Printables couldn't be reached to recheck it"],
+    false: ['rv-chip-bad', 'no longer matches', 'The file has changed or gone on Printables since, so it can\'t be opened'],
+};
+
+// A file row's path in the tree: the folders it sits in, then its name.
+function pathOf(row) {
+    const parts = [row.querySelector('.cad-files-name').textContent];
+    for (let folder = row.closest('.cad-files-folder'); folder; folder = folder.parentElement.closest('.cad-files-folder')) {
+        parts.unshift(folder.querySelector(':scope > summary .cad-files-name').textContent);
+    }
+    return parts.join('/');
+}
+
+function badge(host, byPath) {
+    host.querySelectorAll('.cad-files-file:not([data-badged])').forEach((row) => {
+        const file = byPath.get(pathOf(row));
+        if (!file) return;
+        row.dataset.badged = '1';
+        const [tone, text, title] = BADGES[file.matches];
+        const chip = Object.assign(document.createElement('span'), { className: `rv-chip ${tone}`, textContent: text, title });
+        const size = row.querySelector('.cad-files-size');
+        row.insertBefore(chip, size);
+        if (file.matches === false) {
+            row.querySelector('.cad-files-tag.is-muted')?.remove();
+            row.classList.add('is-stale');
+            row.setAttribute('aria-disabled', 'true');
+            row.title = title;
+        }
+    });
+}
 
 export function init(card) {
     if (card.dataset.zipStarted) return;
@@ -32,13 +70,20 @@ export function init(card) {
             path: file.path,
             name,
             size: file.size,
-            encrypted: false,
+            encrypted: !file.url,
             format: unc.formatOf(name),
             bytes: buffer,
             open: async (options = {}) => unc.open(await buffer(), { name, ...options }),
         };
     });
-    const suggested = entries.find((entry) => STEP.test(entry.name)) || entries[0] || null;
+    const openable = entries.filter((entry) => !entry.encrypted);
+    const suggested = openable.find((entry) => STEP.test(entry.name)) || openable[0] || null;
+    const host = card.querySelector('[data-zip-files]');
     statusLine.hidden = true;
-    summary.textContent = mountFiles(card.querySelector('[data-zip-files]'), { entries, suggested }, { icons }).summary;
+    summary.textContent = mountFiles(host, { entries, suggested }, { icons }).summary;
+
+    // caca fills a closed folder only when it is opened.
+    const byPath = new Map(files.map((file) => [file.path, file]));
+    badge(host, byPath);
+    host.addEventListener('toggle', () => badge(host, byPath), true);
 }
