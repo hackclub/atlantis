@@ -721,15 +721,15 @@
     margin-left: 6px;
 }
 
-.root-page .rv-card-printables .cad-files-file.is-stale {
+.root-page .rv-card-printables .cad-files-file.is-off {
     cursor: not-allowed;
 }
 
-.root-page .rv-card-printables .cad-files-file.is-stale:hover {
+.root-page .rv-card-printables .cad-files-file.is-off:hover {
     background: none;
 }
 
-.root-page .rv-card-printables .cad-files-file.is-stale > :not(.rv-chip) {
+.root-page .rv-card-printables .cad-files-file.is-off > :not(.rv-chip) {
     opacity: 0.45;
 }
 

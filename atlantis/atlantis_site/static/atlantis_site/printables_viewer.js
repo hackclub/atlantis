@@ -9,17 +9,21 @@ import { icons } from './cad_icons.js';
 // when it is picked, from the copy fetched ahead (prefetch.js) when there is
 // one, and a STEP file meshed ahead is found again by unc's `remember`.
 //
-// Every upload is listed with a badge saying whether it still matches the
-// file on Printables. One that doesn't has no URL (the server refuses it), so
-// it goes to caca as `encrypted`, the one kind of file caca lists without
-// letting it be picked, and its row is then relabelled.
+// Every file on the Printables page is listed with a badge saying what the
+// owner has uploaded of it. Only a copy that matches (or couldn't be
+// rechecked) has a URL; every other file goes to caca as `encrypted`, the
+// one kind of file caca lists without letting it be picked, and its row is
+// then greyed out and relabelled.
 
 const STEP = /\.(step|stp)$/i;
 
 const BADGES = {
-    true: ['rv-chip-good', 'matches', 'Its ETag is the one Printables gives this file now'],
-    null: ['rv-chip-quiet', 'not rechecked', "Printables couldn't be reached to recheck it"],
-    false: ['rv-chip-bad', 'no longer matches', 'The file has changed or gone on Printables since, so it can\'t be opened'],
+    matches: ['rv-chip-good', 'matches', 'Its ETag is the one Printables gives this file now'],
+    unchecked: ['rv-chip-quiet', 'not rechecked', "Printables couldn't be reached to recheck it"],
+    stale: ['rv-chip-bad', 'no longer matches', "The file has changed or gone on Printables since the owner uploaded it, so it can't be opened"],
+    missing: ['rv-chip-quiet', 'not uploaded', "The owner hasn't uploaded this file"],
+    no_etag: ['rv-chip-quiet', 'no ETag', 'Printables gives no ETag for this older file, so no copy of it can be matched'],
+    unsupported: ['rv-chip-quiet', 'unsupported', 'Only STEP, STL and 3MF files are uploaded here'],
 };
 
 // A file row's path in the tree: the folders it sits in, then its name.
@@ -36,13 +40,13 @@ function badge(host, byPath) {
         const file = byPath.get(pathOf(row));
         if (!file) return;
         row.dataset.badged = '1';
-        const [tone, text, title] = BADGES[file.matches];
+        const [tone, text, title] = BADGES[file.state];
         const chip = Object.assign(document.createElement('span'), { className: `rv-chip ${tone}`, textContent: text, title });
         const size = row.querySelector('.cad-files-size');
         row.insertBefore(chip, size);
-        if (file.matches === false) {
+        if (!file.url) {
             row.querySelector('.cad-files-tag.is-muted')?.remove();
-            row.classList.add('is-stale');
+            row.classList.add('is-off');
             row.setAttribute('aria-disabled', 'true');
             row.title = title;
         }

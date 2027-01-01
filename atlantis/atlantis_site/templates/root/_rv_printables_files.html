@@ -1,26 +1,26 @@
 {% comment %}
-The owner's uploaded copies of their Printables files (STEP, STL, 3MF), after
-the editor file's preview, rechecked against Printables when the page opened
-(printables_context in review.py), all in the viewer the other CAD cards use:
-caca's file list, each file with a badge saying whether it still matches, and
-a preview and download of the picked one, as the zip card shows an archive.
-A file that no longer matches is listed but can't be picked (the server
-refuses it anyway). Nothing is fetched until the card is open and on screen; a STEP
-file of the next ship in the queue is fetched and meshed ahead
-(_rv_prefetch.html). Needs the import map in _stl_loader.html.
+Every file on the ship's Printables page, after the editor file's preview,
+with what the owner has uploaded of it, rechecked against Printables when the
+page opened (printables_file_rows in review.py), in the viewer the other CAD
+cards use: caca's file list, each file with a badge, and a preview and
+download of the picked one, as the zip card shows an archive. Only uploaded
+copies that still match can be picked; files not uploaded, of a type that
+isn't uploaded here, or whose copy no longer matches are listed greyed out.
+Nothing is fetched until the card is open and on screen; a STEP file of the
+next ship in the queue is fetched and meshed ahead (_rv_prefetch.html). Needs
+the import map in _stl_loader.html.
 {% endcomment %}
 {% load static %}
 <details class="rv-card rv-card-fusion rv-card-zip rv-card-printables" data-card="printablesfiles" data-jump="p" open
          data-occt-base="https://cdn.jsdelivr.net/npm/occt-import-js@0.0.23/dist/">
     <summary>
         <span class="rv-card-title">Printables files</span>
-        <span class="rv-card-summary" data-zip-summary>{% if printables_uploads %}Loads when shown{% else %}None uploaded{% endif %}</span>
+        <span class="rv-card-summary" data-zip-summary>{% if printables_files_json %}Loads when shown{% else %}No files{% endif %}</span>
         <span class="rv-card-key"></span>
     </summary>
-    {% if not printables_uploads %}
-        <p class="rv-printables-none rv-band-link is-no">The owner hasn't uploaded any of their Printables files.</p>
-    {% endif %}
-    {% if printables_uploads %}
+    {% if not printables_files_json %}
+        <p class="rv-printables-none rv-band-link is-no">{% if printables %}No files on the Printables page.{% else %}Printables couldn't be reached, and the owner hasn't uploaded any of their files.{% endif %}</p>
+    {% else %}
         <div data-zip-files>
             <div class="rv-zip">
                 <p class="rv-zip-status is-busy" data-zip-status>Waiting to load the files&hellip;</p>
@@ -29,7 +29,7 @@ file of the next ship in the queue is fetched and meshed ahead
         {{ printables_files_json|json_script:"printablesViewable" }}
     {% endif %}
 </details>
-{% if printables_uploads %}
+{% if printables_files_json %}
 <script>
     (function () {
         const card = document.currentScript.previousElementSibling;

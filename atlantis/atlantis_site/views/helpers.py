@@ -1089,22 +1089,24 @@ def printables_missing_uploads(project, model: dict) -> list:
     return [file for file in printables_required_files(model) if (file["id"], file["etag"]) not in held]
 
 
-# The review queues read printables_complete_project_ids on every build of a
-# desk, and a page can build one several times, so the answer is kept this
-# long. Uploads and new listings forget it at once.
+# The review queues read printables_upload_progress on every build of a desk,
+# and a page can build one several times, so the answer is kept this long.
+# Uploads and new listings forget it at once.
 PRINTABLES_COMPLETE_TTL = 30
-PRINTABLES_COMPLETE_CACHE_KEY = "printables-complete-projects"
+PRINTABLES_COMPLETE_CACHE_KEY = "printables-upload-progress"
 
 
-def printables_complete_project_ids() -> set:
-    """The ids of the projects that have every file on their stored
-    Printables listing (PrintablesListing) uploaded in its current version.
-    A project with no stored listing, or a listing with nothing to upload,
-    isn't among them. Only a project with an upload can be, so only those
-    are read."""
+def printables_upload_progress() -> dict:
+    """How far each project has got uploading the files on its stored
+    Printables listing (PrintablesListing), in their current versions:
+    "complete" holds the ids of the projects with every file uploaded, and
+    "partial" those with at least one but not all. A copy of a file since
+    changed on Printables doesn't count. A project with no stored listing,
+    or a listing with nothing to upload, is in neither. Only a project with
+    an upload can be, so only those are read."""
     cached = cache.get(PRINTABLES_COMPLETE_CACHE_KEY)
     if cached is not None:
-        return set(cached)
+        return {key: set(ids) for key, ids in cached.items()}
     held = {}
     for project_id, file_id, etag in PrintablesUpload.objects.values_list("project_id", "printables_file_id", "etag"):
         held.setdefault(project_id, set()).add((file_id, etag))
@@ -1116,12 +1118,16 @@ def printables_complete_project_ids() -> set:
     listed = dict(
         PrintablesListing.objects.filter(model_id__in=set(model_of.values())).values_list("model_id", "files")
     )
-    complete = {
-        project_id for project_id, model_id in model_of.items()
-        if listed.get(model_id) and {tuple(pair) for pair in listed[model_id]} <= held[project_id]
-    }
-    cache.set(PRINTABLES_COMPLETE_CACHE_KEY, sorted(complete), PRINTABLES_COMPLETE_TTL)
-    return complete
+    progress = {"complete": set(), "partial": set()}
+    for project_id, model_id in model_of.items():
+        wanted = {tuple(pair) for pair in listed.get(model_id) or []}
+        have = wanted & held[project_id]
+        if wanted and have == wanted:
+            progress["complete"].add(project_id)
+        elif have:
+            progress["partial"].add(project_id)
+    cache.set(PRINTABLES_COMPLETE_CACHE_KEY, {key: sorted(ids) for key, ids in progress.items()}, PRINTABLES_COMPLETE_TTL)
+    return progress
 
 
 def forget_printables_complete():

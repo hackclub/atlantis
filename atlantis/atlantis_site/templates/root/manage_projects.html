@@ -80,7 +80,9 @@
             {% with s=file_check_summary %}
             <p class="file-check-figure">
                 {% if s.total %}<strong>{{ s.percent }}%</strong> of projects have all their files uploaded ({{ s.complete }} of {{ s.total }}).
-                <span class="file-check-figure-people"><strong>{{ s.owners_percent }}%</strong> of people have uploaded all their files ({{ s.owners_complete }} of {{ s.owners_total }}).</span>{% else %}No project that can still upload has files on Printables.{% endif %}
+                <span class="file-check-figure-people"><strong>{{ s.started_percent }}%</strong> of projects have some files uploaded ({{ s.started }} of {{ s.total }}).</span>
+                <span class="file-check-figure-people"><strong>{{ s.owners_percent }}%</strong> of people have uploaded all their files ({{ s.owners_complete }} of {{ s.owners_total }}).</span>
+                <span class="file-check-figure-people"><strong>{{ s.owners_started_percent }}%</strong> of people have uploaded some of their files ({{ s.owners_started }} of {{ s.owners_total }}).</span>{% else %}No project that can still upload has files on Printables.{% endif %}
             </p>
             <p class="muted">
                 {{ s.missing_projects }} project{{ s.missing_projects|pluralize }} still missing files{% if s.missing_finalized %} ({{ s.missing_finalized }} finalized, which aren't DM'd){% endif %}. {{ s.people }} {{ s.people|pluralize:"person,people" }} on Slack can be reminded{% if s.people_without_slack %}, and {{ s.people_without_slack }} {{ s.people_without_slack|pluralize:"has,have" }} no Slack account{% endif %}.
