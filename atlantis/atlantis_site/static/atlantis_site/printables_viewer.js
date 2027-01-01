@@ -17,7 +17,7 @@ import { icons } from './cad_icons.js';
 const STEP = /\.(step|stp)$/i;
 
 const BADGES = {
-    true: ['rv-chip-good', 'matches Printables', 'Its ETag is the one Printables gives this file now'],
+    true: ['rv-chip-good', 'matches', 'Its ETag is the one Printables gives this file now'],
     null: ['rv-chip-quiet', 'not rechecked', "Printables couldn't be reached to recheck it"],
     false: ['rv-chip-bad', 'no longer matches', 'The file has changed or gone on Printables since, so it can\'t be opened'],
 };
