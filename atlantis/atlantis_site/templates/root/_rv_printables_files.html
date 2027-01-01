@@ -1,9 +1,11 @@
 {% comment %}
 The owner's uploaded copies of their Printables files (STEP, STL, 3MF), after
 the editor file's preview, rechecked against Printables when the page opened
-(printables_context in review.py). The ones that still match are shown, with
-a download, in the viewer the other CAD cards use: caca's file list with a
-preview of the picked file, as the zip card shows an archive. Nothing is fetched until the card is open and on screen; a STEP
+(printables_context in review.py), all in the viewer the other CAD cards use:
+caca's file list, each file with a badge saying whether it still matches, and
+a preview and download of the picked one, as the zip card shows an archive.
+A file that no longer matches is listed but can't be picked (the server
+refuses it anyway). Nothing is fetched until the card is open and on screen; a STEP
 file of the next ship in the queue is fetched and meshed ahead
 (_rv_prefetch.html). Needs the import map in _stl_loader.html.
 {% endcomment %}
@@ -12,50 +14,22 @@ file of the next ship in the queue is fetched and meshed ahead
          data-occt-base="https://cdn.jsdelivr.net/npm/occt-import-js@0.0.23/dist/">
     <summary>
         <span class="rv-card-title">Printables files</span>
-        <span class="rv-card-summary" data-zip-summary>{% if printables_viewable %}Loads when shown{% elif printables_uploads %}{{ printables_uploads|length }} uploaded, none matching to preview{% else %}None uploaded{% endif %}</span>
+        <span class="rv-card-summary" data-zip-summary>{% if printables_uploads %}Loads when shown{% else %}None uploaded{% endif %}</span>
         <span class="rv-card-key"></span>
     </summary>
-    <div class="rv-printables-uploads">
-        {% comment %}
-        The viewer below lists the files it previews, with a download for the
-        one picked, so they aren't listed here too. Printables is asked once
-        for all of them, so one line says whether they still match it. Only
-        the ones that don't, which the viewer leaves out, get a row.
-        {% endcomment %}
-        {% if printables_viewable %}
-            <p class="rv-printables-check">
-                {% if printables %}
-                    <span class="rv-chip rv-chip-good" title="Each one's ETag is the one Printables gives that file now">matches Printables</span>
-                {% else %}
-                    <span class="rv-chip rv-chip-quiet" title="Printables couldn't be reached to recheck them">not rechecked</span>
-                {% endif %}
-                <span class="rv-band-sub">{{ printables_viewable|length }} file{{ printables_viewable|length|pluralize }} below</span>
-            </p>
-        {% endif %}
-        {% if printables_stale %}
-            <ul class="rv-uploads">
-                {% for upload in printables_stale %}
-                    <li>
-                        <span class="rv-upload-name">{{ upload.path }}</span>
-                        <span class="rv-band-sub">{{ upload.size|filesizeformat }}</span>
-                        <span class="rv-chip rv-chip-bad" title="The file has changed or gone on Printables since">no longer matches</span>
-                    </li>
-                {% endfor %}
-            </ul>
-        {% elif not printables_uploads %}
-            <p class="rv-band-link is-no">The owner hasn't uploaded any of their Printables files.</p>
-        {% endif %}
-    </div>
-    {% if printables_viewable %}
+    {% if not printables_uploads %}
+        <p class="rv-printables-none rv-band-link is-no">The owner hasn't uploaded any of their Printables files.</p>
+    {% endif %}
+    {% if printables_uploads %}
         <div data-zip-files>
             <div class="rv-zip">
                 <p class="rv-zip-status is-busy" data-zip-status>Waiting to load the files&hellip;</p>
             </div>
         </div>
-        {{ printables_viewable|json_script:"printablesViewable" }}
+        {{ printables_files_json|json_script:"printablesViewable" }}
     {% endif %}
 </details>
-{% if printables_viewable %}
+{% if printables_uploads %}
 <script>
     (function () {
         const card = document.currentScript.previousElementSibling;
