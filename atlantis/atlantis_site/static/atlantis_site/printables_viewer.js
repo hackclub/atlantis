@@ -1,5 +1,5 @@
 import { mountFiles } from '@arcaege/caca';
-import { sourceOf, uncFor } from './cad.js';
+import { fullPageFiles, sourceOf, uncFor } from './cad.js';
 import { icons } from './cad_icons.js';
 
 // The Printables files card on the review pages
@@ -85,6 +85,7 @@ export function init(card) {
     const host = card.querySelector('[data-zip-files]');
     statusLine.hidden = true;
     summary.textContent = mountFiles(host, { entries, suggested }, { icons }).summary;
+    fullPageFiles(host);
 
     // caca fills a closed folder only when it is opened.
     const byPath = new Map(files.map((file) => [file.path, file]));
