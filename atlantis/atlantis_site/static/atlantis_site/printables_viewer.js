@@ -1,6 +1,4 @@
-import { mountFiles } from '@arcaege/caca';
-import { fullPageFiles, sourceOf, uncFor } from './cad.js';
-import { icons } from './cad_icons.js';
+import { showFiles, sourceOf, uncFor } from './cad.js';
 
 // The Printables files card on the review pages
 // (root/_rv_printables_files.html): the owner's uploaded copies of the STEP,
@@ -35,9 +33,16 @@ function pathOf(row) {
     return parts.join('/');
 }
 
+// A row of the tree, or of the sidebar's key files and search results in full
+// page, whose title is the path without the folder all the files share.
+function fileOf(row, byPath) {
+    if (row.classList.contains('cad-files-file')) return byPath.get(pathOf(row));
+    return [...byPath.values()].find((file) => file.path === row.title || file.path.endsWith(`/${row.title}`));
+}
+
 function badge(host, byPath) {
-    host.querySelectorAll('.cad-files-file:not([data-badged])').forEach((row) => {
-        const file = byPath.get(pathOf(row));
+    host.querySelectorAll(':is(.cad-files-file, .cad-files-key):not([data-badged])').forEach((row) => {
+        const file = fileOf(row, byPath);
         if (!file) return;
         row.dataset.badged = '1';
         const [tone, text, title] = BADGES[file.state];
@@ -84,11 +89,11 @@ export function init(card) {
     const suggested = openable.find((entry) => STEP.test(entry.name)) || openable[0] || null;
     const host = card.querySelector('[data-zip-files]');
     statusLine.hidden = true;
-    summary.textContent = mountFiles(host, { entries, suggested }, { icons }).summary;
-    fullPageFiles(host);
+    summary.textContent = showFiles(host, { entries, suggested }).summary;
 
-    // caca fills a closed folder only when it is opened.
+    // caca fills a closed folder only when it is opened, and draws the
+    // sidebar's rows again for each search and tab.
     const byPath = new Map(files.map((file) => [file.path, file]));
     badge(host, byPath);
-    host.addEventListener('toggle', () => badge(host, byPath), true);
+    new MutationObserver(() => badge(host, byPath)).observe(host, { childList: true, subtree: true });
 }
