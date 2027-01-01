@@ -3075,6 +3075,11 @@
     .root-page .rv-files-full .cad-files-pane { border-right: 0; border-bottom: 1px solid var(--cad-line-soft); }
 }
 
+/* The tabs are square, as in caca: their box rounds the outer corners. caca
+   sets no radius on them, so this site's 8px one for buttons would show on the
+   selected tab. */
+.root-page .cad-root button.cad-files-tab { border-radius: 0; }
+
 /* In the card the list is the plain tree: the search box and tabs are for
    full page. */
 .root-page .cad-files:not(.rv-files-full) :is(.cad-files-head, .cad-files-pane > .cad-files-status[role="status"]) { display: none; }
