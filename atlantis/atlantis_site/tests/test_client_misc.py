@@ -6,6 +6,7 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from .. import lookout
+from ..models import AuditLog, BoostCodeword, QueueBoost
 from .base import BaseTestCase, grant_perms, make_journal, make_lookout, make_project, make_timelapse, make_user
 
 
@@ -23,6 +24,81 @@ class IndexAndDashboardTests(BaseTestCase):
 		response = self.client.get(reverse("dashboard"))
 		self.assertEqual(response.status_code, 200)
 		self.assertEqual(response.context["profile"], user.hackclub_profile)
+
+
+CODEWORD = "test-word"
+
+
+class RedeemCodewordTests(BaseTestCase):
+	def setUp(self):
+		super().setUp()
+		BoostCodeword.objects.create(word=CODEWORD)
+		self.user = make_user()
+		self.client.force_login(self.user)
+
+	def redeem(self, codeword):
+		cache.clear()  # The rate limit's.
+		return self.client.post(reverse("redeem_codeword"), {"codeword": codeword}).json()["html"]
+
+	def test_requires_login(self):
+		self.client.logout()
+		self.client.post(reverse("redeem_codeword"), {"codeword": CODEWORD})
+		self.assertFalse(QueueBoost.objects.exists())
+
+	def test_a_wrong_word_boosts_nothing_and_can_be_retried(self):
+		for wrong in ("", CODEWORD[:-1], CODEWORD + "s"):
+			self.assertIn("wrong word", self.redeem(wrong))
+		self.assertFalse(QueueBoost.objects.exists())
+		self.assertIn("boosted up 3 places", self.redeem(f" {CODEWORD.title()} "))
+		self.assertEqual(QueueBoost.objects.get().user, self.user)
+
+	def test_works_once_per_user(self):
+		self.redeem(CODEWORD)
+		# Again, from a page that was still open.
+		self.redeem(CODEWORD)
+		self.assertEqual(QueueBoost.objects.count(), 1)
+		self.client.force_login(make_user("another"))
+		self.assertIn("boosted up 3 places", self.redeem(CODEWORD))
+
+	def test_nothing_is_right_until_a_word_is_set(self):
+		BoostCodeword.objects.update(word="")
+		self.assertIn("wrong word", self.redeem(""))
+		BoostCodeword.objects.all().delete()
+		self.assertIn("wrong word", self.redeem(""))
+		self.assertIn("wrong word", self.redeem(CODEWORD))
+		self.assertFalse(QueueBoost.objects.exists())
+
+	def test_organizers_change_it_without_anyone_going_twice(self):
+		self.redeem(CODEWORD)
+		self.client.force_login(grant_perms(make_user("org"), "organizer"))
+		self.assertContains(self.client.get(reverse("boost_codeword")), CODEWORD)
+		self.client.post(reverse("boost_codeword"), {"word": " New-Word "})
+		self.assertEqual(BoostCodeword.objects.get().word, "New-Word")
+		self.assertTrue(AuditLog.objects.filter(action="boost_codeword_edit").exists())
+
+		self.client.force_login(self.user)
+		self.redeem("new-word")
+		self.assertEqual(QueueBoost.objects.count(), 1)
+		self.client.force_login(make_user("another"))
+		self.assertIn("wrong word", self.redeem(CODEWORD))
+		self.assertIn("boosted up 3 places", self.redeem("new-word"))
+
+	def test_only_organizers_see_or_change_it(self):
+		self.client.force_login(grant_perms(make_user("rev"), "t1_review", "reviewer_lead"))
+		self.assertEqual(self.client.get(reverse("boost_codeword")).status_code, 302)
+		self.client.post(reverse("boost_codeword"), {"word": "changed"})
+		self.assertEqual(BoostCodeword.objects.get().word, CODEWORD)
+
+	def test_the_monocle_goes_once_it_is_used(self):
+		self.redeem("wrong")
+		self.assertContains(self.client.get(reverse("dashboard")), 'id="hud-monocle"')
+		self.redeem(CODEWORD)
+		response = self.client.get(reverse("dashboard"))
+		self.assertNotContains(response, "hud-monocle")
+		self.assertNotContains(response, "codewordModal")
+
+	def test_the_dashboard_does_not_give_it_away(self):
+		self.assertNotContains(self.client.get(reverse("dashboard")), CODEWORD)
 
 
 class UserProfileTests(BaseTestCase):

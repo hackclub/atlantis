@@ -1,0 +1,22 @@
+{% extends 'root/_base_root.html' %}
+
+{% block page_id %}admin-boost-codeword-page{% endblock %}
+{% block title %}Codeword{% endblock %}
+
+{% block content %}
+<div class="content">
+    <h1>Codeword</h1>
+    <h3>Anyone who types it into the dashboard's monocle gets all of their projects boosted 3 places up the review queue, once.</h3>
+
+    <form method="post" class="inline-form">
+        {% csrf_token %}
+        <input type="text" name="word" value="{{ word }}" maxlength="{{ max_length }}" autocomplete="off" spellcheck="false" aria-label="Codeword" placeholder="Not set">
+        <button type="submit">Save</button>
+    </form>
+
+    <p class="muted">
+        Capitals don't matter. Leave it blank to stop new boosts.
+        {{ used }} {{ used|pluralize:"person has,people have" }} used it so far. Changing it doesn't undo their boosts or let them use it again.
+    </p>
+</div>
+{% endblock %}

@@ -2008,6 +2008,37 @@ class MakeupDeferral(models.Model):
 		return f"{self.user_id} week {self.week_index} makeup moved to week {self.week_index + 1}"
 
 
+class QueueBoost(models.Model):
+	"""That one user redeemed the dashboard's codeword, which they can do once.
+
+	While the row exists, everything of theirs waiting on a review desk sits a
+	few places further up than the queue's own order puts it (Queue.boosted in
+	views/admin/queue.py).
+	"""
+
+	user = models.OneToOneField(
+		settings.AUTH_USER_MODEL,
+		on_delete=models.CASCADE,
+		related_name="queue_boost",
+	)
+	created_at = models.DateTimeField(auto_now_add=True)
+
+	def __str__(self):
+		return f"{self.user_id} queue boost"
+
+
+class BoostCodeword(models.Model):
+	"""The codeword that earns a QueueBoost. One row at most, which organizers
+	edit at /root/codeword/. Without one, or with it blank, nothing typed into
+	the pop-up is right.
+	"""
+
+	word = models.CharField(max_length=60, blank=True)
+
+	def __str__(self):
+		return "the boost codeword"
+
+
 class WeekReminder(models.Model):
 	"""That the Saturday "hours left this week" DM went to one user for one week.
 

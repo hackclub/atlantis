@@ -30,10 +30,11 @@ from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.paginator import Paginator
 from django.db.models import (
-    BooleanField, Case, Count, Exists, ExpressionWrapper, IntegerField, Min, OuterRef, Q, Subquery,
-    Sum, Value, When,
+    BigIntegerField, BooleanField, Case, Count, Exists, ExpressionWrapper, F, Func, IntegerField, Min,
+    OuterRef, Q, Subquery, Sum, Value, When,
 )
 from django.contrib.postgres.aggregates import ArrayAgg
+from django.contrib.postgres.fields import ArrayField
 from django.db.models.functions import Coalesce
 from django.http import JsonResponse
 from django.shortcuts import redirect
@@ -236,6 +237,10 @@ def rejected_by(user, project_path):
     ))
 
 
+# How many places up every desk a QueueBoost moves its owner's projects.
+BOOST_PLACES = 3
+
+
 @dataclass(frozen=True)
 class Queue:
     """One review desk: what's in it, and the URLs for moving through it."""
@@ -288,8 +293,10 @@ class Queue:
         REJECTED_FIRST_LIMIT projects that reviewer rejected before at the
         very top (rejected_first), in the order above, and everything else
         after them as it was. One that T1 sent back T1_SENT_BACK_LAST_FROM
-        times or more stays at the bottom. Without a reviewer, as for counts
-        and hours, the order is everyone's.
+        times or more stays at the bottom. Last, on every desk, projects
+        whose owner has a QueueBoost move up from wherever all of that put
+        them (boosted). Without a reviewer, as for counts and hours, neither
+        of these happens.
         """
         if self.key == "lookout":
             # A project, not a lapse. Every lapse on a project is the same
@@ -302,7 +309,7 @@ class Queue:
             # worked out as one grouped MIN over a join. A correlated
             # "ORDER BY ... LIMIT 1" subquery per project gave the same answer
             # and was most of the desk's load time.
-            return (
+            projects = (
                 Project.objects
                 .filter(deleted=False)
                 .annotate(**project_lapse_totals())
@@ -312,6 +319,7 @@ class Queue:
                 .select_related("owner", "owner__hackclub_profile")
                 .order_by("priority", "waiting_since", "id")
             )
+            return self.boosted(projects, user)
         base = Ship.objects.filter(status=SHIP_STATUS_FOR[self.key], project__deleted=False)
         if self.key == "t1":
             # A ship whose lapses haven't been signed off isn't reviewable yet,
@@ -347,7 +355,7 @@ class Queue:
                 ),
             )
         items = items.order_by(*order)
-        return self.rejected_first(items, user, order)
+        return self.boosted(self.rejected_first(items, user, order), user)
 
     def rejected_first(self, items, user, order):
         """`items` with up to REJECTED_FIRST_LIMIT ships whose projects `user`
@@ -377,6 +385,35 @@ class Queue:
             default=Value(False),
             output_field=BooleanField(),
         )).order_by("-rejected_by_you", *order)
+
+    def boosted(self, items, user):
+        """`items` with every one whose owner has a QueueBoost moved up
+        BOOST_PLACES places.
+
+        On T1 and T2 a move never leaves the group of projects T1 sent back
+        T1_SENT_BACK_LAST_FROM times or more. Boosted items don't pass each
+        other, and passing a flagged or locked project, which the desk doesn't
+        show, doesn't use up a place.
+        """
+        owner = "owner" if self.key == "lookout" else "project__owner"
+        if user is None or not items.filter(**{f"{owner}__queue_boost__isnull": False}).exists():
+            return items
+        last = F("t1_sent_back_often") if self.key in T1_SENT_BACK_LAST_DESKS else Value(False)
+        shown = set(exclude_held_back(self.key, items).values_list("id", flat=True))
+        ranked = []
+        for item_id, boost, group in items.values_list("id", f"{owner}__queue_boost", last):
+            at, places = len(ranked), BOOST_PLACES if boost else 0
+            while places and at:
+                above_id, above_boost, above_group = ranked[at - 1]
+                if above_boost or above_group != group:
+                    break
+                at -= 1
+                places -= above_id in shown
+            ranked.insert(at, (item_id, boost, group))
+        ids = Value([row[0] for row in ranked], output_field=ArrayField(BigIntegerField()))
+        return items.order_by(
+            Func(ids, F("id"), function="array_position", output_field=IntegerField())
+        )
 
 
 QUEUES = {
