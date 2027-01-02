@@ -66,8 +66,8 @@
     </a>
 
     {% comment %}
-    The right corner stacks: pearls, then the week's progress, then the staff
-    link. A column rather than three separately-positioned elements because the
+    The right corner stacks: pearls, then the week's progress, then the monocle
+    and the staff link. A column rather than three separately-positioned elements because the
     streak panel's height moves with its state — a countdown, a "you're out"
     line, a "not started yet" note — and anything pinned below it by a fixed
     offset would collide with the taller ones.
@@ -83,15 +83,28 @@
         {% include "atlantis_site/_streak_panel.html" %}
         {% include "atlantis_site/_shipped_panel.html" %}
 
-        {% comment %}
-        The same gate admin_dash is behind: staff, plus one of the review or
-        organizer perms. The link is only shown to someone /root will let in.
-        {% endcomment %}
-        {% if user.is_staff %}
-            {% if perms.atlantis_site.organizer or perms.atlantis_site.fulfillment or perms.atlantis_site.t1_review or perms.atlantis_site.t2_review or perms.atlantis_site.baller or perms.atlantis_site.t3_review or perms.atlantis_site.timelapse_review or perms.atlantis_site.reviewer_lead or perms.atlantis_site.metrics %}
-                <a id="hud-admin" href="{% url 'admin_dash' %}">admin</a>
+        <div class="hud-row" id="hud-foot">
+            <button type="button" id="hud-monocle" data-open-dialog="#codewordModal" aria-label="Enter a codeword">
+                <img src="{% static 'atlantis_site/assets/img/dashboard/monocle.svg' %}" alt="">
+            </button>
+
+            {% comment %}
+            The same gate admin_dash is behind: staff, plus one of the review or
+            organizer perms. The link is only shown to someone /root will let in.
+            {% endcomment %}
+            {% if user.is_staff %}
+                {% if perms.atlantis_site.organizer or perms.atlantis_site.fulfillment or perms.atlantis_site.t1_review or perms.atlantis_site.t2_review or perms.atlantis_site.baller or perms.atlantis_site.t3_review or perms.atlantis_site.timelapse_review or perms.atlantis_site.reviewer_lead or perms.atlantis_site.metrics %}
+                    <a id="hud-admin" href="{% url 'admin_dash' %}">admin</a>
+                {% endif %}
             {% endif %}
-        {% endif %}
+        </div>
     </div>
+
+    <dialog id="codewordModal" class="modal" aria-labelledby="codewordTitle">
+        <div class="modal-panel">
+            <h3 id="codewordTitle">Know the codeword?</h3>
+            {% include "atlantis_site/_codeword_form.html" %}
+        </div>
+    </dialog>
 </body>
 </html>

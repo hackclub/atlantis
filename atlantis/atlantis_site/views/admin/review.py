@@ -1086,7 +1086,7 @@ def t2_rollback(request, t2_id):
 @staff_member_required
 @check_perms(T3_VIEW_PERMS)
 def fraud_review_dash(request):
-    ships = decorate_rows("t3", QUEUES["t3"].pending())
+    ships = decorate_rows("t3", QUEUES["t3"].pending(request.user))
     context = dash_context(request, "t3", ships)
     ships, filters = filter_rows(request, "t3", ships)
     context.update(filters, pending_count=len(ships))

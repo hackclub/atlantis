@@ -6,6 +6,8 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from .. import lookout
+from ..models import QueueBoost
+from ..views.client.dashboard import BOOST_CODEWORD
 from .base import BaseTestCase, grant_perms, make_journal, make_lookout, make_project, make_timelapse, make_user
 
 
@@ -23,6 +25,39 @@ class IndexAndDashboardTests(BaseTestCase):
 		response = self.client.get(reverse("dashboard"))
 		self.assertEqual(response.status_code, 200)
 		self.assertEqual(response.context["profile"], user.hackclub_profile)
+
+
+class RedeemCodewordTests(BaseTestCase):
+	def setUp(self):
+		super().setUp()
+		self.user = make_user()
+		self.client.force_login(self.user)
+
+	def redeem(self, codeword):
+		cache.clear()  # The rate limit's.
+		return self.client.post(reverse("redeem_codeword"), {"codeword": codeword}).json()["html"]
+
+	def test_requires_login(self):
+		self.client.logout()
+		self.client.post(reverse("redeem_codeword"), {"codeword": BOOST_CODEWORD})
+		self.assertFalse(QueueBoost.objects.exists())
+
+	def test_a_wrong_word_boosts_nothing_and_can_be_retried(self):
+		for wrong in ("", BOOST_CODEWORD[:-1], BOOST_CODEWORD + "s"):
+			self.assertIn("not the codeword", self.redeem(wrong))
+		self.assertFalse(QueueBoost.objects.exists())
+		self.assertIn("boosted 3 places", self.redeem(f" {BOOST_CODEWORD.title()} "))
+		self.assertEqual(QueueBoost.objects.get().user, self.user)
+
+	def test_works_once_per_user(self):
+		self.redeem(BOOST_CODEWORD)
+		self.assertIn("already used", self.redeem(BOOST_CODEWORD))
+		self.assertEqual(QueueBoost.objects.count(), 1)
+		self.client.force_login(make_user("another"))
+		self.assertIn("boosted 3 places", self.redeem(BOOST_CODEWORD))
+
+	def test_the_dashboard_does_not_give_it_away(self):
+		self.assertNotContains(self.client.get(reverse("dashboard")), BOOST_CODEWORD)
 
 
 class UserProfileTests(BaseTestCase):
