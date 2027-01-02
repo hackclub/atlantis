@@ -110,6 +110,29 @@
     {% if ship.project.locked %}
         <p class="rv-form-note is-no">This project is locked, so no decision can be recorded.</p>
     {% endif %}
+
+    {% comment %}
+    T1's checklist, for a second look at what T1 confirmed. It sits under the
+    verdicts because it is optional here: nothing is gated on it, and
+    t2_decision only records which items were ticked in the audit log.
+    The list itself is T1_CHECKLIST in checklists.py.
+    {% endcomment %}
+    <fieldset class="rv-checklist" data-checklist>
+        <legend>T1 checklist <em>(optional)</em><span class="rv-checklist-left" data-checklist-count></span></legend>
+        <ul>
+            {% for item in t1_checklist %}
+                <li>
+                    <label>
+                        <input type="checkbox" name="checklist" value="{{ item.key }}" data-checklist-box>
+                        <span>
+                            <span class="rv-checklist-label">{{ item.label }}</span>
+                            <span class="rv-checklist-detail">{{ item.detail }}</span>
+                        </span>
+                    </label>
+                </li>
+            {% endfor %}
+        </ul>
+    </fieldset>
 </form>
 {% endblock %}
 
