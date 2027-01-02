@@ -2011,9 +2011,11 @@ class MakeupDeferral(models.Model):
 class QueueBoost(models.Model):
 	"""That one user redeemed the dashboard's codeword, which they can do once.
 
-	While the row exists, everything of theirs waiting on a review desk sits a
-	few places further up than the queue's own order puts it (Queue.boosted in
-	views/admin/queue.py).
+	Everything of theirs waiting on a review desk then sits a few places
+	further up than the queue's own order puts it (Queue.boosted in
+	views/admin/queue.py). An organizer can take that back by deleting the row,
+	which lets the user redeem it again, or by setting `removed_at`, which
+	keeps the row so that they can't.
 	"""
 
 	user = models.OneToOneField(
@@ -2022,6 +2024,7 @@ class QueueBoost(models.Model):
 		related_name="queue_boost",
 	)
 	created_at = models.DateTimeField(auto_now_add=True)
+	removed_at = models.DateTimeField(null=True, blank=True)
 
 	def __str__(self):
 		return f"{self.user_id} queue boost"

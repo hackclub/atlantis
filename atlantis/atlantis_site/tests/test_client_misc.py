@@ -100,6 +100,24 @@ class RedeemCodewordTests(BaseTestCase):
 		self.assertContains(self.client.get(reverse("dashboard")), 'id="hud-monocle"')
 		self.assertIn("boosted up 3 places", self.redeem(CODEWORD))
 
+	def test_a_boost_undone_for_good_cannot_be_redeemed_again(self):
+		self.redeem(CODEWORD)
+		organizer = grant_perms(make_user("org"), "organizer")
+		self.client.force_login(organizer)
+		self.client.post(reverse("remove_boost", args=[self.user.id]))
+		self.assertContains(self.client.get(reverse("boost_codeword")), "removed for good")
+
+		self.client.force_login(self.user)
+		self.assertNotContains(self.client.get(reverse("dashboard")), "hud-monocle")
+		self.assertIn("wrong word", self.redeem(CODEWORD))
+		self.assertIsNotNone(QueueBoost.objects.get().removed_at)
+
+		# Until an organizer lets them.
+		self.client.force_login(organizer)
+		self.client.post(reverse("undo_boost", args=[self.user.id]))
+		self.client.force_login(self.user)
+		self.assertIn("boosted up 3 places", self.redeem(CODEWORD))
+
 	def test_only_organizers_see_or_change_it(self):
 		self.redeem(CODEWORD)
 		self.client.force_login(grant_perms(make_user("rev"), "t1_review", "reviewer_lead"))
@@ -107,7 +125,8 @@ class RedeemCodewordTests(BaseTestCase):
 		self.client.post(reverse("boost_codeword"), {"word": "changed"})
 		self.assertEqual(BoostCodeword.objects.get().word, CODEWORD)
 		self.client.post(reverse("undo_boost", args=[self.user.id]))
-		self.assertEqual(QueueBoost.objects.count(), 1)
+		self.client.post(reverse("remove_boost", args=[self.user.id]))
+		self.assertIsNone(QueueBoost.objects.get().removed_at)
 
 	def test_the_monocle_goes_once_it_is_used(self):
 		self.redeem("wrong")
