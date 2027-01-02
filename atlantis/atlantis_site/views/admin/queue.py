@@ -194,23 +194,22 @@ def send_backs(project_path):
     )
 
 
-# On these desks, a project rejected at T1 this many times or more goes below
+# On these desks, a project T1 has sent back this many times or more goes below
 # every other ship.
-REJECTED_LAST_DESKS = {"t1", "t2"}
-REJECTED_LAST_FROM = 4
+T1_SENT_BACK_LAST_DESKS = {"t1", "t2"}
+T1_SENT_BACK_LAST_FROM = 4
 
 
-def t1_rejections(project_path):
-    """How many times the item's project has been rejected at T1, over all of
-    its ships, whenever they were made: SEND_BACK_CUTOFF doesn't apply. As in
-    rejected_by, a request for changes or a rolled-back review doesn't count.
+def t1_send_backs(project_path):
+    """How many times T1 has rejected the item's project or requested changes
+    on it, over all of its ships, whenever they were made: SEND_BACK_CUTOFF
+    doesn't apply. Nothing T2 or T3 decided counts, and nor does a rolled-back
+    review.
 
     `project_path` is the lookup from the queued item to its project.
     """
     return Coalesce(Subquery(
-        T1.objects.filter(
-            ship__project=OuterRef(project_path), approved=False, changes_requested=False,
-        )
+        T1.objects.filter(ship__project=OuterRef(project_path), approved=False)
         .order_by().values("ship__project").annotate(n=Count("id")).values("n")
     ), 0)
 
@@ -282,15 +281,15 @@ class Queue:
         least one of them uploaded, then the rest (printables_upload_progress,
         read from the stored listings), each group in the order above. A project sent back to its owner more than
         SEND_BACK_LIMIT times goes below all of that (send_backs), and on T1
-        and T2 one rejected at T1 REJECTED_LAST_FROM times or more goes below
-        those too (t1_rejections).
+        and T2 one that T1 sent back T1_SENT_BACK_LAST_FROM times or more goes
+        below those too (t1_send_backs).
 
         Given the reviewer looking at it, the T1 and T2 desks then put up to
         REJECTED_FIRST_LIMIT projects that reviewer rejected before at the
         very top (rejected_first), in the order above, and everything else
-        after them as it was. One rejected REJECTED_LAST_FROM times or more
-        stays at the bottom. Without a reviewer, as for counts and hours,
-        the order is everyone's.
+        after them as it was. One that T1 sent back T1_SENT_BACK_LAST_FROM
+        times or more stays at the bottom. Without a reviewer, as for counts
+        and hours, the order is everyone's.
         """
         if self.key == "lookout":
             # A project, not a lapse. Every lapse on a project is the same
@@ -340,11 +339,11 @@ class Queue:
             ))
             .select_related("project", "project__owner", "project__owner__hackclub_profile")
         )
-        if self.key in REJECTED_LAST_DESKS:
-            order = ("rejected_often", *order)
-            items = items.annotate(t1_rejections=t1_rejections("project")).annotate(
-                rejected_often=ExpressionWrapper(
-                    Q(t1_rejections__gte=REJECTED_LAST_FROM), output_field=BooleanField(),
+        if self.key in T1_SENT_BACK_LAST_DESKS:
+            order = ("t1_sent_back_often", *order)
+            items = items.annotate(t1_send_backs=t1_send_backs("project")).annotate(
+                t1_sent_back_often=ExpressionWrapper(
+                    Q(t1_send_backs__gte=T1_SENT_BACK_LAST_FROM), output_field=BooleanField(),
                 ),
             )
         items = items.order_by(*order)
@@ -358,9 +357,9 @@ class Queue:
         The ships picked are the first ones this reviewer would be handed:
         their own, flagged and locked projects, and on T2 the ships whose
         latest T1 review was theirs, are passed over by "next" and don't take
-        up a place. Projects rejected REJECTED_LAST_FROM times or more stay at
-        the bottom, even for the reviewer who rejected them. Each row carries
-        `rejected_by_you`.
+        up a place. Projects T1 sent back T1_SENT_BACK_LAST_FROM times or more
+        stay at the bottom, even for the reviewer who rejected them. Each row
+        carries `rejected_by_you`.
         """
         if self.key not in REJECTED_FIRST_DESKS or user is None or not user.is_authenticated:
             return items
@@ -368,7 +367,7 @@ class Queue:
             self.key, exclude_own(self.key, exclude_held_back(self.key, items), user), user
         )
         picked = list(
-            workable.filter(rejected_by(user, "project"), rejected_often=False)
+            workable.filter(rejected_by(user, "project"), t1_sent_back_often=False)
             .values_list("id", flat=True)[:REJECTED_FIRST_LIMIT]
         )
         if not picked:
