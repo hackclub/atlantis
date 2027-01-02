@@ -405,6 +405,12 @@ body:has(#codewordModal .is-ok) #hud-monocle {
     color: #FFD3D7;
 }
 
+.codeword-note img {
+    width: auto;
+    height: 1.35em;
+    vertical-align: middle;
+}
+
 #codewordModal .modal-actions button {
     padding: 6px 20px 8px;
     border: 0;

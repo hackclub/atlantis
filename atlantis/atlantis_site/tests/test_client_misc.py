@@ -44,7 +44,7 @@ class RedeemCodewordTests(BaseTestCase):
 
 	def test_a_wrong_word_boosts_nothing_and_can_be_retried(self):
 		for wrong in ("", BOOST_CODEWORD[:-1], BOOST_CODEWORD + "s"):
-			self.assertIn("not the codeword", self.redeem(wrong))
+			self.assertIn("wrong word", self.redeem(wrong))
 		self.assertFalse(QueueBoost.objects.exists())
 		self.assertIn("boosted 3 places", self.redeem(f" {BOOST_CODEWORD.title()} "))
 		self.assertEqual(QueueBoost.objects.get().user, self.user)

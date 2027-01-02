@@ -1,3 +1,4 @@
+{% load static %}
 {% comment %}
 What's inside the monocle's pop-up. redeem_codeword sends it back with `result`
 set ("wrong" or "boosted") and atlantis.js swaps it in.
@@ -9,7 +10,7 @@ set ("wrong" or "boosted") and atlantis.js swaps it in.
     {% else %}
         <input name="codeword" aria-label="Codeword" maxlength="60" autocomplete="off" autocapitalize="none" spellcheck="false" required{% if result == "wrong" %} autofocus aria-invalid="true" aria-describedby="codewordError"{% endif %}>
         {% if result == "wrong" %}
-            <p class="codeword-note is-bad" id="codewordError" role="alert">That's not the codeword.</p>
+            <p class="codeword-note is-bad" id="codewordError" role="alert">wrong word <img src="{% static 'atlantis_site/assets/img/dashboard/bonkerton.webp' %}" width="40" height="32" alt=""></p>
         {% endif %}
     {% endif %}
     <div class="modal-actions">
