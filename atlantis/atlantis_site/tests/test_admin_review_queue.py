@@ -16,10 +16,10 @@ from django.utils import timezone
 from django.contrib.auth.models import User
 from django.core.cache import cache
 
-from ..models import Journal, Timelapse, Ship, T1, T2, T3, TimelapseReview
+from ..models import Journal, PrintablesListing, PrintablesUpload, Timelapse, Ship, T1, T2, T3, TimelapseReview
 from ..views.admin.queue import (
-	REJECTED_FIRST_LIMIT, REVIEW_STAT_KEYS, SEND_BACK_CUTOFF, age_bucket, age_display, all_reviews_page, claim_holder,
-	claim_review, next_item_id, percentile, release_claim, review_stats,
+	QUEUES, REJECTED_FIRST_LIMIT, REVIEW_STAT_KEYS, SEND_BACK_CUTOFF, age_bucket, age_display, all_reviews_page,
+	claim_holder, claim_review, next_item_id, percentile, release_claim, review_stats,
 )
 from ..views.helpers import payable_minutes_by_ship, payable_minutes_for_ship
 from .base import (
@@ -112,7 +112,7 @@ class QueueOrderTests(BaseTestCase):
 
 	def test_only_ships_from_the_cutoff_on_count(self):
 		old = make_project(make_user("old"), shippable=True)
-		self._sent_back(old, t1_rejects=3, shipped_at=SEND_BACK_CUTOFF - timedelta(seconds=1))
+		self._sent_back(old, t1_changes=3, shipped_at=SEND_BACK_CUTOFF - timedelta(seconds=1))
 		self._sent_back(old, t1_rejects=2)
 		old_ship = ages(make_ship(old), days=9)
 		edge = make_project(make_user("edge"), shippable=True)
@@ -152,6 +152,38 @@ class QueueOrderTests(BaseTestCase):
 
 		rows = self.client.get(reverse("review_dash")).context["ships"]
 		self.assertEqual([ship.id for ship in rows], [newest.id, debt_stale.id])
+
+	def test_four_t1_rejections_go_last_on_t1_and_t2(self):
+		before = SEND_BACK_CUTOFF - timedelta(days=1)
+		# Every Printables file uploaded, which would otherwise put it first.
+		four = make_project(
+			make_user("four"), shippable=True, printablesUrl="https://www.printables.com/model/301-thing",
+		)
+		PrintablesListing.objects.create(model_id="301", files=[["1", "e1"]], fetched_at=timezone.now())
+		PrintablesUpload.objects.create(
+			project=four, printables_file_id="1", name="a.stl", etag="e1", size=1, storage_key="printables_files/a",
+		)
+		self._sent_back(four, t1_rejects=4, shipped_at=before)
+		four_ship = ages(make_ship(four), days=20)
+		# Three rejections is still in line, and requests for changes don't add to them.
+		three = make_project(make_user("three"), shippable=True)
+		self._sent_back(three, t1_rejects=3, t1_changes=2, shipped_at=before)
+		three_ship = ages(make_ship(three), days=9)
+		often = make_project(make_user("often"), shippable=True)
+		self._sent_back(often, t1_rejects=3)
+		often_ship = ages(make_ship(often), days=5)
+		newest = make_ship(self.project)
+
+		last = [three_ship.id, newest.id, often_ship.id, four_ship.id]
+		unchanged = [four_ship.id, three_ship.id, newest.id, often_ship.id]
+		for key, status, expected in (
+			("t1", Ship.ShipStatus.T1_QUEUE, last),
+			("t2", Ship.ShipStatus.T2_QUEUE, last),
+			("t3", Ship.ShipStatus.T3_QUEUE, unchanged),
+		):
+			with self.subTest(desk=key):
+				Ship.objects.filter(id__in=last).update(status=status)
+				self.assertEqual([ship.id for ship in QUEUES[key].pending()], expected)
 
 	def test_next_opens_a_ship_in_debt_first(self):
 		ages(make_ship(self.project), days=9)
@@ -258,6 +290,26 @@ class RejectedFirstTests(BaseTestCase):
 		plain = ages(make_ship(self.project("plain")), days=9)
 		mine = make_ship(self.project("mine", reviewer=self.reviewer))
 		self.assertEqual(self.desk(), [mine.id, plain.id])
+
+	def test_four_rejections_stay_last_for_whoever_rejected_them(self):
+		def rejected(name, times):
+			project = self.project(name)
+			for _ in range(times):
+				ship = make_ship(project, status=Ship.ShipStatus.REJECTED, journal_minutes=(60,))
+				T1.objects.create(
+					ship=ship, reviewer=self.reviewer, approved=False, feedback="no", internal_notes="no",
+				)
+			return make_ship(project)
+
+		four = ages(rejected("four", 4), days=20)
+		plain = ages(make_ship(self.project("plain")), days=9)
+		three = rejected("three", 3)
+		for name, status in (
+			("review_dash", Ship.ShipStatus.T1_QUEUE), ("ysws_review_dash", Ship.ShipStatus.T2_QUEUE),
+		):
+			with self.subTest(desk=name):
+				Ship.objects.filter(id__in=[four.id, plain.id, three.id]).update(status=status)
+				self.assertEqual(self.desk(name), [three.id, plain.id, four.id])
 
 	def test_your_rejection_comes_first_on_t2(self):
 		oldest = ages(make_ship(self.project("plain"), status=Ship.ShipStatus.T2_QUEUE), days=9)
