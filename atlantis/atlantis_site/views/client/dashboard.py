@@ -1,13 +1,16 @@
 from datetime import timedelta
 
 from django.contrib import messages
+from django.http import JsonResponse
 from django.shortcuts import redirect, render
 from django.contrib.auth.decorators import login_required
+from django.template.loader import render_to_string
 from django.utils import timezone
 from django.views.decorators.http import require_POST
 
 from ... import challenge, weeks
-from ...models import MakeupDeferral
+from ...models import BoostCodeword, MakeupDeferral, QueueBoost
+from ..helpers import rate_limit
 
 
 def index(request):
@@ -93,3 +96,23 @@ def defer_makeup(request):
         MakeupDeferral.objects.filter(user=request.user, week_index=week.index).delete()
         messages.success(request, f"{week.own_makeup_display} of makeup is due this week.")
     return redirect("dashboard")
+
+
+@login_required
+@require_POST
+@rate_limit("redeem_codeword", 1, json=True)
+def redeem_codeword(request):
+    """Answer the monocle's pop-up with the form's next state, which
+    atlantis.js swaps in. The right word boosts the user's projects on the
+    review desks (QueueBoost), once: after that the dashboard drops the
+    monocle, and sending it again from a page still open changes nothing."""
+    word = BoostCodeword.objects.values_list("word", flat=True).first()
+    if not word or request.POST.get("codeword", "").strip().lower() != word.lower():
+        result = "wrong"
+    else:
+        QueueBoost.objects.get_or_create(user=request.user)
+        result = "boosted"
+    return JsonResponse({
+        "ok": True,
+        "html": render_to_string("atlantis_site/_codeword_form.html", {"result": result}, request),
+    })

@@ -16,7 +16,7 @@ from django.utils import timezone
 from django.contrib.auth.models import User
 from django.core.cache import cache
 
-from ..models import Journal, PrintablesListing, PrintablesUpload, Timelapse, Ship, T1, T2, T3, TimelapseReview
+from ..models import Journal, PrintablesListing, PrintablesUpload, QueueBoost, Timelapse, Ship, T1, T2, T3, TimelapseReview
 from ..views.admin.queue import (
 	QUEUES, REJECTED_FIRST_LIMIT, REVIEW_STAT_KEYS, SEND_BACK_CUTOFF, age_bucket, age_display, all_reviews_page,
 	claim_holder, claim_review, next_item_id, percentile, release_claim, review_stats,
@@ -331,6 +331,96 @@ class RejectedFirstTests(BaseTestCase):
 		oldest = ages(make_ship(self.project("plain"), status=Ship.ShipStatus.T3_QUEUE), days=9)
 		mine = make_ship(self.project("mine", reviewer=self.reviewer), status=Ship.ShipStatus.T3_QUEUE)
 		self.assertEqual(next_item_id("t3", user=self.reviewer), oldest.id)
+
+
+class BoostTests(BaseTestCase):
+	"""Projects whose owner has a QueueBoost sit three places further up."""
+
+	def setUp(self):
+		super().setUp()
+		self.reviewer = grant_perms(
+			make_user("everywhere"), "t1_review", "t2_review", "t3_review", "timelapse_review",
+		)
+		self.client.force_login(self.reviewer)
+
+	def ship(self, name, days, boosted=False, t1_send_backs=0, **fields):
+		user = make_user(name)
+		if boosted:
+			QueueBoost.objects.create(user=user)
+		project = make_project(user, shippable=True, **fields)
+		for _ in range(t1_send_backs):
+			T1.objects.create(
+				ship=make_ship(project, status=Ship.ShipStatus.REJECTED), reviewer=self.reviewer,
+				approved=False, changes_requested=True, feedback="no", internal_notes="no",
+			)
+		return ages(make_ship(project), days=days)
+
+	def titles(self, ships):
+		"""The owners' names, in the order the T1 desk shows their ships."""
+		shown = [row.id for row in self.client.get(reverse("review_dash")).context["ships"]]
+		names = {ship.id: ship.project.owner.username for ship in ships}
+		return [names[ship_id] for ship_id in shown]
+
+	def test_moves_up_three_places_on_every_ship_desk(self):
+		ships = [self.ship(f"p{n}", days=20 - n, boosted=n == 5) for n in range(1, 7)]
+		expected = [ships[n].id for n in (0, 4, 1, 2, 3, 5)]
+		for name, status in (
+			("review_dash", Ship.ShipStatus.T1_QUEUE), ("ysws_review_dash", Ship.ShipStatus.T2_QUEUE),
+			("fraud_review_dash", Ship.ShipStatus.T3_QUEUE),
+		):
+			with self.subTest(desk=name):
+				Ship.objects.filter(id__in=expected).update(status=status)
+				rows = self.client.get(reverse(name)).context["ships"]
+				self.assertEqual([row.id for row in rows], expected)
+
+	def test_moves_up_on_the_timelapse_desk(self):
+		projects = [make_project(make_user(f"p{n}")) for n in range(5)]
+		for n, project in enumerate(projects):
+			journal = make_journal(project)
+			Journal.objects.filter(pk=journal.pk).update(created_at=timezone.now() - timedelta(days=9 - n))
+		QueueBoost.objects.create(user=projects[4].owner)
+		rows = self.client.get(reverse("timelapse_review_dash"), {"filter": "all"}).context["projects"]
+		self.assertEqual([row.id for row in rows], [projects[n].id for n in (0, 4, 1, 2, 3)])
+
+	def test_next_follows_the_boosted_order(self):
+		self.ship("a", days=9)
+		boosted = self.ship("b", days=5, boosted=True)
+		self.assertRedirects(
+			self.client.get(reverse("review_next")),
+			reverse("review_project", args=[boosted.id]), fetch_redirect_response=False,
+		)
+
+	def test_boosted_projects_keep_their_order(self):
+		ships = [
+			self.ship("a", 9), self.ship("b", 8), self.ship("c", 7), self.ship("d", 6),
+			self.ship("x", 5, boosted=True), self.ship("y", 4, boosted=True), self.ship("e", 3),
+		]
+		self.assertEqual(self.titles(ships), ["a", "x", "y", "b", "c", "d", "e"])
+
+	def test_goes_above_every_rule_but_four_t1_send_backs(self):
+		rejected = self.ship("rejected-by-you", days=2)
+		T1.objects.create(
+			ship=make_ship(rejected.project, status=Ship.ShipStatus.REJECTED), reviewer=self.reviewer,
+			approved=False, feedback="no", internal_notes="no",
+		)
+		ships = [
+			rejected,
+			self.ship("plain", days=9),
+			# Sent back more than twice, so the last of these until it's boosted.
+			self.ship("often", days=8, boosted=True, t1_send_backs=3),
+			self.ship("four-a", days=7, t1_send_backs=4),
+			self.ship("four-b", days=6, boosted=True, t1_send_backs=4),
+		]
+		# Past the reviewer's own rejection, while the four-time ones only
+		# move among themselves.
+		self.assertEqual(self.titles(ships), ["often", "rejected-by-you", "plain", "four-b", "four-a"])
+
+	def test_projects_the_desk_hides_do_not_use_up_a_place(self):
+		ships = [self.ship("a", 9), self.ship("b", 8), self.ship("c", 7), self.ship("d", 6)]
+		self.ship("flagged", 5, flagged=True)
+		self.ship("locked", 4, locked=True)
+		ships.append(self.ship("x", 3, boosted=True))
+		self.assertEqual(self.titles(ships), ["a", "x", "b", "c", "d"])
 
 
 class NextTests(BaseTestCase):

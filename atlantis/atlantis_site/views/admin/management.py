@@ -14,7 +14,7 @@ import csv
 import os
 
 from ... import airtable, challenge, impersonation, printables_check, step_sweep, weeks
-from ...models import Journal, Permissions, Profile, Project, Ship, Timelapse
+from ...models import BoostCodeword, Journal, Permissions, Profile, Project, QueueBoost, Ship, Timelapse
 from .shop import address_lookup
 from ..helpers import check_perms, staff_member_required, invite_to_autojoin_channels_in_background, is_valid_image_url, record_audit, normalize_printables_url, PRINTABLES_URL_MESSAGE, is_valid_editor_model_url, format_minutes, INT_FIELD_MAX, INT_FIELD_MIN, field_max_length, too_long
 
@@ -768,3 +768,26 @@ def db_delete_journal(request, journal_id):
     unlinked = len(metadata["timelapses_unlinked"])
     messages.success(request, f"Deleted {metadata['title']}; {unlinked} timelapse(s) are free to attach again")
     return back
+
+
+@staff_member_required
+@check_perms(["atlantis_site.organizer"])
+def boost_codeword(request):
+    """The codeword the dashboard's monocle asks for, and the form to change
+    it. Changing it leaves every QueueBoost already made as it is."""
+    current = BoostCodeword.objects.first() or BoostCodeword(pk=1)
+    if request.method == "POST":
+        word = request.POST.get("word", "").strip()
+        if too_long(word, BoostCodeword, "word"):
+            messages.error(request, "That codeword is too long.")
+            return redirect("boost_codeword")
+        current.word = word
+        current.save()
+        record_audit(request, "boost_codeword_edit")
+        messages.success(request, "Codeword saved." if word else "Codeword cleared. Nothing works until you set one.")
+        return redirect("boost_codeword")
+    return render(request, "root/boost_codeword.html", {
+        "word": current.word,
+        "max_length": field_max_length(BoostCodeword, "word"),
+        "used": QueueBoost.objects.count(),
+    })

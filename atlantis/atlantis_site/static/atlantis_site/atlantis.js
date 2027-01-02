@@ -418,6 +418,9 @@
         var replacement = holder.content.firstElementChild;
         if (!replacement) return false;
         target.replaceWith(replacement);
+        // Only a page load focuses an autofocus field by itself.
+        var field = replacement.querySelector('[autofocus]');
+        if (field) field.focus();
         return true;
     }
 

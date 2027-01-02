@@ -463,7 +463,7 @@ def timelapse_review_dash(request):
     stats above it still describe the whole queue, and each row keeps its
     place number in it.
     """
-    projects = decorate_rows("lookout", QUEUES["lookout"].pending())
+    projects = decorate_rows("lookout", QUEUES["lookout"].pending(request.user))
     waiting_lapses = sum(project.lapse_count for project in projects)
     context = dash_context(request, "lookout", projects, extra_stats=[{
         "label": "Lapses",
@@ -699,7 +699,7 @@ def timelapse_decision(request, project_id):
     skip = parse_skip(request) + [project.id]
     if session_narrowing(request, "lookout") is not None:
         return go_to_next(request, "lookout", skip)
-    holding = _holding_ships(QUEUES["lookout"].pending())
+    holding = _holding_ships(QUEUES["lookout"].pending(request.user))
     if next_item_id("lookout", skip, request.user, holding) is not None:
         return go_to_next(request, "lookout", skip, items=holding)
     return go_to_next(request, "lookout", skip)
