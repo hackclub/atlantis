@@ -16,7 +16,36 @@
 
     <p class="muted">
         Capitals don't matter. Leave it blank to stop new boosts.
-        {{ used }} {{ used|pluralize:"person has,people have" }} used it so far. Changing it doesn't undo their boosts or let them use it again.
+        Changing it doesn't undo anyone's boost or let them use it again.
     </p>
+
+    <h2>Used by {{ boosts|length }} {{ boosts|length|pluralize:"person,people" }}</h2>
+    {% if boosts %}
+    <p class="muted">Undoing someone's removes their boost and brings their monocle back, so they can use the codeword again.</p>
+    <div class="table-scroll">
+        <table class="users-table">
+            <thead>
+                <tr><th>Person</th><th>Used</th><th>Actions</th></tr>
+            </thead>
+            <tbody>
+                {% for boost in boosts %}
+                {% with name=boost.user.hackclub_profile.slack_username|default:boost.user.username %}
+                <tr>
+                    <td><a href="{% url 'user_profile' boost.user_id %}" target="_blank" rel="noopener">{{ name }}</a></td>
+                    <td>{{ boost.created_at|date:"M j, Y, g:i A" }}</td>
+                    <td class="row-actions">
+                        <form method="post" action="{% url 'undo_boost' boost.user_id %}"
+                              data-confirm="Undo {{ name }}'s boost? Their projects go back to their usual places in the queue, and they can use the codeword again." data-confirm-ok="Undo boost">
+                            {% csrf_token %}
+                            <button type="submit" class="link-button danger">Undo</button>
+                        </form>
+                    </td>
+                </tr>
+                {% endwith %}
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
 </div>
 {% endblock %}

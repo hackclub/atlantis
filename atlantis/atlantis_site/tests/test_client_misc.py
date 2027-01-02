@@ -83,11 +83,31 @@ class RedeemCodewordTests(BaseTestCase):
 		self.assertIn("wrong word", self.redeem(CODEWORD))
 		self.assertIn("boosted up 3 places", self.redeem("new-word"))
 
+	def test_undoing_one_boost_lets_that_user_go_again(self):
+		self.redeem(CODEWORD)
+		other = make_user("another")
+		self.client.force_login(other)
+		self.redeem(CODEWORD)
+
+		self.client.force_login(grant_perms(make_user("org"), "organizer"))
+		page = self.client.get(reverse("boost_codeword"))
+		self.assertEqual([boost.user for boost in page.context["boosts"]], [other, self.user])
+		self.client.post(reverse("undo_boost", args=[self.user.id]))
+		self.assertEqual(QueueBoost.objects.get().user, other)
+		self.assertTrue(AuditLog.objects.filter(action="boost_undo").exists())
+
+		self.client.force_login(self.user)
+		self.assertContains(self.client.get(reverse("dashboard")), 'id="hud-monocle"')
+		self.assertIn("boosted up 3 places", self.redeem(CODEWORD))
+
 	def test_only_organizers_see_or_change_it(self):
+		self.redeem(CODEWORD)
 		self.client.force_login(grant_perms(make_user("rev"), "t1_review", "reviewer_lead"))
 		self.assertEqual(self.client.get(reverse("boost_codeword")).status_code, 302)
 		self.client.post(reverse("boost_codeword"), {"word": "changed"})
 		self.assertEqual(BoostCodeword.objects.get().word, CODEWORD)
+		self.client.post(reverse("undo_boost", args=[self.user.id]))
+		self.assertEqual(QueueBoost.objects.count(), 1)
 
 	def test_the_monocle_goes_once_it_is_used(self):
 		self.redeem("wrong")
