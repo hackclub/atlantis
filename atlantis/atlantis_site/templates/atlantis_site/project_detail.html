@@ -360,8 +360,8 @@
             <form action="{% url 'upload_printables_files' project.id %}" method="post" enctype="multipart/form-data" data-upload>
                 {% csrf_token %}
                 <label>
-                    .step, .stp, .stl or .3mf, max 500MB each
-                    <input type="file" name="files" accept=".step,.stp,.stl,.3mf" multiple data-max-mb="500" required>
+                    .step, .stp, .stl or .3mf, up to {{ printables_upload_max_files }} at a time, max 500MB each
+                    <input type="file" name="files" accept=".step,.stp,.stl,.3mf" multiple data-max-mb="500" data-max-files="{{ printables_upload_max_files }}" required>
                 </label>
                 <div class="slip-actions">
                     <button type="button" data-close>Cancel</button>

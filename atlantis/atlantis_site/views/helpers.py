@@ -3,6 +3,7 @@ from django.contrib.auth.decorators import user_passes_test
 from django.conf import settings
 from django.contrib import messages
 from django.core.cache import cache
+from django.core.exceptions import TooManyFilesSent
 from django.core.files.storage import default_storage
 from django.db import connections
 from django.db.models import Count, Exists, F, IntegerField, OuterRef, Q, Subquery, Sum
@@ -14,6 +15,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 from django.utils.http import url_has_allowed_host_and_scheme
+from django.views import defaults
 from ..models import (
     AuditLog, InternalComment, Journal, PrintablesListing, PrintablesUpload, Project, Ship, T1, T2, T3, Timelapse, TimelapseRemoval,
     TimelapseReview,
@@ -664,6 +666,25 @@ def fetch_aware(view):
         storage.used = False
         return JsonResponse({"ok": True, "redirect": response.url})
     return wrapped
+
+
+def bad_request(request, exception):
+    """The site's 400 page (handler400 in atlantis/urls.py).
+
+    A post with more files than DATA_UPLOAD_MAX_NUMBER_FILES is refused while
+    Django reads the form, before any view runs, so the view's own limit and
+    message never come into it. Say it the way fetch_aware views do instead
+    of a bare 400: in JSON to the page's script, and as a message on the
+    page the form was on to a browser. Every other bad request gets Django's
+    page as before.
+    """
+    if not isinstance(exception, TooManyFilesSent):
+        return defaults.bad_request(request, exception)
+    text = "That's too many files to upload at once. Upload them in smaller batches."
+    if wants_json(request):
+        return JsonResponse({"ok": False, "messages": [{"level": "error", "text": text}]}, status=400)
+    messages.error(request, text)
+    return safe_redirect_back(request)
 
 
 def rate_limit(scope, seconds, methods=("POST",), json=False):

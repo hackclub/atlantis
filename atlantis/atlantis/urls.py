@@ -17,6 +17,8 @@ Including another URLconf
 from django.contrib import admin
 from django.urls import path, include
 
+handler400 = "atlantis_site.views.helpers.bad_request"
+
 urlpatterns = [
     path("", include("atlantis_site.urls")),
     path('admin/', admin.site.urls)

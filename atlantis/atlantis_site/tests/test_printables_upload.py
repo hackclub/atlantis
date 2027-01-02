@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 from datetime import timedelta
@@ -6,10 +7,11 @@ from unittest.mock import patch
 
 import requests
 
+from django.conf import settings
 from django.core.cache import cache
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import override_settings
+from django.test import Client, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
@@ -168,6 +170,53 @@ class UploadPrintablesFilesTests(BaseTestCase):
 		self.assertIn("&ndash; body.stl", slip)
 		self.assertIn("&ndash; plate.3mf", slip)
 		self.assertNotIn("body.gcode", slip)
+
+	def _csrf_token(self):
+		# The CSRF check is what reads the form first in production, so these
+		# posts go through it rather than the test client's exemption.
+		self.client = Client(enforce_csrf_checks=True)
+		self.client.force_login(self.owner)
+		self.client.get(reverse("project_detail", args=[self.project.id]))
+		return self.client.cookies["csrftoken"].value
+
+	def test_a_full_batch_of_files_is_read_and_kept(self):
+		count = settings.DATA_UPLOAD_MAX_NUMBER_FILES
+		contents = [f"mesh {n}".encode() for n in range(count)]
+		self.model["stls"] = [
+			listed(str(n), f"part{n}.stl", hashlib.md5(hashlib.md5(data).digest()).hexdigest() + "-1", len(data))
+			for n, data in enumerate(contents)
+		]
+		token = self._csrf_token()
+		files = [SimpleUploadedFile(f"part{n}.stl", data) for n, data in enumerate(contents)]
+
+		response = self.client.post(
+			reverse("upload_printables_files", args=[self.project.id]),
+			{"files": files}, HTTP_X_REQUESTED_WITH="XMLHttpRequest", HTTP_X_CSRFTOKEN=token,
+		)
+
+		self.assertEqual(response.status_code, 200)
+		self.assertTrue(response.json()["ok"])
+		self.assertEqual(PrintablesUpload.objects.filter(project=self.project).count(), count)
+
+	def test_more_files_than_django_reads_get_a_message_not_a_bare_400(self):
+		# Django refuses these while the CSRF check reads the form, before the
+		# view and its own limit run, so the message comes from the 400 handler.
+		token = self._csrf_token()
+		url = reverse("upload_printables_files", args=[self.project.id])
+		page = reverse("project_detail", args=[self.project.id])
+		files = [SimpleUploadedFile(f"part{n}.stl", b"mesh!") for n in range(settings.DATA_UPLOAD_MAX_NUMBER_FILES + 1)]
+		too_many = "That's too many files to upload at once. Upload them in smaller batches."
+
+		by_script = self.client.post(url, {"files": files}, HTTP_X_REQUESTED_WITH="XMLHttpRequest", HTTP_X_CSRFTOKEN=token)
+		self.assertEqual(by_script.status_code, 400)
+		self.assertEqual(by_script.json(), {"ok": False, "messages": [{"level": "error", "text": too_many}]})
+
+		for file in files:
+			file.seek(0)
+		by_browser = self.client.post(url, {"files": files, "csrfmiddlewaretoken": token}, HTTP_REFERER=f"http://testserver{page}")
+		self.assertRedirects(by_browser, f"http://testserver{page}", fetch_redirect_response=False)
+		self.assertEqual(message_texts(by_browser), [too_many])
+		self.assertFalse(PrintablesUpload.objects.exists())
 
 	def _page(self):
 		with patch("atlantis_site.views.client.projects.get_model_info", return_value=self.model):
