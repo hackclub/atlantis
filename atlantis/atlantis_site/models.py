@@ -36,7 +36,7 @@ CHALLENGE_BONUS_PEARLS_PER_HOUR = Decimal("7")
 # The T3 reviewer's pearl multiplier, a Decimal in tenths so the slider's
 # positions and the payout arithmetic stay exact — payouts are already in
 # tenths, and a binary float would put both off by a hair.
-PAYOUT_MULTIPLIER_MIN = Decimal("0.5")
+PAYOUT_MULTIPLIER_MIN = Decimal("0.1")
 PAYOUT_MULTIPLIER_MAX = Decimal("3.0")
 PAYOUT_MULTIPLIER_STEP = Decimal("0.1")
 PAYOUT_MULTIPLIER_DEFAULT = Decimal("1.0")

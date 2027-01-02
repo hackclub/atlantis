@@ -847,11 +847,13 @@ class T3DecisionTests(BaseTestCase):
 		self.assertEqual(T3.objects.get().payout_multiplier, Decimal("2.5"))
 
 	def test_payout_can_be_scaled_down(self):
-		self._decide(payout_time="120", payout_multiplier="0.5")
-		self.assertEqual(self._author_layers(), 18)
+		# 120 minutes is 16 pearls flat; at the 0.1x floor it is 1.6, which
+		# rounds to 2, on top of the 10 the author already had.
+		self._decide(payout_time="120", payout_multiplier="0.1")
+		self.assertEqual(self._author_layers(), 12)
 
 	def test_multiplier_accepts_range_bounds(self):
-		for raw in ("0.5", "3.0"):
+		for raw in ("0.1", "3.0"):
 			with self.subTest(multiplier=raw):
 				# A fresh ship each time: approving one finalizes it, so
 				# reusing it would be rejected on the second pass.
@@ -867,7 +869,7 @@ class T3DecisionTests(BaseTestCase):
 		self.assertEqual(T3.objects.get().payout_multiplier, Decimal("1.3"))
 
 	def test_multiplier_out_of_range_rejected(self):
-		for raw in ("0.4", "3.1", "-1", "0"):
+		for raw in ("0.04", "3.1", "-1", "0"):
 			with self.subTest(multiplier=raw):
 				response = self._decide(payout_multiplier=raw)
 				self.assertEqual(T3.objects.count(), 0)
