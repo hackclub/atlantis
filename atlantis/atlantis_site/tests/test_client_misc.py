@@ -46,7 +46,7 @@ class RedeemCodewordTests(BaseTestCase):
 		for wrong in ("", BOOST_CODEWORD[:-1], BOOST_CODEWORD + "s"):
 			self.assertIn("wrong word", self.redeem(wrong))
 		self.assertFalse(QueueBoost.objects.exists())
-		self.assertIn("boosted 3 places", self.redeem(f" {BOOST_CODEWORD.title()} "))
+		self.assertIn("boosted up 3 places", self.redeem(f" {BOOST_CODEWORD.title()} "))
 		self.assertEqual(QueueBoost.objects.get().user, self.user)
 
 	def test_works_once_per_user(self):
@@ -55,7 +55,7 @@ class RedeemCodewordTests(BaseTestCase):
 		self.redeem(BOOST_CODEWORD)
 		self.assertEqual(QueueBoost.objects.count(), 1)
 		self.client.force_login(make_user("another"))
-		self.assertIn("boosted 3 places", self.redeem(BOOST_CODEWORD))
+		self.assertIn("boosted up 3 places", self.redeem(BOOST_CODEWORD))
 
 	def test_the_monocle_goes_once_it_is_used(self):
 		self.redeem("wrong")

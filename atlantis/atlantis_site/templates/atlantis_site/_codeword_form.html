@@ -6,11 +6,11 @@ set ("wrong" or "boosted") and atlantis.js swaps it in.
 <form id="codewordForm" action="{% url 'redeem_codeword' %}" method="post" data-ajax data-ajax-swap="#codewordForm">
     {% csrf_token %}
     {% if result == "boosted" %}
-        <p class="codeword-note is-ok" role="status">That's it! All of your projects are boosted 3 places up the review queue.</p>
+        <p class="codeword-note is-ok" role="status">good job, now all your projects are boosted up 3 places in the queue. shhh don’t tell others or they’ll get ahead of you</p>
     {% else %}
         <input name="codeword" aria-label="Codeword" maxlength="60" autocomplete="off" autocapitalize="none" spellcheck="false" required{% if result == "wrong" %} autofocus aria-invalid="true" aria-describedby="codewordError"{% endif %}>
         {% if result == "wrong" %}
-            <p class="codeword-note is-bad" id="codewordError" role="alert">wrong word <img src="{% static 'atlantis_site/assets/img/dashboard/bonkerton.webp' %}" width="40" height="32" alt=""></p>
+            <p class="codeword-note is-bad" id="codewordError" role="alert">wrong word <img src="{% static 'atlantis_site/assets/img/dashboard/bonkerton.png' %}" width="40" height="32" alt=""></p>
         {% endif %}
     {% endif %}
     <div class="modal-actions">
