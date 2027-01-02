@@ -372,10 +372,10 @@ body:has(#codewordModal .is-ok) #hud-monocle {
     font-size: 19px;
 }
 
-#codewordModal h3 {
-    margin: 0 0 14px;
-    font-weight: 400;
-    font-size: 28px;
+#codewordTitle {
+    display: block;
+    margin: 0 auto 16px;
+    border-radius: 12px;
 }
 
 #codewordModal input {
