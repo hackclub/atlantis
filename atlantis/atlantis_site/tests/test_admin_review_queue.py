@@ -390,6 +390,14 @@ class BoostTests(BaseTestCase):
 			reverse("review_project", args=[boosted.id]), fetch_redirect_response=False,
 		)
 
+	def test_a_removed_boost_moves_nothing(self):
+		ships = [
+			self.ship("a", 9), self.ship("b", 8), self.ship("c", 7), self.ship("d", 6),
+			self.ship("removed", 5, boosted=True), self.ship("x", 4, boosted=True),
+		]
+		QueueBoost.objects.filter(user__username="removed").update(removed_at=timezone.now())
+		self.assertEqual(self.titles(ships), ["a", "b", "x", "c", "d", "removed"])
+
 	def test_boosted_projects_keep_their_order(self):
 		ships = [
 			self.ship("a", 9), self.ship("b", 8), self.ship("c", 7), self.ship("d", 6),

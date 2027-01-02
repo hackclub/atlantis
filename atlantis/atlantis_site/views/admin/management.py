@@ -16,7 +16,7 @@ import os
 from ... import airtable, challenge, impersonation, printables_check, step_sweep, weeks
 from ...models import BoostCodeword, Journal, Permissions, Profile, Project, QueueBoost, Ship, Timelapse
 from .shop import address_lookup
-from ..helpers import check_perms, staff_member_required, invite_to_autojoin_channels_in_background, is_valid_image_url, record_audit, normalize_printables_url, PRINTABLES_URL_MESSAGE, is_valid_editor_model_url, format_minutes, INT_FIELD_MAX, INT_FIELD_MIN, field_max_length, too_long
+from ..helpers import check_perms, display_name, staff_member_required, invite_to_autojoin_channels_in_background, is_valid_image_url, record_audit, normalize_printables_url, PRINTABLES_URL_MESSAGE, is_valid_editor_model_url, format_minutes, INT_FIELD_MAX, INT_FIELD_MIN, field_max_length, too_long
 
 # Rows per page on the admin's user and project tables. Big enough that a
 # search usually lands on one page; small enough that the page isn't the
@@ -789,5 +789,36 @@ def boost_codeword(request):
     return render(request, "root/boost_codeword.html", {
         "word": current.word,
         "max_length": field_max_length(BoostCodeword, "word"),
-        "used": QueueBoost.objects.count(),
+        "boosts": QueueBoost.objects.select_related("user__hackclub_profile").order_by("-created_at", "-id"),
     })
+
+
+@staff_member_required
+@check_perms(["atlantis_site.organizer"])
+@require_POST
+def undo_boost(request, user_id):
+    """Forget that one user ever used the codeword: any boost goes, the
+    monocle is back, and it works for them again."""
+    boost = get_object_or_404(QueueBoost.objects.select_related("user__hackclub_profile"), user_id=user_id)
+    name = display_name(boost.user)
+    boost.delete()
+    record_audit(request, "boost_undo", target=f"User #{user_id} ({name})")
+    messages.success(request, f"{name} has no boost now, and can use the codeword again.")
+    return redirect("boost_codeword")
+
+
+@staff_member_required
+@check_perms(["atlantis_site.organizer"])
+@require_POST
+def remove_boost(request, user_id):
+    """Take one user's boost away and keep the record that they used the
+    codeword, so they can't use it again."""
+    boost = get_object_or_404(
+        QueueBoost.objects.select_related("user__hackclub_profile"), user_id=user_id, removed_at=None,
+    )
+    name = display_name(boost.user)
+    boost.removed_at = timezone.now()
+    boost.save(update_fields=["removed_at"])
+    record_audit(request, "boost_remove", target=f"User #{user_id} ({name})")
+    messages.success(request, f"{name} has no boost now, and can't use the codeword again.")
+    return redirect("boost_codeword")

@@ -16,7 +16,53 @@
 
     <p class="muted">
         Capitals don't matter. Leave it blank to stop new boosts.
-        {{ used }} {{ used|pluralize:"person has,people have" }} used it so far. Changing it doesn't undo their boosts or let them use it again.
+        Changing it doesn't undo anyone's boost or let them use it again.
     </p>
+
+    <h2>Used by {{ boosts|length }} {{ boosts|length|pluralize:"person,people" }}</h2>
+    {% if boosts %}
+    <p class="muted">
+        Both kinds of undo take the boost away. &ldquo;Undo, can use again&rdquo; also brings back their monocle, so the codeword works for them again.
+        &ldquo;Undo for good&rdquo; doesn't, so they can't use it again, even if you change the word.
+    </p>
+    <div class="table-scroll">
+        <table class="users-table">
+            <thead>
+                <tr><th>Person</th><th>Used</th><th>Boost</th><th>Actions</th></tr>
+            </thead>
+            <tbody>
+                {% for boost in boosts %}
+                {% with name=boost.user.hackclub_profile.slack_username|default:boost.user.username %}
+                <tr>
+                    <td><a href="{% url 'user_profile' boost.user_id %}" target="_blank" rel="noopener">{{ name }}</a></td>
+                    <td>{{ boost.created_at|date:"M j, Y, g:i A" }}</td>
+                    <td>{% if boost.removed_at %}<span class="pill pill-bad">removed for good</span>{% else %}<span class="pill pill-good">active</span>{% endif %}</td>
+                    <td class="row-actions">
+                        {% if boost.removed_at %}
+                        <form method="post" action="{% url 'undo_boost' boost.user_id %}"
+                              data-confirm="Let {{ name }} use the codeword again? Their monocle comes back. They have no boost until they use it." data-confirm-ok="Let them use it again">
+                            {% csrf_token %}
+                            <button type="submit" class="link-button">Let them use it again</button>
+                        </form>
+                        {% else %}
+                        <form method="post" action="{% url 'undo_boost' boost.user_id %}"
+                              data-confirm="Undo {{ name }}'s boost and let them use the codeword again? Their projects go back to their usual places in the queue, and their monocle comes back." data-confirm-ok="Undo, can use again">
+                            {% csrf_token %}
+                            <button type="submit" class="link-button">Undo, can use again</button>
+                        </form>
+                        <form method="post" action="{% url 'remove_boost' boost.user_id %}"
+                              data-confirm="Undo {{ name }}'s boost for good? Their projects go back to their usual places in the queue, and they can't use the codeword again." data-confirm-ok="Undo for good" data-confirm-danger>
+                            {% csrf_token %}
+                            <button type="submit" class="link-button danger">Undo for good</button>
+                        </form>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endwith %}
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
 </div>
 {% endblock %}

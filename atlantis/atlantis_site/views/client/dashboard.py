@@ -110,8 +110,9 @@ def redeem_codeword(request):
     if not word or request.POST.get("codeword", "").strip().lower() != word.lower():
         result = "wrong"
     else:
-        QueueBoost.objects.get_or_create(user=request.user)
-        result = "boosted"
+        boost, _ = QueueBoost.objects.get_or_create(user=request.user)
+        # A boost removed for good can't be redeemed from a page still open.
+        result = "wrong" if boost.removed_at else "boosted"
     return JsonResponse({
         "ok": True,
         "html": render_to_string("atlantis_site/_codeword_form.html", {"result": result}, request),

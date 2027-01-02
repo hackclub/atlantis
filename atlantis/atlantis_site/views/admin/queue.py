@@ -387,8 +387,8 @@ class Queue:
         )).order_by("-rejected_by_you", *order)
 
     def boosted(self, items, user):
-        """`items` with every one whose owner has a QueueBoost moved up
-        BOOST_PLACES places.
+        """`items` with every one whose owner has a QueueBoost that hasn't
+        been removed moved up BOOST_PLACES places.
 
         On T1 and T2 a move never leaves the group of projects T1 sent back
         T1_SENT_BACK_LAST_FROM times or more. Boosted items don't pass each
@@ -396,12 +396,14 @@ class Queue:
         show, doesn't use up a place.
         """
         owner = "owner" if self.key == "lookout" else "project__owner"
-        if user is None or not items.filter(**{f"{owner}__queue_boost__isnull": False}).exists():
+        has_boost = Q(**{f"{owner}__queue_boost__isnull": False, f"{owner}__queue_boost__removed_at": None})
+        if user is None or not items.filter(has_boost).exists():
             return items
         last = F("t1_sent_back_often") if self.key in T1_SENT_BACK_LAST_DESKS else Value(False)
         shown = set(exclude_held_back(self.key, items).values_list("id", flat=True))
         ranked = []
-        for item_id, boost, group in items.values_list("id", f"{owner}__queue_boost", last):
+        boosts = ExpressionWrapper(has_boost, output_field=BooleanField())
+        for item_id, boost, group in items.values_list("id", boosts, last):
             at, places = len(ranked), BOOST_PLACES if boost else 0
             while places and at:
                 above_id, above_boost, above_group = ranked[at - 1]
