@@ -331,7 +331,7 @@ body {
 
 /* The admin link's slab, as tall as it is, with the monocle on it. */
 #hud-monocle {
-    padding: 0.1em 0.45em;
+    padding: 0.25em 0.45em;
     border: 0;
     border-radius: 0.6em;
     background-color: rgba(0, 46, 79, 0.72);
@@ -349,8 +349,13 @@ body {
 
 #hud-monocle img {
     display: block;
-    width: 1.35em;
-    height: 1.35em;
+    width: 1.05em;
+    height: 1.05em;
+}
+
+/* Just used, so it goes now rather than on the next page load. */
+body:has(#codewordModal .is-ok) #hud-monocle {
+    display: none;
 }
 
 /* ---------- the codeword pop-up ---------- */

@@ -84,9 +84,12 @@
         {% include "atlantis_site/_shipped_panel.html" %}
 
         <div class="hud-row" id="hud-foot">
-            <button type="button" id="hud-monocle" data-open-dialog="#codewordModal" aria-label="Enter a codeword">
-                <img src="{% static 'atlantis_site/assets/img/dashboard/monocle.svg' %}" alt="">
-            </button>
+            {# Gone once it has been used: the codeword only works once. #}
+            {% if not user.queue_boost %}
+                <button type="button" id="hud-monocle" data-open-dialog="#codewordModal" aria-label="Enter a codeword">
+                    <img src="{% static 'atlantis_site/assets/img/dashboard/monocle.svg' %}" alt="">
+                </button>
+            {% endif %}
 
             {% comment %}
             The same gate admin_dash is behind: staff, plus one of the review or
@@ -100,11 +103,13 @@
         </div>
     </div>
 
-    <dialog id="codewordModal" class="modal" aria-labelledby="codewordTitle">
-        <div class="modal-panel">
-            <h3 id="codewordTitle">Know the codeword?</h3>
-            {% include "atlantis_site/_codeword_form.html" %}
-        </div>
-    </dialog>
+    {% if not user.queue_boost %}
+        <dialog id="codewordModal" class="modal" aria-labelledby="codewordTitle">
+            <div class="modal-panel">
+                <h3 id="codewordTitle">Know the codeword?</h3>
+                {% include "atlantis_site/_codeword_form.html" %}
+            </div>
+        </dialog>
+    {% endif %}
 </body>
 </html>

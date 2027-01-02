@@ -51,10 +51,19 @@ class RedeemCodewordTests(BaseTestCase):
 
 	def test_works_once_per_user(self):
 		self.redeem(BOOST_CODEWORD)
-		self.assertIn("already used", self.redeem(BOOST_CODEWORD))
+		# Again, from a page that was still open.
+		self.redeem(BOOST_CODEWORD)
 		self.assertEqual(QueueBoost.objects.count(), 1)
 		self.client.force_login(make_user("another"))
 		self.assertIn("boosted 3 places", self.redeem(BOOST_CODEWORD))
+
+	def test_the_monocle_goes_once_it_is_used(self):
+		self.redeem("wrong")
+		self.assertContains(self.client.get(reverse("dashboard")), 'id="hud-monocle"')
+		self.redeem(BOOST_CODEWORD)
+		response = self.client.get(reverse("dashboard"))
+		self.assertNotContains(response, "hud-monocle")
+		self.assertNotContains(response, "codewordModal")
 
 	def test_the_dashboard_does_not_give_it_away(self):
 		self.assertNotContains(self.client.get(reverse("dashboard")), BOOST_CODEWORD)

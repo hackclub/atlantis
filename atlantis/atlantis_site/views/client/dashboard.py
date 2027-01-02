@@ -106,12 +106,13 @@ def defer_makeup(request):
 def redeem_codeword(request):
     """Answer the monocle's pop-up with the form's next state, which
     atlantis.js swaps in. The right word boosts the user's projects on the
-    review desks (QueueBoost), once."""
+    review desks (QueueBoost), once: after that the dashboard drops the
+    monocle, and sending it again from a page still open changes nothing."""
     if request.POST.get("codeword", "").strip().lower() != BOOST_CODEWORD:
         result = "wrong"
     else:
-        _, created = QueueBoost.objects.get_or_create(user=request.user)
-        result = "boosted" if created else "used"
+        QueueBoost.objects.get_or_create(user=request.user)
+        result = "boosted"
     return JsonResponse({
         "ok": True,
         "html": render_to_string("atlantis_site/_codeword_form.html", {"result": result}, request),

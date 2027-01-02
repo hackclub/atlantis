@@ -1,13 +1,11 @@
 {% comment %}
 What's inside the monocle's pop-up. redeem_codeword sends it back with `result`
-set ("wrong", "used" or "boosted") and atlantis.js swaps it in.
+set ("wrong" or "boosted") and atlantis.js swaps it in.
 {% endcomment %}
 <form id="codewordForm" action="{% url 'redeem_codeword' %}" method="post" data-ajax data-ajax-swap="#codewordForm">
     {% csrf_token %}
     {% if result == "boosted" %}
         <p class="codeword-note is-ok" role="status">That's it! All of your projects are boosted 3 places up the review queue.</p>
-    {% elif result == "used" %}
-        <p class="codeword-note" role="status">You've already used this codeword. It only works once.</p>
     {% else %}
         <input name="codeword" aria-label="Codeword" maxlength="60" autocomplete="off" autocapitalize="none" spellcheck="false" required{% if result == "wrong" %} autofocus aria-invalid="true" aria-describedby="codewordError"{% endif %}>
         {% if result == "wrong" %}
@@ -15,7 +13,7 @@ set ("wrong", "used" or "boosted") and atlantis.js swaps it in.
         {% endif %}
     {% endif %}
     <div class="modal-actions">
-        {% if result == "boosted" or result == "used" %}
+        {% if result == "boosted" %}
             <button type="button" data-close-dialog autofocus>Close</button>
         {% else %}
             <button type="button" data-close-dialog>Cancel</button>
