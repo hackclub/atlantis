@@ -1,6 +1,5 @@
 import { mount, showText } from '@arcaege/caca';
 import { uncFor } from './cad.js';
-import { icons } from './cad_icons.js';
 
 // The Onshape card on the review pages (root/_rv_onshape.html). The document
 // is read through the site by unc's Onshape plugin (onshape_plugin.js). Its
@@ -81,7 +80,6 @@ export function init(card) {
         preview.hidden = false;
         current = mount(stage, {
             app: tab.type === 'ASSEMBLY' ? ASSEMBLY : ONSHAPE,
-            icons,
             onSummary: (text) => { tabSummary.textContent = text; },
             async open(options) {
                 const design = await entry.open(options);
