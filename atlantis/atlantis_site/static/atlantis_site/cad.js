@@ -116,9 +116,9 @@ export function showFiles(host, collection) {
     pane.prepend(exit);
     resizable(box);
 
-    // The tabs caca's page starts on, for full page; the card has the tree.
+    // All files, in the card and when full page opens, rather than the Key
+    // files tab caca's page starts on.
     const tabs = [...box.querySelectorAll('.cad-files-tab')];
-    const start = tabs.find((tab) => tab.getAttribute('aria-selected') === 'true');
     const search = box.querySelector('.cad-files-search input');
     const toTree = () => {
         if (search?.value) {
@@ -135,7 +135,7 @@ export function showFiles(host, collection) {
         full = on;
         box.classList.toggle('rv-files-full', on);
         document.documentElement.classList.toggle('cad-locked', on);
-        if (on) start?.click(); else toTree();
+        if (!on) toTree();
     };
     // A board's viewer has no data attribute on its button.
     const fullButton = (of) => of.querySelector('[data-cad-full]')

@@ -3090,6 +3090,11 @@
     .root-page .rv-files-full .cad-files-pane { border-right: 0; border-bottom: 1px solid var(--cad-line-soft); }
 }
 
+/* caca sizes its canvases itself, and draws the view cube's bigger than its
+   box so the axes have room. base.css's max-width for canvases on a page would
+   squeeze that one to the box's width and not its height. */
+.root-page .cad-root canvas { max-width: none; }
+
 /* The tabs are square, as in caca: their box rounds the outer corners. caca
    sets no radius on them, so this site's 8px one for buttons would show on the
    selected tab. */
