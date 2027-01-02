@@ -104,9 +104,8 @@
     </div>
 
     {% if not user.queue_boost %}
-        <dialog id="codewordModal" class="modal" aria-labelledby="codewordTitle">
+        <dialog id="codewordModal" class="modal" aria-label="Enter a codeword">
             <div class="modal-panel">
-                <img id="codewordTitle" src="{% static 'atlantis_site/assets/img/dashboard/thinking_cat.png' %}" width="127" height="128" alt="A cat deep in thought, paw to its chin">
                 {% include "atlantis_site/_codeword_form.html" %}
             </div>
         </dialog>
